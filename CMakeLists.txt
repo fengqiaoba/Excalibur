@@ -167,6 +167,7 @@ foreach(_hip_src
     src/hip/prefill/gdn_chunk64.hip
     src/hip/prefill/qsa_prefill_fa2.hip
     src/runtime/state_manager.cpp
+    src/runtime/mtp_drafter.cpp
 )
     if(EXISTS "${PROJECT_SOURCE_DIR}/${_hip_src}")
         set_source_files_properties("${PROJECT_SOURCE_DIR}/${_hip_src}" PROPERTIES LANGUAGE HIP)
@@ -262,4 +263,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_prefill_attn_gdn.cpp" AND TARGET xca
     xcal_configure_target(test_prefill_attn_gdn)
     target_include_directories(test_prefill_attn_gdn PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_prefill_attn_gdn PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_mtp_drafter.cpp" AND TARGET xcal_hip)
+    add_executable(test_mtp_drafter tests/test_mtp_drafter.cpp)
+    xcal_configure_target(test_mtp_drafter)
+    target_include_directories(test_mtp_drafter PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_mtp_drafter PRIVATE xcal_hip)
 endif()

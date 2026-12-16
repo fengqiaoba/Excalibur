@@ -117,10 +117,10 @@ struct fp16_t {
             return fp16_t{sign};
         }
         if (abs_u < 0x38800000U) {
-            // Subnormal FP16 with round-to-nearest-even
+            // Subnormal FP16 with round-to-nearest-even (exp in [102, 112] -> shift in [1, 11])
             const uint32_t exp = abs_u >> 23;
             const uint32_t mant = (abs_u & 0x007fffffU) | 0x00800000U;
-            const uint32_t shift = 126U - exp;
+            const uint32_t shift = 113U - exp;
             const uint32_t half_bit = 1U << (shift + 12U);
             const uint32_t odd = (mant >> (shift + 13U)) & 1U;
             const uint32_t rounded = (mant + (half_bit - 1U) + odd) >> (shift + 13U);

@@ -161,6 +161,7 @@ foreach(_hip_src
     src/hip/moe_route_merge.hip
     src/hip/ple_kernels.hip
     src/hip/gdn_decode.hip
+    src/hip/qsa_decode.hip
     src/hip/prefill/wmma_bf16_gemm.hip
     src/hip/prefill/wmma_iu8_moe.hip
     src/runtime/state_manager.cpp
@@ -212,6 +213,19 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_single_layer_gdn.cpp" AND TARGET xca
     xcal_configure_target(test_single_layer_gdn)
     target_include_directories(test_single_layer_gdn PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_single_layer_gdn PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_single_layer_qsa.cpp" AND TARGET xcal_hip)
+    add_executable(test_single_layer_qsa tests/test_single_layer_qsa.cpp)
+    xcal_configure_target(test_single_layer_qsa)
+    target_include_directories(test_single_layer_qsa PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_single_layer_qsa PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_single_layer.cpp" AND TARGET xcal_hip)
+    add_executable(test_single_layer tests/test_single_layer.cpp)
+    xcal_configure_target(test_single_layer)
+    target_link_libraries(test_single_layer PRIVATE xcal_core)
 endif()
 
 if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_runtime_foundations.cpp" AND TARGET xcal_hip)

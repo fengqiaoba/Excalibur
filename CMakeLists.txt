@@ -79,6 +79,12 @@ endif()
 if(EXISTS "${PROJECT_SOURCE_DIR}/src/core/pack_loader.cpp")
     list(APPEND XCAL_CORE_SOURCES src/core/pack_loader.cpp)
 endif()
+if(EXISTS "${PROJECT_SOURCE_DIR}/src/core/tokenizer.cpp")
+    list(APPEND XCAL_CORE_SOURCES src/core/tokenizer.cpp)
+endif()
+if(EXISTS "${PROJECT_SOURCE_DIR}/src/runtime/expert_cache.cpp")
+    list(APPEND XCAL_CORE_SOURCES src/runtime/expert_cache.cpp)
+endif()
 foreach(_cpu_src
     src/cpu/cpu_pool.cpp
     src/cpu/vnni_q8_moe.cpp
@@ -150,8 +156,12 @@ foreach(_hip_src
     src/hip/hc_kernels.hip
     src/hip/gemv_decode.hip
     src/hip/moe_route_merge.hip
+    src/hip/ple_kernels.hip
+    src/hip/gdn_decode.hip
+    src/runtime/state_manager.cpp
 )
     if(EXISTS "${PROJECT_SOURCE_DIR}/${_hip_src}")
+        set_source_files_properties("${PROJECT_SOURCE_DIR}/${_hip_src}" PROPERTIES LANGUAGE HIP)
         list(APPEND XCAL_HIP_SOURCES ${_hip_src})
     endif()
 endforeach()
@@ -183,4 +193,24 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_hip_ops.cpp" AND TARGET xcal_hip)
     xcal_configure_target(test_hip_ops)
     target_include_directories(test_hip_ops PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_hip_ops PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_single_layer_gdn.cpp" AND TARGET xcal_hip)
+    add_executable(test_single_layer_gdn tests/test_single_layer_gdn.cpp)
+    xcal_configure_target(test_single_layer_gdn)
+    target_include_directories(test_single_layer_gdn PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_single_layer_gdn PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_runtime_foundations.cpp" AND TARGET xcal_hip)
+    set_source_files_properties("${PROJECT_SOURCE_DIR}/tests/test_runtime_foundations.cpp"
+                                PROPERTIES LANGUAGE HIP)
+    add_executable(test_runtime_foundations tests/test_runtime_foundations.cpp)
+    xcal_configure_target(test_runtime_foundations)
+    target_include_directories(test_runtime_foundations PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_runtime_foundations PRIVATE
+        xcal_hip
+        hip::device
+        libhipcxx::libhipcxx
+    )
 endif()

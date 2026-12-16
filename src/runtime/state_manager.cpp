@@ -1,0 +1,943 @@
+#include "xcal/state_manager.hpp"
+
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <utility>
+
+#include "xcal/pack_format.hpp"
+
+namespace xcal {
+
+namespace {
+
+inline constexpr std::size_t kGdnMatrixElemsPerLayer =
+    static_cast<std::size_t>(kGdnHeadsV) * kGdnStateDim * kGdnStateDim;  // 524,288 floats = 2 MiB
+
+bool set_err(std::string* out, std::string msg) {
+    if (out != nullptr) {
+        *out = std::move(msg);
+    }
+    return false;
+}
+
+StateManagerConfig normalize_cfg(StateManagerConfig c) noexcept {
+    if (c.tier == ContextTier::kTier32K) {
+        c.max_seq_len = 32768U;
+        c.vram_kv_window = 32768U;
+    } else if (c.tier == ContextTier::kTier512K) {
+        c.max_seq_len = kTargetMaxContext;  // 524,288
+        c.vram_kv_window = 32768U;
+    }
+    return c;
+}
+
+#if defined(__HIPCC__)
+// Single-launch strided tail cleaner across all 11 QSA layers (ScratchSize == 0):
+// Zeroes rejected KV slots `[kv_clear_beg, kv_clear_end)` and invalidated 4-token
+// pooled Lightning Indexer blocks `[pool_clear_beg, pool_clear_end)` in parallel.
+__global__ __launch_bounds__(256, 4) void k_clear_qsa_rejected_tail_u32(
+    uint32_t* __restrict__ d_k_u32,
+    uint32_t* __restrict__ d_v_u32,
+    uint32_t kv_window_tokens,
+    uint32_t kv_clear_beg,
+    uint32_t kv_clear_count,
+    uint32_t* __restrict__ d_pool_u32,
+    uint32_t max_pool_blocks,
+    uint32_t pool_clear_beg,
+    uint32_t pool_clear_count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // 512 fp16 = 256 uint32_t per token; 128 fp16 = 64 uint32_t per pooled block
+    constexpr uint32_t kKvWordsPerTok = (kAttnKVWidth * sizeof(fp16_t)) / sizeof(uint32_t);  // 256
+    constexpr uint32_t kPoolWordsPerBlk = (kIndexerDim * sizeof(fp16_t)) / sizeof(uint32_t); // 64
+
+    const uint32_t qsa_slot = blockIdx.y;
+    const uint32_t item = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+
+    if (item < kv_clear_count) {
+        const uint32_t tok_slot = (kv_clear_beg + item) % kv_window_tokens;
+        const std::size_t off =
+            (static_cast<std::size_t>(qsa_slot) * kv_window_tokens + tok_slot) * kKvWordsPerTok + tid;
+        d_k_u32[off] = 0U;
+        d_v_u32[off] = 0U;
+    }
+    if (item < pool_clear_count && tid < kPoolWordsPerBlk) {
+        const uint32_t blk_idx = pool_clear_beg + item;
+        if (blk_idx < max_pool_blocks) {
+            const std::size_t off =
+                (static_cast<std::size_t>(qsa_slot) * max_pool_blocks + blk_idx) * kPoolWordsPerBlk +
+                tid;
+            d_pool_u32[off] = 0U;
+        }
+    }
+#else
+    (void)d_k_u32;
+    (void)d_v_u32;
+    (void)kv_window_tokens;
+    (void)kv_clear_beg;
+    (void)kv_clear_count;
+    (void)d_pool_u32;
+    (void)max_pool_blocks;
+    (void)pool_clear_beg;
+    (void)pool_clear_count;
+#endif
+}
+#endif  // defined(__HIPCC__)
+
+uint64_t compute_snapshot_crc(const StateSnapshot& s) noexcept {
+    uint64_t crc = 0;
+    crc = crc64_ecma(&s.seq_len, sizeof(s.seq_len), crc);
+    crc = crc64_ecma(&s.mtp_kv_len, sizeof(s.mtp_kv_len), crc);
+    crc = crc64_ecma(&s.num_qsa_layers, sizeof(s.num_qsa_layers), crc);
+    crc = crc64_ecma(&s.gdn_conv_channels, sizeof(s.gdn_conv_channels), crc);
+    crc = crc64_ecma(&s.ple_conv_channels, sizeof(s.ple_conv_channels), crc);
+    if (!s.token_history.empty()) {
+        crc = crc64_ecma(s.token_history.data(), s.token_history.size() * sizeof(int32_t), crc);
+    }
+    if (!s.gdn_s.empty()) {
+        crc = crc64_ecma(s.gdn_s.data(), s.gdn_s.size() * sizeof(float), crc);
+    }
+    if (!s.gdn_conv_ring.empty()) {
+        crc = crc64_ecma(s.gdn_conv_ring.data(), s.gdn_conv_ring.size() * sizeof(float), crc);
+    }
+    if (!s.ple_conv_ring.empty()) {
+        crc = crc64_ecma(s.ple_conv_ring.data(), s.ple_conv_ring.size() * sizeof(float), crc);
+    }
+    if (!s.qsa_k_active.empty()) {
+        crc = crc64_ecma(s.qsa_k_active.data(), s.qsa_k_active.size() * sizeof(fp16_t), crc);
+    }
+    if (!s.qsa_v_active.empty()) {
+        crc = crc64_ecma(s.qsa_v_active.data(), s.qsa_v_active.size() * sizeof(fp16_t), crc);
+    }
+    if (!s.qsa_k_pool_active.empty()) {
+        crc = crc64_ecma(
+            s.qsa_k_pool_active.data(), s.qsa_k_pool_active.size() * sizeof(fp16_t), crc);
+    }
+    if (!s.qsa_k_tail_active.empty()) {
+        crc = crc64_ecma(
+            s.qsa_k_tail_active.data(), s.qsa_k_tail_active.size() * sizeof(fp16_t), crc);
+    }
+    if (!s.mtp_pending.empty()) {
+        crc = crc64_ecma(
+            s.mtp_pending.data(), s.mtp_pending.size() * sizeof(MtpPendingRefresh), crc);
+    }
+    return crc;
+}
+
+}  // namespace
+
+StateManager::~StateManager() {
+    release();
+}
+
+StateMemoryBudget StateManager::compute_budget(const StateManagerConfig& raw_cfg) noexcept {
+    const StateManagerConfig cfg = normalize_cfg(raw_cfg);
+    const uint32_t num_qsa = cfg.include_mtp_layer ? kNumTotalQsaLayers : kNumBackboneQsaLayers;
+    const std::size_t max_pool_blocks =
+        (static_cast<std::size_t>(cfg.max_seq_len) + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+
+    StateMemoryBudget b{};
+    b.gdn_s_committed_bytes =
+        align_up(kNumGdnLayers * kGdnMatrixElemsPerLayer * sizeof(float), kGpuSectorAlignBytes);
+    b.gdn_conv_ring_bytes = align_up(static_cast<std::size_t>(kNumGdnLayers) *
+                                         kConvHistoryRingSlots * cfg.gdn_conv_channels *
+                                         sizeof(float),
+                                     kGpuSectorAlignBytes);
+    b.ple_conv_ring_bytes = align_up(
+        static_cast<std::size_t>(kConvHistoryRingSlots) * cfg.ple_conv_channels * sizeof(float),
+        kGpuSectorAlignBytes);
+    if (cfg.allocate_gdn_replay_stash) {
+        b.gdn_replay_stash_bytes = align_up(static_cast<std::size_t>(kNumGdnLayers) *
+                                                kGdnReplayMaxSlots * kGdnReplayFloatsPerToken *
+                                                sizeof(float),
+                                            kGpuSectorAlignBytes);
+    }
+
+    b.qsa_vram_k_bytes = align_up(
+        static_cast<std::size_t>(num_qsa) * cfg.vram_kv_window * kAttnKVWidth * sizeof(fp16_t),
+        kGpuSectorAlignBytes);
+    b.qsa_vram_v_bytes = b.qsa_vram_k_bytes;
+    b.qsa_indexer_pool_bytes = align_up(
+        static_cast<std::size_t>(num_qsa) * max_pool_blocks * kIndexerDim * sizeof(fp16_t),
+        kGpuSectorAlignBytes);
+    b.qsa_indexer_tail_bytes = align_up(
+        static_cast<std::size_t>(num_qsa) * kIndexerTailSlots * kIndexerDim * sizeof(fp16_t),
+        kGpuSectorAlignBytes);
+
+    if (cfg.allocate_gdn_s_checkpoint) {
+        b.gdn_s_checkpoint_bytes = b.gdn_s_committed_bytes + b.gdn_conv_ring_bytes +
+                                   b.ple_conv_ring_bytes + b.qsa_indexer_tail_bytes;
+    }
+
+    b.total_vram_bytes = b.total_gdn_vram_bytes() + b.total_qsa_vram_bytes();
+    if (cfg.allocate_host_kv_backing) {
+        const std::size_t one_plane = align_up(
+            static_cast<std::size_t>(num_qsa) * cfg.max_seq_len * kAttnKVWidth * sizeof(fp16_t),
+            kGpuSectorAlignBytes);
+        b.host_kv_backing_bytes = 2ULL * one_plane;
+    }
+    return b;
+}
+
+bool StateManager::init(const StateManagerConfig& raw_cfg, std::string* err_out) {
+    release();
+    cfg_ = normalize_cfg(raw_cfg);
+    if (cfg_.max_seq_len == 0 || cfg_.vram_kv_window == 0 ||
+        cfg_.vram_kv_window > cfg_.max_seq_len || cfg_.gdn_conv_channels == 0 ||
+        cfg_.ple_conv_channels == 0) {
+        return set_err(err_out, "Invalid StateManagerConfig dimensions");
+    }
+
+    num_qsa_layers_ = cfg_.include_mtp_layer ? kNumTotalQsaLayers : kNumBackboneQsaLayers;
+    budget_ = compute_budget(cfg_);
+
+    if (!vram_arena_.init(budget_.total_vram_bytes + kPageSize4KiB,
+                          VramAllocMode::kDeviceFast,
+                          cfg_.vram_safety_margin_bytes)) {
+        return set_err(err_out, "Failed to allocate VRAM arena for StateManager");
+    }
+
+    d_gdn_s_ = static_cast<float*>(
+        vram_arena_.suballoc(budget_.gdn_s_committed_bytes, kGpuSectorAlignBytes));
+    d_gdn_conv_ = static_cast<float*>(
+        vram_arena_.suballoc(budget_.gdn_conv_ring_bytes, kGpuSectorAlignBytes));
+    d_ple_conv_ = static_cast<float*>(
+        vram_arena_.suballoc(budget_.ple_conv_ring_bytes, kGpuSectorAlignBytes));
+    if (cfg_.allocate_gdn_replay_stash) {
+        d_gdn_replay_ = static_cast<float*>(
+            vram_arena_.suballoc(budget_.gdn_replay_stash_bytes, kGpuSectorAlignBytes));
+    }
+
+    d_qsa_k_ = static_cast<fp16_t*>(
+        vram_arena_.suballoc(budget_.qsa_vram_k_bytes, kGpuSectorAlignBytes));
+    d_qsa_v_ = static_cast<fp16_t*>(
+        vram_arena_.suballoc(budget_.qsa_vram_v_bytes, kGpuSectorAlignBytes));
+    d_qsa_idx_pool_ = static_cast<fp16_t*>(
+        vram_arena_.suballoc(budget_.qsa_indexer_pool_bytes, kGpuSectorAlignBytes));
+    d_qsa_idx_tail_ = static_cast<fp16_t*>(
+        vram_arena_.suballoc(budget_.qsa_indexer_tail_bytes, kGpuSectorAlignBytes));
+
+    if (cfg_.allocate_gdn_s_checkpoint) {
+        d_gdn_s_ckpt_ = static_cast<float*>(
+            vram_arena_.suballoc(budget_.gdn_s_committed_bytes, kGpuSectorAlignBytes));
+        d_gdn_conv_ckpt_ = static_cast<float*>(
+            vram_arena_.suballoc(budget_.gdn_conv_ring_bytes, kGpuSectorAlignBytes));
+        d_ple_conv_ckpt_ = static_cast<float*>(
+            vram_arena_.suballoc(budget_.ple_conv_ring_bytes, kGpuSectorAlignBytes));
+        d_qsa_idx_tail_ckpt_ = static_cast<fp16_t*>(
+            vram_arena_.suballoc(budget_.qsa_indexer_tail_bytes, kGpuSectorAlignBytes));
+        if (!d_gdn_s_ckpt_ || !d_gdn_conv_ckpt_ || !d_ple_conv_ckpt_ || !d_qsa_idx_tail_ckpt_) {
+            release();
+            return set_err(err_out, "Failed to suballoc checkpoint buffers in StateManager");
+        }
+    }
+
+    if (!d_gdn_s_ || !d_gdn_conv_ || !d_ple_conv_ || !d_qsa_k_ || !d_qsa_v_ ||
+        !d_qsa_idx_pool_ || !d_qsa_idx_tail_) {
+        release();
+        return set_err(err_out, "Failed to suballoc primary VRAM buffers in StateManager");
+    }
+
+    if (cfg_.allocate_host_kv_backing) {
+        const std::size_t plane_bytes = budget_.host_kv_backing_bytes / 2ULL;
+        if (cfg_.host_kv_use_pinned) {
+            if (!host_pinned_kv_.init(budget_.host_kv_backing_bytes + 4096U,
+                                      PinnedMode::kCachedDma)) {
+                release();
+                return set_err(err_out, "Failed to allocate pinned host KV backing pool");
+            }
+            void* hk = nullptr;
+            void* hv = nullptr;
+            if (!host_pinned_kv_.suballoc(plane_bytes, &hk, nullptr, kGpuSectorAlignBytes) ||
+                !host_pinned_kv_.suballoc(plane_bytes, &hv, nullptr, kGpuSectorAlignBytes)) {
+                release();
+                return set_err(err_out, "Failed to suballoc pinned host KV planes");
+            }
+            h_kv_k_ = static_cast<fp16_t*>(hk);
+            h_kv_v_ = static_cast<fp16_t*>(hv);
+        } else {
+            if (!host_huge_kv_.init(budget_.host_kv_backing_bytes + 4096U,
+                                    /*strict_hugetlb=*/false,
+                                    /*prefault_pages=*/true)) {
+                release();
+                return set_err(err_out, "Failed to allocate host hugepage/THP KV backing pool");
+            }
+            h_kv_k_ = static_cast<fp16_t*>(
+                host_huge_kv_.suballoc(plane_bytes, kGpuSectorAlignBytes));
+            h_kv_v_ = static_cast<fp16_t*>(
+                host_huge_kv_.suballoc(plane_bytes, kGpuSectorAlignBytes));
+            if (!h_kv_k_ || !h_kv_v_) {
+                release();
+                return set_err(err_out, "Failed to suballoc host hugepage KV planes");
+            }
+        }
+    }
+
+    token_history_.reserve(std::min<uint32_t>(cfg_.max_seq_len, 32768U));
+    initialized_ = true;
+    if (!reset(nullptr)) {
+        release();
+        return set_err(err_out, "Failed to zero-initialize StateManager VRAM buffers");
+    }
+    return true;
+}
+
+void StateManager::release() noexcept {
+    host_pinned_kv_.release();
+    host_huge_kv_.release();
+    vram_arena_.release();
+
+    initialized_ = false;
+    seq_len_ = 0;
+    mtp_kv_len_ = 0;
+    gdn_replay_pending_ = 0;
+    checkpoint_valid_ = false;
+    checkpoint_pos_ = 0;
+    checkpoint_mtp_kv_len_ = 0;
+    checkpoint_replay_pending_ = 0;
+
+    d_gdn_s_ = nullptr;
+    d_gdn_s_ckpt_ = nullptr;
+    d_gdn_replay_ = nullptr;
+    d_gdn_conv_ = nullptr;
+    d_gdn_conv_ckpt_ = nullptr;
+    d_ple_conv_ = nullptr;
+    d_ple_conv_ckpt_ = nullptr;
+    d_qsa_k_ = nullptr;
+    d_qsa_v_ = nullptr;
+    d_qsa_idx_pool_ = nullptr;
+    d_qsa_idx_tail_ = nullptr;
+    d_qsa_idx_tail_ckpt_ = nullptr;
+    h_kv_k_ = nullptr;
+    h_kv_v_ = nullptr;
+
+    token_history_.clear();
+    mtp_pending_.clear();
+    budget_ = StateMemoryBudget{};
+}
+
+bool StateManager::reset(hipStream_t stream) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+    if (hipMemsetAsync(vram_arena_.device_base(), 0, vram_arena_.used(), stream) != hipSuccess) {
+        return false;
+    }
+    if (stream == nullptr) {
+        if (hipDeviceSynchronize() != hipSuccess) {
+            return false;
+        }
+    }
+    if (h_kv_k_ != nullptr && h_kv_v_ != nullptr) {
+        const std::size_t plane_bytes = budget_.host_kv_backing_bytes / 2ULL;
+        std::memset(h_kv_k_, 0, plane_bytes);
+        std::memset(h_kv_v_, 0, plane_bytes);
+    }
+
+    seq_len_ = 0;
+    mtp_kv_len_ = 0;
+    gdn_replay_pending_ = 0;
+    checkpoint_valid_ = false;
+    checkpoint_pos_ = 0;
+    checkpoint_mtp_kv_len_ = 0;
+    checkpoint_replay_pending_ = 0;
+    token_history_.clear();
+    mtp_pending_.clear();
+    return true;
+}
+
+bool StateManager::capture_rollback_checkpoint(hipStream_t stream) noexcept {
+    if (!initialized_ || !cfg_.allocate_gdn_s_checkpoint) {
+        return false;
+    }
+    if (hipMemcpyAsync(d_gdn_s_ckpt_, d_gdn_s_, budget_.gdn_s_committed_bytes,
+                       hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(d_gdn_conv_ckpt_, d_gdn_conv_, budget_.gdn_conv_ring_bytes,
+                       hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(d_ple_conv_ckpt_, d_ple_conv_, budget_.ple_conv_ring_bytes,
+                       hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(d_qsa_idx_tail_ckpt_, d_qsa_idx_tail_, budget_.qsa_indexer_tail_bytes,
+                       hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+        return false;
+    }
+    checkpoint_valid_ = true;
+    checkpoint_pos_ = seq_len_;
+    checkpoint_mtp_kv_len_ = mtp_kv_len_;
+    checkpoint_replay_pending_ = gdn_replay_pending_;
+    return true;
+}
+
+bool StateManager::advance(uint32_t n_tokens,
+                           const int32_t* token_ids,
+                           uint32_t gdn_replay_added) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+    if (n_tokens == 0) {
+        return true;
+    }
+    if (seq_len_ + n_tokens > cfg_.max_seq_len) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        token_history_.push_back((token_ids != nullptr) ? token_ids[i] : 0);
+    }
+    seq_len_ += n_tokens;
+    gdn_replay_pending_ += gdn_replay_added;
+    return true;
+}
+
+bool StateManager::rollback_to(uint32_t target_pos,
+                               bool clean_rejected_vram_tail,
+                               hipStream_t stream) noexcept {
+    if (!initialized_ || target_pos > seq_len_) {
+        return false;
+    }
+    if (target_pos == seq_len_) {
+        return true;
+    }
+
+    const uint32_t old_pos = seq_len_;
+    const uint32_t rejected = old_pos - target_pos;
+
+    // 1. O(1) cursor rewind for token history, GDN replay pending count, and MTP refresh queue
+    token_history_.resize(target_pos);
+    gdn_replay_pending_ = (gdn_replay_pending_ >= rejected) ? (gdn_replay_pending_ - rejected) : 0U;
+    if (mtp_kv_len_ > target_pos) {
+        mtp_kv_len_ = target_pos;
+    }
+    while (!mtp_pending_.empty() && mtp_pending_.back().pos >= target_pos) {
+        mtp_pending_.pop_back();
+    }
+
+    // 2. Restore exact pre-speculative GDN S & conv ring checkpoint if captured at target_pos
+    if (checkpoint_valid_ && checkpoint_pos_ == target_pos && cfg_.allocate_gdn_s_checkpoint) {
+        if (hipMemcpyAsync(d_gdn_s_, d_gdn_s_ckpt_, budget_.gdn_s_committed_bytes,
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_gdn_conv_, d_gdn_conv_ckpt_, budget_.gdn_conv_ring_bytes,
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_ple_conv_, d_ple_conv_ckpt_, budget_.ple_conv_ring_bytes,
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_qsa_idx_tail_, d_qsa_idx_tail_ckpt_, budget_.qsa_indexer_tail_bytes,
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+            return false;
+        }
+        mtp_kv_len_ = checkpoint_mtp_kv_len_;
+        gdn_replay_pending_ = checkpoint_replay_pending_;
+    }
+
+    // 3. Clean rejected QSA KV & invalidated 4-token pooled indexer blocks across all 11 layers
+    if (clean_rejected_vram_tail) {
+        const uint32_t kv_clear_count = std::min(rejected, cfg_.vram_kv_window);
+        const uint32_t pool_old = old_pos / kIndexerPoolStride;
+        const uint32_t pool_new = target_pos / kIndexerPoolStride;
+        const uint32_t pool_clear_count = (pool_old > pool_new) ? (pool_old - pool_new) : 0U;
+        const uint32_t max_pool_blocks =
+            (cfg_.max_seq_len + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+
+#if defined(__HIPCC__)
+        const uint32_t grid_x = std::max(kv_clear_count, pool_clear_count);
+        if (grid_x > 0U) {
+            k_clear_qsa_rejected_tail_u32<<<dim3(grid_x, num_qsa_layers_), dim3(256), 0, stream>>>(
+                reinterpret_cast<uint32_t*>(d_qsa_k_),
+                reinterpret_cast<uint32_t*>(d_qsa_v_),
+                cfg_.vram_kv_window,
+                target_pos,
+                kv_clear_count,
+                reinterpret_cast<uint32_t*>(d_qsa_idx_pool_),
+                max_pool_blocks,
+                pool_new,
+                pool_clear_count);
+            if (hipGetLastError() != hipSuccess) {
+                return false;
+            }
+        }
+#else
+        for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
+            for (uint32_t i = 0; i < kv_clear_count; ++i) {
+                const uint32_t s = (target_pos + i) % cfg_.vram_kv_window;
+                (void)hipMemsetAsync(
+                    qsa_vram_k_by_slot(q, s), 0, kAttnKVWidth * sizeof(fp16_t), stream);
+                (void)hipMemsetAsync(
+                    qsa_vram_v_by_slot(q, s), 0, kAttnKVWidth * sizeof(fp16_t), stream);
+            }
+            if (pool_clear_count > 0U) {
+                (void)hipMemsetAsync(qsa_indexer_pool_by_slot(q, pool_new),
+                                     0,
+                                     pool_clear_count * kIndexerDim * sizeof(fp16_t),
+                                     stream);
+            }
+        }
+#endif
+    }
+
+    seq_len_ = target_pos;
+    return true;
+}
+
+bool StateManager::spill_kv_range_to_host(uint32_t qsa_slot,
+                                          uint32_t start_pos,
+                                          uint32_t n_tokens,
+                                          hipStream_t stream) noexcept {
+    if (!initialized_ || h_kv_k_ == nullptr || qsa_slot >= num_qsa_layers_ ||
+        start_pos + n_tokens > cfg_.max_seq_len) {
+        return false;
+    }
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        const uint32_t pos = start_pos + t;
+        const uint32_t vslot = pos % cfg_.vram_kv_window;
+        if (hipMemcpyAsync(host_kv_k_by_slot(qsa_slot, pos),
+                           qsa_vram_k_by_slot(qsa_slot, vslot),
+                           kAttnKVWidth * sizeof(fp16_t),
+                           hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipMemcpyAsync(host_kv_v_by_slot(qsa_slot, pos),
+                           qsa_vram_v_by_slot(qsa_slot, vslot),
+                           kAttnKVWidth * sizeof(fp16_t),
+                           hipMemcpyDeviceToHost,
+                           stream) != hipSuccess) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool StateManager::stage_kv_range_to_vram(uint32_t qsa_slot,
+                                          uint32_t host_start_pos,
+                                          uint32_t vram_dst_slot,
+                                          uint32_t n_tokens,
+                                          hipStream_t stream) noexcept {
+    if (!initialized_ || h_kv_k_ == nullptr || qsa_slot >= num_qsa_layers_ ||
+        host_start_pos + n_tokens > cfg_.max_seq_len ||
+        vram_dst_slot + n_tokens > cfg_.vram_kv_window) {
+        return false;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(n_tokens) * kAttnKVWidth * sizeof(fp16_t);
+    return hipMemcpyAsync(qsa_vram_k_by_slot(qsa_slot, vram_dst_slot),
+                          host_kv_k_by_slot(qsa_slot, host_start_pos),
+                          bytes,
+                          hipMemcpyHostToDevice,
+                          stream) == hipSuccess &&
+           hipMemcpyAsync(qsa_vram_v_by_slot(qsa_slot, vram_dst_slot),
+                          host_kv_v_by_slot(qsa_slot, host_start_pos),
+                          bytes,
+                          hipMemcpyHostToDevice,
+                          stream) == hipSuccess;
+}
+
+bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) const {
+    if (!initialized_ || out_snap == nullptr) {
+        return false;
+    }
+    StateSnapshot s{};
+    s.seq_len = seq_len_;
+    s.mtp_kv_len = mtp_kv_len_;
+    s.num_qsa_layers = num_qsa_layers_;
+    s.gdn_conv_channels = cfg_.gdn_conv_channels;
+    s.ple_conv_channels = cfg_.ple_conv_channels;
+    s.token_history = token_history_;
+    s.mtp_pending = mtp_pending_;
+
+    s.gdn_s.resize(kNumGdnLayers * kGdnMatrixElemsPerLayer);
+    s.gdn_conv_ring.resize(
+        static_cast<std::size_t>(kNumGdnLayers) * kConvHistoryRingSlots * cfg_.gdn_conv_channels);
+    s.ple_conv_ring.resize(
+        static_cast<std::size_t>(kConvHistoryRingSlots) * cfg_.ple_conv_channels);
+
+    if (hipMemcpyAsync(s.gdn_s.data(), d_gdn_s_, s.gdn_s.size() * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(s.gdn_conv_ring.data(), d_gdn_conv_, s.gdn_conv_ring.size() * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(s.ple_conv_ring.data(), d_ple_conv_, s.ple_conv_ring.size() * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess) {
+        return false;
+    }
+
+    const uint32_t active_kv = std::min(seq_len_, cfg_.vram_kv_window);
+    const uint32_t active_pool = pooled_indexer_blocks();
+    const uint32_t active_tail = tail_indexer_tokens();
+
+    s.qsa_k_active.resize(static_cast<std::size_t>(num_qsa_layers_) * active_kv * kAttnKVWidth);
+    s.qsa_v_active.resize(static_cast<std::size_t>(num_qsa_layers_) * active_kv * kAttnKVWidth);
+    s.qsa_k_pool_active.resize(
+        static_cast<std::size_t>(num_qsa_layers_) * active_pool * kIndexerDim);
+    s.qsa_k_tail_active.resize(
+        static_cast<std::size_t>(num_qsa_layers_) * active_tail * kIndexerDim);
+
+    for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
+        if (active_kv > 0U) {
+            const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+            if (hipMemcpyAsync(s.qsa_k_active.data() + q * kv_elems,
+                               qsa_vram_k_by_slot(q, 0),
+                               kv_elems * sizeof(fp16_t),
+                               hipMemcpyDeviceToHost,
+                               stream) != hipSuccess ||
+                hipMemcpyAsync(s.qsa_v_active.data() + q * kv_elems,
+                               qsa_vram_v_by_slot(q, 0),
+                               kv_elems * sizeof(fp16_t),
+                               hipMemcpyDeviceToHost,
+                               stream) != hipSuccess) {
+                return false;
+            }
+        }
+        if (active_pool > 0U) {
+            const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
+            if (hipMemcpyAsync(s.qsa_k_pool_active.data() + q * p_elems,
+                               qsa_indexer_pool_by_slot(q, 0),
+                               p_elems * sizeof(fp16_t),
+                               hipMemcpyDeviceToHost,
+                               stream) != hipSuccess) {
+                return false;
+            }
+        }
+        if (active_tail > 0U) {
+            const std::size_t t_elems = static_cast<std::size_t>(active_tail) * kIndexerDim;
+            if (hipMemcpyAsync(s.qsa_k_tail_active.data() + q * t_elems,
+                               qsa_indexer_tail_by_slot(q, 0),
+                               t_elems * sizeof(fp16_t),
+                               hipMemcpyDeviceToHost,
+                               stream) != hipSuccess) {
+                return false;
+            }
+        }
+    }
+
+    if (stream != nullptr) {
+        if (hipStreamSynchronize(stream) != hipSuccess) return false;
+    } else {
+        if (hipDeviceSynchronize() != hipSuccess) return false;
+    }
+
+    s.payload_crc64 = compute_snapshot_crc(s);
+    *out_snap = std::move(s);
+    return true;
+}
+
+bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream) {
+    if (!initialized_ || snap.magic != 0x5843414C53544154ULL || snap.format_version != 1U ||
+        snap.seq_len > cfg_.max_seq_len || snap.num_qsa_layers != num_qsa_layers_ ||
+        snap.gdn_conv_channels != cfg_.gdn_conv_channels ||
+        snap.ple_conv_channels != cfg_.ple_conv_channels) {
+        return false;
+    }
+    if (compute_snapshot_crc(snap) != snap.payload_crc64) {
+        return false;
+    }
+    if (!reset(stream)) {
+        return false;
+    }
+
+    if (hipMemcpyAsync(d_gdn_s_, snap.gdn_s.data(), snap.gdn_s.size() * sizeof(float),
+                       hipMemcpyHostToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(d_gdn_conv_, snap.gdn_conv_ring.data(),
+                       snap.gdn_conv_ring.size() * sizeof(float),
+                       hipMemcpyHostToDevice, stream) != hipSuccess ||
+        hipMemcpyAsync(d_ple_conv_, snap.ple_conv_ring.data(),
+                       snap.ple_conv_ring.size() * sizeof(float),
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return false;
+    }
+
+    const uint32_t active_kv = std::min(snap.seq_len, cfg_.vram_kv_window);
+    const uint32_t active_pool = snap.seq_len / kIndexerPoolStride;
+    const uint32_t active_tail = snap.seq_len % kIndexerPoolStride;
+
+    for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
+        if (active_kv > 0U) {
+            const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+            if (hipMemcpyAsync(qsa_vram_k_by_slot(q, 0),
+                               snap.qsa_k_active.data() + q * kv_elems,
+                               kv_elems * sizeof(fp16_t),
+                               hipMemcpyHostToDevice,
+                               stream) != hipSuccess ||
+                hipMemcpyAsync(qsa_vram_v_by_slot(q, 0),
+                               snap.qsa_v_active.data() + q * kv_elems,
+                               kv_elems * sizeof(fp16_t),
+                               hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return false;
+            }
+        }
+        if (active_pool > 0U) {
+            const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
+            if (hipMemcpyAsync(qsa_indexer_pool_by_slot(q, 0),
+                               snap.qsa_k_pool_active.data() + q * p_elems,
+                               p_elems * sizeof(fp16_t),
+                               hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return false;
+            }
+        }
+        if (active_tail > 0U) {
+            const std::size_t t_elems = static_cast<std::size_t>(active_tail) * kIndexerDim;
+            if (hipMemcpyAsync(qsa_indexer_tail_by_slot(q, 0),
+                               snap.qsa_k_tail_active.data() + q * t_elems,
+                               t_elems * sizeof(fp16_t),
+                               hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return false;
+            }
+        }
+    }
+
+    if (stream != nullptr) {
+        if (hipStreamSynchronize(stream) != hipSuccess) return false;
+    } else {
+        if (hipDeviceSynchronize() != hipSuccess) return false;
+    }
+
+    seq_len_ = snap.seq_len;
+    mtp_kv_len_ = snap.mtp_kv_len;
+    token_history_ = snap.token_history;
+    mtp_pending_ = snap.mtp_pending;
+    return true;
+}
+
+bool StateManager::save_snapshot_to_file(const StateSnapshot& snap,
+                                         const std::string& path,
+                                         std::string* err_out) {
+    const std::string tmp_path = path + ".tmp";
+    std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) {
+        return set_err(err_out, "Failed to open temporary snapshot path: " + tmp_path);
+    }
+
+    auto write_vec = [&](const auto& vec) {
+        const uint64_t count = vec.size();
+        f.write(reinterpret_cast<const char*>(&count), sizeof(count));
+        if (count > 0) {
+            f.write(reinterpret_cast<const char*>(vec.data()),
+                    static_cast<std::streamsize>(count * sizeof(vec[0])));
+        }
+    };
+
+    f.write(reinterpret_cast<const char*>(&snap.magic), sizeof(snap.magic));
+    f.write(reinterpret_cast<const char*>(&snap.format_version), sizeof(snap.format_version));
+    f.write(reinterpret_cast<const char*>(&snap.seq_len), sizeof(snap.seq_len));
+    f.write(reinterpret_cast<const char*>(&snap.mtp_kv_len), sizeof(snap.mtp_kv_len));
+    f.write(reinterpret_cast<const char*>(&snap.num_qsa_layers), sizeof(snap.num_qsa_layers));
+    f.write(reinterpret_cast<const char*>(&snap.gdn_conv_channels), sizeof(snap.gdn_conv_channels));
+    f.write(reinterpret_cast<const char*>(&snap.ple_conv_channels), sizeof(snap.ple_conv_channels));
+    f.write(reinterpret_cast<const char*>(&snap.payload_crc64), sizeof(snap.payload_crc64));
+
+    write_vec(snap.token_history);
+    write_vec(snap.gdn_s);
+    write_vec(snap.gdn_conv_ring);
+    write_vec(snap.ple_conv_ring);
+    write_vec(snap.qsa_k_active);
+    write_vec(snap.qsa_v_active);
+    write_vec(snap.qsa_k_pool_active);
+    write_vec(snap.qsa_k_tail_active);
+    write_vec(snap.mtp_pending);
+    f.close();
+    if (!f) {
+        (void)std::remove(tmp_path.c_str());
+        return set_err(err_out, "Failed writing StateSnapshot to " + tmp_path);
+    }
+    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
+        (void)std::remove(tmp_path.c_str());
+        return set_err(err_out, "Atomic rename failed for StateSnapshot -> " + path);
+    }
+    return true;
+}
+
+bool StateManager::load_snapshot_from_file(const std::string& path,
+                                           StateSnapshot* out_snap,
+                                           std::string* err_out) {
+    if (out_snap == nullptr) {
+        return set_err(err_out, "Null out_snap");
+    }
+    std::ifstream f(path, std::ios::binary);
+    if (!f.is_open()) {
+        return set_err(err_out, "Failed to open StateSnapshot: " + path);
+    }
+
+    StateSnapshot s{};
+    f.read(reinterpret_cast<char*>(&s.magic), sizeof(s.magic));
+    f.read(reinterpret_cast<char*>(&s.format_version), sizeof(s.format_version));
+    f.read(reinterpret_cast<char*>(&s.seq_len), sizeof(s.seq_len));
+    f.read(reinterpret_cast<char*>(&s.mtp_kv_len), sizeof(s.mtp_kv_len));
+    f.read(reinterpret_cast<char*>(&s.num_qsa_layers), sizeof(s.num_qsa_layers));
+    f.read(reinterpret_cast<char*>(&s.gdn_conv_channels), sizeof(s.gdn_conv_channels));
+    f.read(reinterpret_cast<char*>(&s.ple_conv_channels), sizeof(s.ple_conv_channels));
+    f.read(reinterpret_cast<char*>(&s.payload_crc64), sizeof(s.payload_crc64));
+
+    auto read_vec = [&](auto& vec) -> bool {
+        uint64_t count = 0;
+        if (!f.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
+        vec.resize(static_cast<std::size_t>(count));
+        if (count > 0 &&
+            !f.read(reinterpret_cast<char*>(vec.data()),
+                    static_cast<std::streamsize>(count * sizeof(vec[0])))) {
+            return false;
+        }
+        return true;
+    };
+
+    if (!f || s.magic != 0x5843414C53544154ULL || s.format_version != 1U ||
+        !read_vec(s.token_history) || !read_vec(s.gdn_s) || !read_vec(s.gdn_conv_ring) ||
+        !read_vec(s.ple_conv_ring) || !read_vec(s.qsa_k_active) || !read_vec(s.qsa_v_active) ||
+        !read_vec(s.qsa_k_pool_active) || !read_vec(s.qsa_k_tail_active) ||
+        !read_vec(s.mtp_pending)) {
+        return set_err(err_out, "Corrupt or truncated StateSnapshot: " + path);
+    }
+    if (compute_snapshot_crc(s) != s.payload_crc64) {
+        return set_err(err_out, "CRC64 mismatch in StateSnapshot: " + path);
+    }
+    *out_snap = std::move(s);
+    return true;
+}
+
+float* StateManager::gdn_state_s_by_slot(uint32_t gdn_slot) noexcept {
+    return d_gdn_s_ + static_cast<std::size_t>(gdn_slot) * kGdnMatrixElemsPerLayer;
+}
+
+const float* StateManager::gdn_state_s_by_slot(uint32_t gdn_slot) const noexcept {
+    return d_gdn_s_ + static_cast<std::size_t>(gdn_slot) * kGdnMatrixElemsPerLayer;
+}
+
+float* StateManager::gdn_state_s(uint32_t layer_idx) noexcept {
+    const int32_t slot = gdn_slot_for_layer(layer_idx);
+    return (slot >= 0) ? gdn_state_s_by_slot(static_cast<uint32_t>(slot)) : nullptr;
+}
+
+float* StateManager::gdn_state_s_checkpoint_by_slot(uint32_t gdn_slot) noexcept {
+    return d_gdn_s_ckpt_
+               ? (d_gdn_s_ckpt_ + static_cast<std::size_t>(gdn_slot) * kGdnMatrixElemsPerLayer)
+               : nullptr;
+}
+
+float* StateManager::gdn_replay_stash_by_slot(uint32_t gdn_slot) noexcept {
+    return d_gdn_replay_
+               ? (d_gdn_replay_ +
+                  static_cast<std::size_t>(gdn_slot) * kGdnReplayMaxSlots * kGdnReplayFloatsPerToken)
+               : nullptr;
+}
+
+float* StateManager::gdn_conv_ring_by_slot(uint32_t gdn_slot, uint32_t ring_slot) noexcept {
+    return d_gdn_conv_ +
+           (static_cast<std::size_t>(gdn_slot) * kConvHistoryRingSlots +
+            (ring_slot & kConvHistoryRingMask)) *
+               cfg_.gdn_conv_channels;
+}
+
+const float* StateManager::gdn_conv_ring_by_slot(uint32_t gdn_slot,
+                                                 uint32_t ring_slot) const noexcept {
+    return d_gdn_conv_ +
+           (static_cast<std::size_t>(gdn_slot) * kConvHistoryRingSlots +
+            (ring_slot & kConvHistoryRingMask)) *
+               cfg_.gdn_conv_channels;
+}
+
+float* StateManager::gdn_conv_ring(uint32_t layer_idx, uint32_t ring_slot) noexcept {
+    const int32_t slot = gdn_slot_for_layer(layer_idx);
+    return (slot >= 0) ? gdn_conv_ring_by_slot(static_cast<uint32_t>(slot), ring_slot) : nullptr;
+}
+
+float* StateManager::ple_conv_ring(uint32_t ring_slot) noexcept {
+    return d_ple_conv_ +
+           static_cast<std::size_t>(ring_slot & kConvHistoryRingMask) * cfg_.ple_conv_channels;
+}
+
+const float* StateManager::ple_conv_ring(uint32_t ring_slot) const noexcept {
+    return d_ple_conv_ +
+           static_cast<std::size_t>(ring_slot & kConvHistoryRingMask) * cfg_.ple_conv_channels;
+}
+
+fp16_t* StateManager::qsa_vram_k_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
+    return d_qsa_k_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+}
+
+const fp16_t* StateManager::qsa_vram_k_by_slot(uint32_t qsa_slot,
+                                               uint32_t token_slot) const noexcept {
+    return d_qsa_k_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+}
+
+fp16_t* StateManager::qsa_vram_v_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
+    return d_qsa_v_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+}
+
+const fp16_t* StateManager::qsa_vram_v_by_slot(uint32_t qsa_slot,
+                                               uint32_t token_slot) const noexcept {
+    return d_qsa_v_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+}
+
+fp16_t* StateManager::qsa_vram_k(uint32_t layer_idx, uint32_t token_slot) noexcept {
+    const int32_t slot = qsa_slot_for_layer(layer_idx);
+    return (slot >= 0 && static_cast<uint32_t>(slot) < num_qsa_layers_)
+               ? qsa_vram_k_by_slot(static_cast<uint32_t>(slot), token_slot)
+               : nullptr;
+}
+
+fp16_t* StateManager::qsa_vram_v(uint32_t layer_idx, uint32_t token_slot) noexcept {
+    const int32_t slot = qsa_slot_for_layer(layer_idx);
+    return (slot >= 0 && static_cast<uint32_t>(slot) < num_qsa_layers_)
+               ? qsa_vram_v_by_slot(static_cast<uint32_t>(slot), token_slot)
+               : nullptr;
+}
+
+fp16_t* StateManager::qsa_indexer_pool_by_slot(uint32_t qsa_slot, uint32_t block_idx) noexcept {
+    const std::size_t max_pool =
+        (static_cast<std::size_t>(cfg_.max_seq_len) + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+    return d_qsa_idx_pool_ +
+           (static_cast<std::size_t>(qsa_slot) * max_pool + block_idx) * kIndexerDim;
+}
+
+const fp16_t* StateManager::qsa_indexer_pool_by_slot(uint32_t qsa_slot,
+                                                     uint32_t block_idx) const noexcept {
+    const std::size_t max_pool =
+        (static_cast<std::size_t>(cfg_.max_seq_len) + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+    return d_qsa_idx_pool_ +
+           (static_cast<std::size_t>(qsa_slot) * max_pool + block_idx) * kIndexerDim;
+}
+
+fp16_t* StateManager::qsa_indexer_tail_by_slot(uint32_t qsa_slot, uint32_t tail_idx) noexcept {
+    return d_qsa_idx_tail_ +
+           (static_cast<std::size_t>(qsa_slot) * kIndexerTailSlots + tail_idx) * kIndexerDim;
+}
+
+const fp16_t* StateManager::qsa_indexer_tail_by_slot(uint32_t qsa_slot,
+                                                     uint32_t tail_idx) const noexcept {
+    return d_qsa_idx_tail_ +
+           (static_cast<std::size_t>(qsa_slot) * kIndexerTailSlots + tail_idx) * kIndexerDim;
+}
+
+fp16_t* StateManager::qsa_indexer_pool(uint32_t layer_idx, uint32_t block_idx) noexcept {
+    const int32_t slot = qsa_slot_for_layer(layer_idx);
+    return (slot >= 0 && static_cast<uint32_t>(slot) < num_qsa_layers_)
+               ? qsa_indexer_pool_by_slot(static_cast<uint32_t>(slot), block_idx)
+               : nullptr;
+}
+
+fp16_t* StateManager::qsa_indexer_tail(uint32_t layer_idx, uint32_t tail_idx) noexcept {
+    const int32_t slot = qsa_slot_for_layer(layer_idx);
+    return (slot >= 0 && static_cast<uint32_t>(slot) < num_qsa_layers_)
+               ? qsa_indexer_tail_by_slot(static_cast<uint32_t>(slot), tail_idx)
+               : nullptr;
+}
+
+fp16_t* StateManager::host_kv_k_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
+    return h_kv_k_
+               ? (h_kv_k_ +
+                  (static_cast<std::size_t>(qsa_slot) * cfg_.max_seq_len + pos) * kAttnKVWidth)
+               : nullptr;
+}
+
+fp16_t* StateManager::host_kv_v_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
+    return h_kv_v_
+               ? (h_kv_v_ +
+                  (static_cast<std::size_t>(qsa_slot) * cfg_.max_seq_len + pos) * kAttnKVWidth)
+               : nullptr;
+}
+
+}  // namespace xcal

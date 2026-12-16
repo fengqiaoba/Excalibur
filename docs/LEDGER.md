@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：`M0 — 基础工程、硬件实测天花板与 llama.cpp 真值导出`（进行中：`M0.1`、`M0.2`、`M0.3` 已完成；下一任务 **`M0.4`**）
+- **当前活跃里程碑**：`M1 — CPU AVX-VNNI 专家池与 GPU gfx1101 基础算子对齐`（`M0.1`–`M0.4` 已全部完成；下一任务 **`M1.1`**）
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
 - **首发目标模型**：`/data/models/UD-Q8_K_XL/`（`Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` 双分片 + `mtp-bf16/mtp-q8_0.gguf`）
@@ -40,7 +40,7 @@
 | `M0.1` | ROCm 10.2.0 检视、CMake+HIP 硬 `RPATH` 骨架与遥测库 | `DONE` | `11d9168` | 零警告通过；`-isystem /opt/rocm/core-10.2/include` + `DT_RPATH` 100% 隔离 `/usr` 7.1；`ScratchSize=0`；`iu8/bf16 WMMA`、`sudot4`、`<hip/atomic>`、`hipBLASLt 10.2`、`AVX-VNNI/WAITPKG`、14 物理核绑核与 `rocprofv3 --hip-trace` 全 PASS | `CMakeLists.txt`, `include/xcal/{config,types,telemetry}.hpp`, `src/core/telemetry.cpp`, `bench/smoke_gfx1101.hip`, `logs/m0_1_*.log` |
 | `M0.2` | 硬件理论上限微基准套件（DRAM/VRAM/WMMA/`hipBLASLt`/PCIe/Doorbell） | `DONE` | `8c81851` | 全部 7 核 `ScratchSize=0`；28 GiB 2MiB 大页 5P+8E `37.76 GB/s` (P/E `1.85×`)；VRAM `539.81 GB/s` / MALL `2,313.18 GB/s`；`iu8` `73.54 TOPS` / `bf16` `75.49 TFLOPS` / `hipBLASLt BB_BB_HPA` `66.52 TFLOPS`；PCIe H2D `27.58` / D2H `28.59 GB/s`；**非对称 Pinned+ReBAR `MOVDIR64B` 40 层门铃 `0.128 ms`**；`GTT=55.44 MiB < 64 MiB`，`VmSwap=0` | `include/xcal/memory_arena.hpp`, `src/core/memory_arena.cpp`, `bench/{bench_roofline.hip,roofline_host.hpp,roofline_kernels.cuh}`, `logs/m0_2_roofline.json` |
 | `M0.3` | 纯净 `llama.cpp` 真值工具编译与逐层参考张量导出 | `DONE` | `0077c9f` | `/data/Avalon-latest` 零修改补编 `llama-cli`/`llama-perplexity`/`llama-eval-callback`；独立链接 `dump_llamacpp_ref`（`RUNPATH=/data/Avalon-latest/build/bin` 隔离 10.2）；确定性导出 `1,795` 个 `.npy` 张量（`2.0 GiB`）：覆盖纯中文、C++、含 `248044` PLE 重置、`L=2100`（`L<=2051` 全留 512 池 vs `L>2051` 512/525 选块）、Layer `0/1/3/39`、`h_nextn`、`result_norm`、`result_output`、`blk.40` MTP 及 20 条贪心前 64 token + 首步 FP32 Logits；`diff_tensors.py --self-check` 全 PASS（展开/融合一致性 `seq1_zh KL=0.0`、`seq4 KL=5.552e-5`）；峰值 `GTT=29.43 MiB < 64 MiB`，`VmSwap=0 kB` | `tools/{dump_llamacpp_ref.cpp,ref_dump_io.hpp,ref_prompts.hpp,build_ref_dumper.sh,diff_tensors.py}`, `ref_dumps/`, `logs/m0_3_*.log` |
-| `M0.4` | `.xcal` 解交织对齐 + 同输入融合 + 65K 草稿表打包器 (`xcal-pack`) | `TODO` | — | — | — |
+| `M0.4` | `.xcal` 解交织对齐 + 同输入融合 + 65K 草稿表打包器 (`xcal-pack`) | `DONE` | `3803c11` | 20 线程 `75.22 s` 完成 `59.92 GiB` 7 容器打包（`dense_gpu 3,910.09 MiB`、`experts_trunk 32,640.00 MiB = 16,320×2MiB`、`experts_mtp 1,536 MiB`、`wsum 1,991.27 MiB`、`tok_embd 515.31 MiB`、`vocab 8.93 MiB` 含升序 `draft_vocab_65k[65536]` + `ple_ngram -> shard2` 零额外磁盘）；保持 4 组同输入融合矩阵不拆并按 16 行 Tile 融合专家/共享专家 `gate+up`；`test_xcal_pack` 全量 CRC64 + 68 稠密张量 + 64 专家 + 1,024 PLE 行共 `381,025,056` 元素反量化对拍 **`max_abs_err = 0.0f`**（逐位零误差），`6,630,400` 块 `w_sum` 零误差；`GTT=29.29 MiB < 64 MiB`，`VmSwap=0 kB` | `include/xcal/pack_format.hpp`, `src/core/pack_loader.cpp`, `tools/{xcal_pack.cpp,gguf_reader.hpp,xcal_draft_vocab.hpp,xcal_pack_io.hpp}`, `tests/test_xcal_pack.cpp`, `packs/qwen4-35b-a3b-q8/`, `logs/m0_4_*.log` |
 | `M1.1` | CPU `AVX-VNNI` 专家内核与异构 P/E 无锁线程池 | `TODO` | — | — | — |
 | `M1.2` | GPU `gfx1101` 基础算子、Decode GEMV 与单进程多臂 ABBA 快筛探针 | `TODO` | — | — | — |
 | `M2.1` | 单层对齐：PLE + Hyper-Connections + 循环层 (DeltaNet 8→1 融合) | `TODO` | — | — | — |

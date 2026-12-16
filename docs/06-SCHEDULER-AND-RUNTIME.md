@@ -49,13 +49,13 @@ sequenceDiagram
 ```
 
 - **全命中快速短路（Fast-Path Bypass）**：当某层 `n_miss_unique == 0`（8 个专家全在显存热池中）时，`k_moe_route_part` 仍写 `gpu_ready_seq` 让 `CPU 0` 滑过该层，但 GPU 端的 `k_moe_merge_hc_combine` **根本不等待 `cpu_done_seq`**，零停顿直奔下一层！
-- **HIP Graph 分段/整图捕获（ROCm 10.2 + `libhipcxx` 系统域原子）**：设备端轻量轮询核统一采用 ROCm 10.2 `<hip/atomic>` 标准原语 `hip::atomic_ref<uint32_t, hip::thread_scope_system>::load(hip::std::memory_order_acquire)` + `__builtin_amdgcn_s_sleep(2)`（或 `__hip_atomic_load`）。借助 ROCm 10.2 `amdrocm-runtime10.2` 增强的 Graph Launch 稳定性，在 `gfx1101` 上实测验证无死锁后，可将 **整整 40 层主干（针对每个固定验证宽度 $T \in \{1, 2, 3, 4, 5\}$ 各捕获 1 张图）捕获为单张 HIP Graph**！一旦单图捕获生效，每步 40 层数百次 Kernel Launch 的驱动提交开销瞬间归零（同时保留「按层切分 40 段小 Graph」作为稳妥回退方案，在 `M4.1` 用 `rocprofv3` 实测核间空隙择优）。
+- **HIP Graph「一形状一张图」精确匹配（单流严禁 Padding 废列）**：设备端轻量轮询核统一采用 ROCm 10.2 `<hip/atomic>` 标准原语 `hip::atomic_ref<uint32_t, hip::thread_scope_system>::load(hip::std::memory_order_acquire)` + `__builtin_amdgcn_s_sleep(2)`。针对每个实际验证宽度 $T \in \{1, 2, 3, 4\}$ **分别预捕获 1 张独立 40 层 HIP Graph**——单流推理每轮按草稿实际送验数 $T = 1 + S_{\text{act}}$ 精确调用对应宽度的 Graph，**严禁在单流下无脑补齐固定宽度 Padding 列**（实测单流多验废列不仅浪费 GPU，更会白白触发额外的 CPU 未命中冷专家读取导致显著倒退；同时保留 40 段分层小 Graph 作为回退对照，在 `M4.1` 用 `rocprofv3` 择优）。
 
 ---
 
-## 2. Prefill 双缓冲 PCIe 流式调度（$T \le 16384$）
+## 2. Prefill 微批（`chunk = 512 / 1024`）双缓冲 PCIe 流式调度
 
-在 Prefill 大块输入（如 `T = 8192` 或 `16384`）时，每层 256 个专家几乎都会被不同 token 命中，此时把非常驻专家经 PCIe 4.0 x16 批量流式搬进 GPU 跑 `iu8 WMMA` 矩阵核（148 TOPS）远快于让 CPU 做大矩阵乘：
+任意长输入（如 16K–290K）在引擎内部统一拆分为 **`chunk = 512` 或 `1024` token 的微批**循环推进（将激活常驻工作区锁死在 `48 MiB`，省出 `+172 MiB` 显存常驻热专家）。在每个微批内，每层 256 个专家几乎都会被命中，把非常驻专家经 PCIe 4.0 x16 批量流式搬进 GPU 跑 `iu8 WMMA` 矩阵核（148 TOPS）远快于让 CPU 做大矩阵乘：
 - **两条独立硬件队列**：`stream_compute`（计算流） + `stream_sdma`（异步 H2D DMA 流，配 2 个 `96 MiB` 乒乓显存暂存区；若某层未驻留显存的非空专家总大小 `> 96 MiB`，自动按 `30` 个专家一批分 5–6 次乒乓流转，全部与计算重叠）：
   1. `stream_compute` 跑第 `l` 层的 `HC + GDN/QSA + HC_FFN + Router + 显存常驻专家 WMMA` 期间，`stream_sdma` 从 2 MiB 巨页池并行 DMA 搬入非常驻被激活专家。
   2. 仅通过轻量级 `hipEventRecord` / `hipStreamWaitEvent` 在双缓冲批次间同步（Prefill 每层耗时达 `100+ ms`，微秒级 Event 同步开销占比 `< 0.05%`）。
@@ -66,11 +66,13 @@ sequenceDiagram
 
 严格复刻 `docs/03-FORWARD-PASS-MATH.md` §2g–2h 的 `llama.cpp` 原生无损状态机（默认草稿步数 $S = 3$，验证批次宽度 $K = S + 1 = 4$）：
 
-1. **草稿阶段（Drafting $i = 0 \dots S-1$，运行 `blk.40` 单层图）**：
-   - **第 $i = 0$ 步（顺带刷新上一轮已接受 token 的真实 $h^{\text{tgt}}$ KV）**：将上一轮延迟刷新的 $a_{\text{prev}}$ 个已接受三元组 `output=false` 与当前锚点 `(x_{t+1}, pos=t+1, h_t^tgt)` (`output=true`) 合并为一个微型 batch ($T_{\text{dft}} \le 4$) 送入 `blk.40`：`output=false` 的行仅写入 `blk.40` 的精确 KV/Indexer 并在进 MoE 前直接裁剪掉（**省掉 100% 追赶行的 MoE 开销**！），仅对最后一行跑 `blk.40` MoE + `nextn.hc_head_*` + 共享 `output.weight` 采样出 $\hat{x}_{t+2}$ 并导出自链状态 $h_{t+1}^{\text{mtp}} \in \mathbb{R}^{8192}$。
-   - **第 $i = 1 \dots S-1$ 步**：单 token 运行 `blk.40` 喂入 `(\hat{x}_{t+1+i}, t+1+i, h_{t+i}^mtp)`，依次产出 $\hat{x}_{t+3}, \dots, \hat{x}_{t+1+S}$。
-2. **主干单次并行验证（Target Verify，宽度 $K = S + 1 = 4$）**：
-   - 40 层主干单次前向处理 `[x_{t+1}, \hat{x}_{t+2}, \dots, \hat{x}_{t+1+S}]`，产出 $S+1$ 组真实全词表 Logits 与真实 4 流隐藏态 $h_{t+1}^{\text{tgt}} \dots h_{t+1+S}^{\text{tgt}}$。
+1. **草稿阶段（Drafting $i = 0 \dots S-1$，65K 高频提案头 + `min-p` 早停 + 可选前文 Copy）**：
+   - **可选零成本前文 `n-gram / suffix copy` 旁路**：在代码重构/结构化重复负载下，若当前末尾 `min_match ≥ 4` token 在前文唯一/高置信匹配，可直接提取后续 `≤ 3` 个候选 token 跳过 `blk.40` 送主干严格验证（自由文本或连续未命中时自动休眠零开销）。
+   - **第 $i = 0$ 步（顺带刷新上一轮已接受 token 的真实 $h^{\text{tgt}}$ KV）**：将上一轮延迟刷新的 $a_{\text{prev}}$ 个已接受三元组 `output=false` 与当前锚点 `(x_{t+1}, pos=t+1, h_t^tgt)` (`output=true`) 合并送入 `blk.40`：`output=false` 的行仅写入 `blk.40` 的精确 KV/Indexer 并在进 MoE 前直接裁剪掉（**省掉 100% 追赶行的 MoE 开销**！），仅对最后一行跑 `blk.40` MoE + `nextn.hc_head_*`。
+   - **65K 升序高频提案头（Zero-Duplicate Proposal Head Overlay）**：草稿 LM Head 不扫 `510 MiB` 的全量 `248,320` 词表，而是调用 `k_gemv_q8s_w32` 按 `draft_vocab_65k[65536]` 升序 Gather 仅 **`134.6 MiB`** 高频行，采样出草稿 token 并映射回原词表 ID（每轮 3 步草稿直省 **`1.13 GiB` 显存读流量**！）。
+   - **单流草稿置信度早停（Draft `min-p` Confidence Stopper）**：第 $i$ 步采样前检查草稿分布最高概率 $p_{\max}$；若 $p_{\max} < \tau_{\text{draft}}$（在 `M5.1` 实测校准最优拐点，典型 `0.45–0.65`），立即停止后续第 $i+1 \dots S-1$ 步串行猜词，直接按当前有效草稿数 $S_{\text{act}}$ 送主干 `T = 1 + S_act` Graph 验证——**防止低置信度废草稿白白增加主干验证宽度与 CPU 未命中专家读取**（严禁开启任何吞分歧的有损宽松验证！）。
+2. **主干单次并行无损验证（Target Verify，动态打包宽度 $K = 1 + S_{\text{act}} \in [1..4]$）**：
+   - 40 层主干匹配对应宽度 $K$ 的预捕获 HIP Graph，处理 `[x_{t+1}, \hat{x}_{t+2}, \dots, \hat{x}_{t+1+S_{\text{act}}}]`，**使用完整 `248,320` 全词表 `output.weight`** 产出真实全词表 Logits 与 4 流隐藏态 $h^{\text{tgt}}$——**确保最终输出分布与无投机基线 100% 数学等价**！
    - 贪心（`temp=0`）或精确拒绝采样（Rejection Sampling，`temp>0` 保持严格目标分布无偏！）判定接受前 $a \in [0, S]$ 个草稿 token，并从第 $a$ 个位置的目标分布直接采样出奖励 token $x_{t+2+a}$（单步总产出 **$1 + a \in [1..4]$ 个真实 token**）。
 3. **微秒级无损回滚（当拒绝数 $R = S - a > 0$ 时）**：
    - **10 层主干 QSA KV + 索引器**：仅将序列长度游标 `kv_len` 回退 $R$（`O(1)` 零拷贝）；若最后 1 个 4-token 池化块跨越截断边界，清除其 `pooled_valid` 标记即可。
@@ -82,9 +84,10 @@ sequenceDiagram
 
 ## 4. 会话前缀缓存与现网无缝接入 (`:18080` + `llm-switch`)
 
-1. **会话前缀缓存（Prefix & Recurrent Checkpoint Cache）**：
-   - 难点：混合架构不仅要缓存 10 层 QSA KV，**还必须绑定对应位置的 30 层 GDN 状态（`63.1 MiB`/检查点）**，否则前缀命中也无法从中间续算循环层！
-   - 方案：在主存维护一个环形检查点池（96 GB 下默认 **8 个检查点 × `63.1 MiB` ≈ `505 MiB`**，128 GB 下扩至 64 个检查点），自动在 System Prompt 结尾、每条用户/助手轮次结尾及每 `8,192` token 边界打快照。多轮对话续聊（包括客户端剥离 `<think>...</think>` 后的历史重发）直接定位最长公共前缀检查点，只重算几十到几百个增量 token，实现 **次轮 TTFT `< 120–500 ms`**。
+1. **内存级前缀检查点缓存 + NVMe 整序列「会话水合（Session Hydration）」**：
+   - **带宽铁律**：NVMe 4 KiB 随机读仅 `~0.4 GB/s`，**严禁把 SSD 当作逐 token 的 KV 换页层**；逐 token 512K 稀疏读取只走主存锁页缓冲（`Tier-512K`），SSD 专职**整序列大块顺序持久化恢复（`3–5 GB/s`）**。
+   - **内存环形检查点**：在主存维护环形检查点池（96 GB 下 **8 槽 × `63.1 MiB` ≈ `505 MiB`** 绑定对应位置的 30 层 GDN 状态 + QSA 游标，128 GB 下扩至 64 槽），多轮对话直接命中公共前缀，**次轮 TTFT `< 120–500 ms`**。
+   - **NVMe 磁盘会话水合（冷重启 `~20×` 提速）**：在 `xcal-server` 收到 `SIGTERM` / `llm-switch` 干净停机或长会话检查点落盘时，将整序列完整状态镜像（**`10+1 层 QSA KV + k_pool 池化索引 + 30 层 GDN S 矩阵 + 6 槽 conv 历史 + blk.1 PLE conv + MTP 待刷新队列 + 模型/量化/配置指纹 + 前缀 token SHA-256`**）通过 `临时文件 + rename` 原子写入 `/data/Excalibur/session_cache/`（配 LRU 容量上限自动清理）。服务重启后匹配前缀指纹即可用 NVMe 顺序读在 **1.5–4 秒内原地复活 130K–290K 超长会话**，仅对末尾新增 token 做增量 Prefill（贪心输出与全量冷 Prefill **SHA-256 100% 一致**；任何指纹/校验不匹配自动安全回退全量 Prefill）。
 2. **线上服务接口与 `llm-switch` 热切兼容**：
    - 守护进程 `xcal-server` 监听 **`127.0.0.1:18080`**，原生实现与现网 `ai_gateway.py` 100% 兼容的端点：`GET /health`、`GET /v1/models`、`POST /v1/chat/completions`（流式 SSE & 非流式，内置 `qwen4` Tiktoken 分词、Jinja 子集渲染 `<think>` / `reasoning_effort`、`<tool_call>` 解析，以及 `timings` 吞吐字段方便 `qwen4_ab_r2.py` 和 `stress_dilution_cache.py` 直接读取！）。
    - 新增 `~/.config/systemd/user/excalibur-qwen4-512k.service` 与 `~/.config/llm-profiles/excalibur.conf`（`HUGEPAGES=16500`），让你随时用 `llm-switch excalibur` 与 `llm-switch qwen4`（Strata）一键秒级 A/B 切换或回滚，**现网外网隧道、API Key 鉴权与 WeMM Embedding 零改动**。

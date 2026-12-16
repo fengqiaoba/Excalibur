@@ -1,0 +1,34 @@
+# Excalibur
+
+**Excalibur** 是专为单台本地大模型主机 **`fengqiao-ai-pc`（AMD Radeon RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + 96→128 GB DDR4）** 从零打造的专属 C++20 / HIP 混合推理引擎。
+
+- **零通用性包袱**：只编译 `--offload-arch=gfx1101`（RDNA3 Wave32 + 原生 `iu8`/`bf16` WMMA）与 `-march=raptorlake`（`AVX2` + `AVX-VNNI` + `WAITPKG`），模型维度全部编译期特化。
+- **首发模型与数值基准**：首发针对 `Qwen4-35B-A3B` (`UD-Q8_K_XL`，`qwen4exp` 架构，40 层主干 + `blk.40` 原生同源 MTP + `20.27 GiB` PLE，完整支持 **512K 上下文**)，数学与数值 100% 对齐纯净 **`llama.cpp`**（本机 `/data/Avalon-latest`）。
+- **六大专属结构优势**：
+  1. **`.xcal` 无损解交织对齐格式**：彻底消除原始 GGUF `block_q8_0` 34 字节非对齐访存惩罚，且全模型仅需 `Q8_0` + `BF16` + `F32` 算子（零 K-quant/I-quant）。
+  2. **零同步门铃交接（Zero-Sync Doorbell）**：16 GiB ReBAR / 锁页缓存行 + `CPU 0` `umwait` 微秒级握手，消灭每步 80 次驱动事件同步开销。
+  3. **异构大小核无锁抢占**：`5P (2,4,6,8,10) + 8E (12..19)` 物理核运行 `AVX-VNNI` (`vpdpbusd` + 离线预存块和补偿) 无锁 Tile 队列，消灭大小核木桶等待。
+  4. **512K 原生 QSA 分层存储**：11 层紧凑 4-token 池化索引器全量 512K 仅占 **`352 MiB` 显存**，使 512K 满血模式下仍能在显存常驻 **`3,344` 个热专家（较 Strata 现网 `2,419` 槽多出 +38%！）**。
+  5. **同源 `blk.40` MTP + `gdn_replay` 延迟提交回滚**：省去每步 `300 MiB` 循环状态快照拷贝。
+  6. **现网无缝热切**：监听 `127.0.0.1:18080` 直连 `ai_gateway.py`，兼容 `llm-switch` 一键切换与全部现有压测验收脚本。
+
+---
+
+## 文档导航（按需读取，切勿在新对话一次性全读）
+
+> **新开对话开始写代码前，请先阅读 [`docs/09-SESSION-PLAYBOOK.md`](docs/09-SESSION-PLAYBOOK.md) 获取直接复制粘贴的启动 Prompt 与防上下文膨胀规范！**
+
+| 文档路径 | 职责与核心内容 | 何时读取 |
+|---|---|---|
+| [`docs/LEDGER.md`](docs/LEDGER.md) | **跨对话唯一状态账本**：当前进度、硬件实测天花板表、各任务 Commit 与验收结果 | **每个新对话必读 & 收工必更** |
+| [`docs/09-SESSION-PLAYBOOK.md`](docs/09-SESSION-PLAYBOOK.md) | **跨对话开发作战手册**：如何做到「零上下文死命压缩、零 30s 静默断流」及通用启动 Prompt | **开新对话前复制 Prompt** |
+| [`docs/08-ROADMAP-AND-TASKS.md`](docs/08-ROADMAP-AND-TASKS.md) | **标准源码目录树 + `M0.1`→`M8.1` 共 15 个原子任务实施书**（含精确产出文件与定量过关门禁） | **每个新对话按任务 ID 查对应小节** |
+| [`docs/00-ARCHITECTURE.md`](docs/00-ARCHITECTURE.md) | 总体架构拓扑、物理天花板（Roofline）核算、96 GB → 128 GB 内存扩容演进规划 | 全局架构理解 |
+| [`docs/01-HARDWARE-AND-ENV.md`](docs/01-HARDWARE-AND-ENV.md) | 实机硬件与工具链基线：ROCm 7.1 `/usr` + `rocm-shim` CMake 配方、`gfx1101` 参数、`14600KF` 大小核编号与静态巨页 | `M0.1`, `M0.2`, `M1.1` |
+| [`docs/02-MODEL-QWEN4-SPEC.md`](docs/02-MODEL-QWEN4-SPEC.md) | `Qwen4-35B-A3B` (`UD-Q8_K_XL`) 精确超参、40+1 层混合拓扑、全张量字节表与 `Q8_0` 34B 对齐分析 | `M0.4`, `M5.1` |
+| [`docs/03-FORWARD-PASS-MATH.md`](docs/03-FORWARD-PASS-MATH.md) | **`llama.cpp` (`qwen4exp.cpp`) 逐算子精确数学公式**、累加精度规则、`gdn_replay` 回滚与 `cb_eval` 对拍张量名 | `M0.3`, `M1`–`M6` 按子层按需读 |
+| [`docs/04-WEIGHT-FORMAT-AND-MEMORY.md`](docs/04-WEIGHT-FORMAT-AND-MEMORY.md) | `.xcal` 解交织零拷贝权重格式、16 GiB 显存四档（32K/128K/256K/512K）精确预算与热专家缓存设计 | `M0.4`, `M3.1`, `M4.1`, `M7.1` |
+| [`docs/05-KERNELS-GPU-AND-CPU.md`](docs/05-KERNELS-GPU-AND-CPU.md) | CPU `AVX-VNNI` (`vpdpbusd` 符号平移) 与 GPU `gfx1101` Wave32 Decode / 原生 `iu8` & `bf16` WMMA Prefill 算子规格 | `M1.1`, `M1.2`, `M2`, `M6` |
+| [`docs/06-SCHEDULER-AND-RUNTIME.md`](docs/06-SCHEDULER-AND-RUNTIME.md) | 零同步门铃协议、HIP Graph 捕获、Prefill 双缓冲 DMA、MTP 自链验证状态机、前缀检查点与 `:18080` 服务集成 | `M0.2`, `M4.1`, `M5.1`, `M7.1` |
+| [`docs/07-VERIFICATION-AND-PARITY.md`](docs/07-VERIFICATION-AND-PARITY.md) | `llama.cpp` 三层无损对拍门禁阈值表、两套现网验收脚本与四大硬件稳定性死线（零 Spill / 零 GTT 溢出 / 零 Swap） | `M0.3`, `M2`–`M7` 验收必查 |
+| [`docs/appendix/`](docs/appendix/) | 实机环境完整巡检原始报告 (`ENV_SURVEY_RAW.md`) 与全量 GGUF + 视觉 `mmproj` 清单 (`GGUF_FULL_INVENTORY.md`) | `M8.1` 或深挖底层细节时查阅 |

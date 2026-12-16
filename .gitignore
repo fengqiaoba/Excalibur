@@ -1,0 +1,35 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# Compiled binaries & libraries
+*.o
+*.obj
+*.so
+*.so.*
+*.a
+*.hsaco
+*.hipfb
+*.bc
+*.s
+*.ii
+
+# Packed model artifacts, GGUF links, reference dumps, benchmark raw logs
+*.gguf
+*.xcal
+*.bin
+ref_dumps/
+bench_logs/
+logs/
+*.log
+
+# Python / OS / Editor
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json

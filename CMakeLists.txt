@@ -161,6 +161,8 @@ foreach(_hip_src
     src/hip/moe_route_merge.hip
     src/hip/ple_kernels.hip
     src/hip/gdn_decode.hip
+    src/hip/prefill/wmma_bf16_gemm.hip
+    src/hip/prefill/wmma_iu8_moe.hip
     src/runtime/state_manager.cpp
 )
     if(EXISTS "${PROJECT_SOURCE_DIR}/${_hip_src}")
@@ -177,7 +179,10 @@ if(XCAL_HIP_SOURCES)
     add_library(xcal_hip STATIC ${XCAL_HIP_SOURCES} ${_xcal_hip_extra_cxx})
     xcal_configure_target(xcal_hip)
     target_include_directories(xcal_hip PRIVATE "${PROJECT_SOURCE_DIR}")
-    target_link_libraries(xcal_hip PUBLIC xcal_core)
+    target_link_libraries(xcal_hip PUBLIC
+        xcal_core
+        roc::hipblaslt
+    )
     target_link_libraries(xcal_hip PRIVATE
         hip::device
         libhipcxx::libhipcxx
@@ -227,4 +232,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_server_hydration.cpp" AND TARGET xca
     xcal_configure_target(test_server_hydration)
     target_include_directories(test_server_hydration PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_server_hydration PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_prefill_parity.cpp" AND TARGET xcal_hip)
+    add_executable(test_prefill_parity tests/test_prefill_parity.cpp)
+    xcal_configure_target(test_prefill_parity)
+    target_include_directories(test_prefill_parity PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_prefill_parity PRIVATE xcal_hip)
 endif()

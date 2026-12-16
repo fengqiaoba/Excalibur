@@ -1,0 +1,1007 @@
+#include "xcal/prefill_ops.hpp"
+
+#include <hip/hip_runtime.h>
+#include <hipblaslt/hipblaslt.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <vector>
+
+#include "src/hip/hip_utils.hpp"
+
+namespace xcal {
+
+const char* bf16_gemm_backend_name(Bf16GemmBackend b) noexcept {
+    switch (b) {
+        case Bf16GemmBackend::kAutoBest:      return "auto_best";
+        case Bf16GemmBackend::kCustomWmma128: return "wmma_bf16_128x128x32";
+        case Bf16GemmBackend::kCustomWmma64:  return "wmma_bf16_64x64x32";
+        case Bf16GemmBackend::kHipBlasLt:     return "hipblaslt_10.2_bb_hpa";
+        default:                              return "unknown";
+    }
+}
+
+namespace {
+
+using namespace hip_detail;
+
+using v16s = short __attribute__((ext_vector_type(16)));
+using v8f = float __attribute__((ext_vector_type(8)));
+
+struct alignas(16) PairU4 {
+    uint4 lo;
+    uint4 hi;
+};
+static_assert(sizeof(PairU4) == 32);
+
+#if defined(__HIP_DEVICE_COMPILE__)
+XCAL_DEVICE XCAL_ALWAYS_INLINE uint16_t dev_f32_to_bf16_rne(float v) noexcept {
+    const uint32_t u = __builtin_bit_cast(uint32_t, v);
+    if ((u & 0x7fffffffU) > 0x7f800000U) {
+        return static_cast<uint16_t>((u >> 16U) | 0x0040U);
+    }
+    const uint32_t bias = 0x00007fffU + ((u >> 16U) & 1U);
+    return static_cast<uint16_t>((u + bias) >> 16U);
+}
+
+XCAL_DEVICE XCAL_ALWAYS_INLINE uint32_t pack_f32x2_to_bf16x2(float f0, float f1) noexcept {
+    const uint32_t b0 = dev_f32_to_bf16_rne(f0);
+    const uint32_t b1 = dev_f32_to_bf16_rne(f1);
+    return b0 | (b1 << 16U);
+}
+
+XCAL_DEVICE XCAL_ALWAYS_INLINE uint4 pack_f32x8_to_bf16x8(const float4& lo,
+                                                          const float4& hi) noexcept {
+    return uint4{
+        pack_f32x2_to_bf16x2(lo.x, lo.y),
+        pack_f32x2_to_bf16x2(lo.z, lo.w),
+        pack_f32x2_to_bf16x2(hi.x, hi.y),
+        pack_f32x2_to_bf16x2(hi.z, hi.w),
+    };
+}
+#endif
+
+// ----------------------------------------------------------------------------
+// 1. Vectorized FP32 <-> BF16 Conversion Kernels (ScratchSize == 0)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 4) void k_cast_f32_to_bf16(
+    const float* __restrict__ src,
+    bf16_t* __restrict__ dst,
+    std::size_t count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::size_t vec_cnt = count >> 2U;
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+
+    const auto* src4 = reinterpret_cast<const float4*>(src);
+    auto* dst2 = reinterpret_cast<uint2*>(dst);
+    for (std::size_t i = tid; i < vec_cnt; i += stride) {
+        const float4 v = src4[i];
+        dst2[i] = uint2{pack_f32x2_to_bf16x2(v.x, v.y), pack_f32x2_to_bf16x2(v.z, v.w)};
+    }
+    const std::size_t tail_base = vec_cnt << 2U;
+    for (std::size_t j = tail_base + tid; j < count; j += stride) {
+        dst[j].bits = dev_f32_to_bf16_rne(src[j]);
+    }
+#else
+    (void)src; (void)dst; (void)count;
+#endif
+}
+
+__global__ __launch_bounds__(256, 4) void k_cast_bf16_to_f32(
+    const bf16_t* __restrict__ src,
+    float* __restrict__ dst,
+    std::size_t count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::size_t vec_cnt = count >> 2U;
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+
+    const auto* src2 = reinterpret_cast<const uint2*>(src);
+    auto* dst4 = reinterpret_cast<float4*>(dst);
+    for (std::size_t i = tid; i < vec_cnt; i += stride) {
+        const uint2 p = src2[i];
+        float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f;
+        unpack_bf16x2(p.x, f0, f1);
+        unpack_bf16x2(p.y, f2, f3);
+        dst4[i] = float4{f0, f1, f2, f3};
+    }
+    const std::size_t tail_base = vec_cnt << 2U;
+    for (std::size_t j = tail_base + tid; j < count; j += stride) {
+        dst[j] = dev_bf16_bits_to_f32(src[j].bits);
+    }
+#else
+    (void)src; (void)dst; (void)count;
+#endif
+}
+
+// High-precision 2-term BF16 split: X_f32 ≈ X_hi_bf16 + X_lo_bf16 (15-bit effective mantissa)
+__global__ __launch_bounds__(256, 4) void k_split_f32_to_bf16_hi_lo(
+    const float* __restrict__ src,
+    bf16_t* __restrict__ dst_hi,
+    bf16_t* __restrict__ dst_lo,
+    std::size_t count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::size_t vec_cnt = count >> 1U;
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+
+    const auto* src2 = reinterpret_cast<const float2*>(src);
+    auto* hi2 = reinterpret_cast<uint32_t*>(dst_hi);
+    auto* lo2 = reinterpret_cast<uint32_t*>(dst_lo);
+    for (std::size_t i = tid; i < vec_cnt; i += stride) {
+        const float2 v = src2[i];
+        const uint16_t h0 = dev_f32_to_bf16_rne(v.x);
+        const uint16_t h1 = dev_f32_to_bf16_rne(v.y);
+        const uint16_t l0 = dev_f32_to_bf16_rne(v.x - dev_bf16_bits_to_f32(h0));
+        const uint16_t l1 = dev_f32_to_bf16_rne(v.y - dev_bf16_bits_to_f32(h1));
+        hi2[i] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16U);
+        lo2[i] = static_cast<uint32_t>(l0) | (static_cast<uint32_t>(l1) << 16U);
+    }
+    if ((count & 1U) != 0U && tid == 0U) {
+        const float v = src[count - 1U];
+        const uint16_t h = dev_f32_to_bf16_rne(v);
+        dst_hi[count - 1U].bits = h;
+        dst_lo[count - 1U].bits = dev_f32_to_bf16_rne(v - dev_bf16_bits_to_f32(h));
+    }
+#else
+    (void)src; (void)dst_hi; (void)dst_lo; (void)count;
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// 2. Zero-Bank-Conflict XOR-Swizzled Double-Buffered Wave32 BF16 WMMA GEMM
+//    Row = 32 bf16 = 64 B = 4 x uint4. XOR swizzle: phys_u4 = u4 ^ ((r >> 1) & 3)
+//    Guarantees 0 LDS bank conflicts on BOTH ds_write_b128 and ds_read_b128!
+//    Template instantiated for (BM=128, BN=128, 8 Waves) & (BM=64, BN=64, 4 Waves).
+// ----------------------------------------------------------------------------
+template <int BM, int BN, int Threads, int MinWgs,
+          bool InputF32, bool OutputBf16, bool RoundOutBf16, bool AccumulateC = false>
+__global__ __launch_bounds__(Threads, MinWgs) void k_wmma_bf16_xor_db(
+    const void* __restrict__ a_ptr,      // [M, K] float or bf16_t (K % 32 == 0)
+    const bf16_t* __restrict__ b_bf16,   // [N, K] bf16_t
+    void* __restrict__ c_ptr,            // [M, N] float or bf16_t
+    uint32_t M,
+    uint32_t N,
+    uint32_t K) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    static_assert((BM == 128 && BN == 128 && Threads == 256) ||
+                  (BM == 64 && BN == 64 && Threads == 128));
+    constexpr uint32_t kBK = 32U;
+    constexpr uint32_t kLoadsA = (BM * 4U) / Threads;  // 2 for both 128x128/256 and 64x64/128
+    constexpr uint32_t kLoadsB = (BN * 4U) / Threads;  // 2
+    constexpr uint32_t kWaveCols = (BN == 128) ? 64U : 32U;
+    constexpr uint32_t kNTilesPerWave = kWaveCols / 16U;  // 4 or 2
+
+    __shared__ uint4 s_a[2][BM][4];
+    __shared__ uint4 s_b[2][BN][4];
+
+    // L2 cache-blocking 2D tile swizzle (group of 8 M-tiles)
+    const uint32_t num_pid_m = (M + BM - 1U) / BM;
+    const uint32_t num_pid_n = (N + BN - 1U) / BN;
+    const uint32_t pid = blockIdx.x;
+    const uint32_t group_span = 8U * num_pid_n;
+    const uint32_t group_id = pid / group_span;
+    const uint32_t first_m = group_id * 8U;
+    const uint32_t group_m = min(num_pid_m - first_m, 8U);
+    const uint32_t pid_m = first_m + (pid % group_m);
+    const uint32_t pid_n = (pid % group_span) / group_m;
+
+    const uint32_t bm = pid_m * BM;
+    const uint32_t bn = pid_n * BN;
+    if (bm >= M || bn >= N) {
+        return;
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t idx = lane & 15U;
+    const uint32_t half = lane >> 4U;
+
+    const uint32_t wm = (wave_id >> 1U) * 32U;
+    const uint32_t wn = (wave_id & 1U) * kWaveCols;
+    const bool full_tile = (bm + BM <= M) && (bn + BN <= N);
+
+    auto load_a_u4 = [&](uint32_t r, uint32_t u4, uint32_t k0) noexcept -> uint4 {
+        if (!full_tile && (bm + r >= M)) {
+            return uint4{0U, 0U, 0U, 0U};
+        }
+        const std::size_t off = static_cast<std::size_t>(bm + r) * K + k0 + u4 * 8U;
+        if constexpr (InputF32) {
+            const auto* af = static_cast<const float*>(a_ptr) + off;
+            const float4 lo = *reinterpret_cast<const float4*>(af);
+            const float4 hi = *reinterpret_cast<const float4*>(af + 4U);
+            return pack_f32x8_to_bf16x8(lo, hi);
+        } else {
+            const auto* ab = static_cast<const uint16_t*>(a_ptr) + off;
+            return *reinterpret_cast<const uint4*>(ab);
+        }
+    };
+
+    auto load_b_u4 = [&](uint32_t r, uint32_t u4, uint32_t k0) noexcept -> uint4 {
+        if (!full_tile && (bn + r >= N)) {
+            return uint4{0U, 0U, 0U, 0U};
+        }
+        const std::size_t off = static_cast<std::size_t>(bn + r) * K + k0 + u4 * 8U;
+        return *reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(b_bf16) + off);
+    };
+
+    v8f acc[2][kNTilesPerWave];
+    #pragma unroll
+    for (uint32_t m = 0; m < 2U; ++m) {
+        #pragma unroll
+        for (uint32_t n = 0; n < kNTilesPerWave; ++n) {
+            acc[m][n] = v8f{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    // Prologue: load k0 = 0 into stage 0
+    #pragma unroll
+    for (uint32_t ld = 0; ld < kLoadsA; ++ld) {
+        const uint32_t lin = tid + ld * Threads;
+        const uint32_t r = lin >> 2U;
+        const uint32_t u4 = lin & 3U;
+        s_a[0][r][u4 ^ ((r >> 1U) & 3U)] = load_a_u4(r, u4, 0U);
+    }
+    #pragma unroll
+    for (uint32_t ld = 0; ld < kLoadsB; ++ld) {
+        const uint32_t lin = tid + ld * Threads;
+        const uint32_t r = lin >> 2U;
+        const uint32_t u4 = lin & 3U;
+        s_b[0][r][u4 ^ ((r >> 1U) & 3U)] = load_b_u4(r, u4, 0U);
+    }
+    __syncthreads();
+
+    uint32_t stage = 0U;
+    for (uint32_t k0 = 0; k0 < K; k0 += kBK) {
+        const uint32_t next_k = k0 + kBK;
+        uint4 pre_a[kLoadsA];
+        uint4 pre_b[kLoadsB];
+        if (next_k < K) {
+            #pragma unroll
+            for (uint32_t ld = 0; ld < kLoadsA; ++ld) {
+                const uint32_t lin = tid + ld * Threads;
+                pre_a[ld] = load_a_u4(lin >> 2U, lin & 3U, next_k);
+            }
+            #pragma unroll
+            for (uint32_t ld = 0; ld < kLoadsB; ++ld) {
+                const uint32_t lin = tid + ld * Threads;
+                pre_b[ld] = load_b_u4(lin >> 2U, lin & 3U, next_k);
+            }
+        }
+
+        #pragma unroll
+        for (uint32_t kp = 0; kp < 2U; ++kp) {
+            const uint32_t u0 = kp * 2U;
+            const uint32_t u1 = u0 + 1U;
+
+            v16s ra[2];
+            #pragma unroll
+            for (uint32_t m = 0; m < 2U; ++m) {
+                const uint32_t r = wm + m * 16U + idx;
+                const uint32_t sw = (r >> 1U) & 3U;
+                ra[m] = __builtin_bit_cast(v16s, PairU4{s_a[stage][r][u0 ^ sw], s_a[stage][r][u1 ^ sw]});
+            }
+
+            #pragma unroll
+            for (uint32_t n = 0; n < kNTilesPerWave; ++n) {
+                const uint32_t c = wn + n * 16U + idx;
+                const uint32_t sw = (c >> 1U) & 3U;
+                const v16s rb = __builtin_bit_cast(
+                    v16s, PairU4{s_b[stage][c][u0 ^ sw], s_b[stage][c][u1 ^ sw]});
+                acc[0][n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ra[0], rb, acc[0][n]);
+                acc[1][n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ra[1], rb, acc[1][n]);
+            }
+        }
+
+        if (next_k < K) {
+            const uint32_t nxt = stage ^ 1U;
+            #pragma unroll
+            for (uint32_t ld = 0; ld < kLoadsA; ++ld) {
+                const uint32_t lin = tid + ld * Threads;
+                const uint32_t r = lin >> 2U;
+                const uint32_t u4 = lin & 3U;
+                s_a[nxt][r][u4 ^ ((r >> 1U) & 3U)] = pre_a[ld];
+            }
+            #pragma unroll
+            for (uint32_t ld = 0; ld < kLoadsB; ++ld) {
+                const uint32_t lin = tid + ld * Threads;
+                const uint32_t r = lin >> 2U;
+                const uint32_t u4 = lin & 3U;
+                s_b[nxt][r][u4 ^ ((r >> 1U) & 3U)] = pre_b[ld];
+            }
+            stage = nxt;
+            __syncthreads();
+        }
+    }
+
+    // Epilogue store
+    #pragma unroll
+    for (uint32_t m = 0; m < 2U; ++m) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t gm = bm + wm + m * 16U + static_cast<uint32_t>(i * 2) + half;
+            if (full_tile || gm < M) {
+                #pragma unroll
+                for (uint32_t n = 0; n < kNTilesPerWave; ++n) {
+                    const uint32_t gn = bn + wn + n * 16U + idx;
+                    if (full_tile || gn < N) {
+                        const float val = acc[m][n][i];
+                        const std::size_t out_idx = static_cast<std::size_t>(gm) * N + gn;
+                        if constexpr (OutputBf16) {
+                            static_cast<bf16_t*>(c_ptr)[out_idx].bits = dev_f32_to_bf16_rne(val);
+                        } else if constexpr (RoundOutBf16) {
+                            static_cast<float*>(c_ptr)[out_idx] =
+                                dev_bf16_bits_to_f32(dev_f32_to_bf16_rne(val));
+                        } else if constexpr (AccumulateC) {
+                            static_cast<float*>(c_ptr)[out_idx] += val;
+                        } else {
+                            static_cast<float*>(c_ptr)[out_idx] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)a_ptr; (void)b_bf16; (void)c_ptr; (void)M; (void)N; (void)K;
+#endif
+}
+
+// ----------------------------------------------------------------------------
+// 3. Shared Expert Tile16 SwiGLU & Scalar Sigmoid Gate Kernels
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 4) void k_swiglu_tile16_f32_prefill(
+    const float* __restrict__ gate_up_f32,  // [n_tokens, 2 * ffn_dim] kTile16GateUp
+    uint32_t ffn_dim,
+    uint32_t total_elems,
+    float* __restrict__ out_h_f32) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
+    if (idx >= total_elems) {
+        return;
+    }
+    const uint32_t t = idx / ffn_dim;
+    const uint32_t sub = idx % ffn_dim;
+    const uint32_t g_col = gate_up_fused_row(false, sub);
+    const uint32_t u_col = g_col + kGateUpTileRows;
+    const std::size_t base = static_cast<std::size_t>(t) * (2U * ffn_dim);
+    out_h_f32[idx] = dev_silu(gate_up_f32[base + g_col]) * gate_up_f32[base + u_col];
+#else
+    (void)gate_up_f32; (void)ffn_dim; (void)total_elems; (void)out_h_f32;
+#endif
+}
+
+__global__ __launch_bounds__(256, 4) void k_shexp_gate_scale_prefill(
+    const float* __restrict__ w_gate_f32,
+    const float* __restrict__ x_f32,
+    const float* __restrict__ shexp_in,
+    uint32_t hidden_dim,
+    float* __restrict__ shexp_out) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ float s_wave_dot[8];
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+
+    const float* xt = x_f32 + static_cast<std::size_t>(t) * hidden_dim;
+    float dot = 0.0f;
+    for (uint32_t i = tid; i < hidden_dim; i += 256U) {
+        dot += w_gate_f32[i] * xt[i];
+    }
+    dot = wave32_sum_f32(dot);
+    if (lane == 0U) {
+        s_wave_dot[wave_id] = dot;
+    }
+    __syncthreads();
+
+    float total = (tid < 8U) ? s_wave_dot[tid] : 0.0f;
+    if (wave_id == 0U) {
+        total = subwave_sum_f32<8>(total);
+        if (lane == 0U) {
+            s_wave_dot[0] = dev_sigmoid(total);
+        }
+    }
+    __syncthreads();
+    const float g_sh = s_wave_dot[0];
+
+    const float* src = shexp_in + static_cast<std::size_t>(t) * hidden_dim;
+    float* dst = shexp_out + static_cast<std::size_t>(t) * hidden_dim;
+    for (uint32_t i = tid; i < hidden_dim; i += 256U) {
+        dst[i] = src[i] * g_sh;
+    }
+#else
+    (void)w_gate_f32; (void)x_f32; (void)shexp_in; (void)hidden_dim; (void)shexp_out;
+#endif
+}
+
+template <bool InputF32, bool OutputBf16, bool RoundOutBf16, bool AccumulateC = false>
+hipError_t launch_custom_wmma_bf16(Bf16GemmBackend variant,
+                                   const void* d_a,
+                                   const bf16_t* d_b,
+                                   void* d_c,
+                                   uint32_t M,
+                                   uint32_t N,
+                                   uint32_t K,
+                                   hipStream_t stream) noexcept {
+    if (variant == Bf16GemmBackend::kCustomWmma64) {
+        const uint32_t gm = (M + 63U) / 64U;
+        const uint32_t gn = (N + 63U) / 64U;
+        k_wmma_bf16_xor_db<64, 64, 128, 4, InputF32, OutputBf16, RoundOutBf16, AccumulateC>
+            <<<dim3(gm * gn), dim3(128), 0, stream>>>(d_a, d_b, d_c, M, N, K);
+    } else {
+        const uint32_t gm = (M + 127U) / 128U;
+        const uint32_t gn = (N + 127U) / 128U;
+        k_wmma_bf16_xor_db<128, 128, 256, 4, InputF32, OutputBf16, RoundOutBf16, AccumulateC>
+            <<<dim3(gm * gn), dim3(256), 0, stream>>>(d_a, d_b, d_c, M, N, K);
+    }
+    return hipGetLastError();
+}
+
+}  // namespace
+
+// ============================================================================
+// 4. PrefillBf16Context Implementation & Qwen4 Empirical Bake-Off
+// ============================================================================
+
+struct PrefillBf16Context::Impl {
+    struct CachedLtPlan {
+        uint32_t M = 0;
+        uint32_t N = 0;
+        uint32_t K = 0;
+        bool valid_lt = false;
+        hipblasLtMatmulDesc_t op_desc = nullptr;
+        hipblasLtMatrixLayout_t w_desc = nullptr;
+        hipblasLtMatrixLayout_t x_desc = nullptr;
+        hipblasLtMatrixLayout_t c_desc = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+    };
+
+    struct WinnerRule {
+        uint32_t m_bucket = 0;  // 512 or 1024
+        uint32_t N = 0;
+        uint32_t K = 0;
+        Bf16GemmBackend winner_bf16io = Bf16GemmBackend::kHipBlasLt;
+        Bf16GemmBackend winner_f32io = Bf16GemmBackend::kHipBlasLt;
+    };
+
+    std::vector<CachedLtPlan> plans;
+    std::vector<WinnerRule> rules;
+
+    ~Impl() { clear(); }
+
+    void clear() noexcept {
+        for (auto& p : plans) {
+            if (p.c_desc) (void)hipblasLtMatrixLayoutDestroy(p.c_desc);
+            if (p.x_desc) (void)hipblasLtMatrixLayoutDestroy(p.x_desc);
+            if (p.w_desc) (void)hipblasLtMatrixLayoutDestroy(p.w_desc);
+            if (p.op_desc) (void)hipblasLtMatmulDescDestroy(p.op_desc);
+        }
+        plans.clear();
+        rules.clear();
+    }
+
+    const CachedLtPlan* get_or_build_plan(hipblasLtHandle_t handle,
+                                          uint32_t M,
+                                          uint32_t N,
+                                          uint32_t K,
+                                          std::size_t ws_bytes,
+                                          const hipblasLtMatmulAlgo_t* override_algo = nullptr) {
+        for (auto& p : plans) {
+            if (p.M == M && p.N == N && p.K == K) {
+                if (override_algo != nullptr) {
+                    p.algo = *override_algo;
+                    p.valid_lt = true;
+                }
+                return &p;
+            }
+        }
+
+        CachedLtPlan np{};
+        np.M = M;
+        np.N = N;
+        np.K = K;
+
+        if (hipblasLtMatmulDescCreate(&np.op_desc, HIPBLAS_COMPUTE_32F, HIP_R_32F) ==
+            HIPBLAS_STATUS_SUCCESS) {
+            hipblasOperation_t trans_a = HIPBLAS_OP_T;  // W_col[K, N]^T -> [N, K]
+            hipblasOperation_t trans_b = HIPBLAS_OP_N;  // X_col[K, M]   -> [K, M]
+            (void)hipblasLtMatmulDescSetAttribute(
+                np.op_desc, HIPBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
+            (void)hipblasLtMatmulDescSetAttribute(
+                np.op_desc, HIPBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
+            (void)hipblasLtMatrixLayoutCreate(&np.w_desc, HIP_R_16BF, K, N, K);
+            (void)hipblasLtMatrixLayoutCreate(&np.x_desc, HIP_R_16BF, K, M, K);
+            (void)hipblasLtMatrixLayoutCreate(&np.c_desc, HIP_R_16BF, N, M, N);
+
+            if (override_algo != nullptr) {
+                np.algo = *override_algo;
+                np.valid_lt = true;
+            } else {
+                hipblasLtMatmulPreference_t pref = nullptr;
+                (void)hipblasLtMatmulPreferenceCreate(&pref);
+                (void)hipblasLtMatmulPreferenceSetAttribute(
+                    pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+                hipblasLtMatmulHeuristicResult_t heur[4]{};
+                int returned = 0;
+                const hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
+                    handle, np.op_desc, np.w_desc, np.x_desc, np.c_desc, np.c_desc,
+                    pref, 4, heur, &returned);
+                if (st == HIPBLAS_STATUS_SUCCESS && returned > 0) {
+                    np.algo = heur[0].algo;
+                    np.valid_lt = true;
+                }
+                if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+            }
+        }
+
+        plans.push_back(np);
+        return &plans.back();
+    }
+
+    Bf16GemmBackend pick_backend(uint32_t M, uint32_t N, uint32_t K, bool f32_io) const noexcept {
+        const uint32_t bucket = (M <= 512U) ? 512U : 1024U;
+        for (const auto& r : rules) {
+            if (r.m_bucket == bucket && r.N == N && r.K == K) {
+                if (M < 64U && (N <= 512U)) {
+                    return Bf16GemmBackend::kCustomWmma64;
+                }
+                return f32_io ? r.winner_f32io : r.winner_bf16io;
+            }
+        }
+        if (M <= 48U && N <= 512U) {
+            return Bf16GemmBackend::kCustomWmma64;
+        }
+        return Bf16GemmBackend::kHipBlasLt;
+    }
+};
+
+PrefillBf16Context::~PrefillBf16Context() {
+    release();
+}
+
+bool PrefillBf16Context::init(VramArena& arena, uint32_t max_tokens) {
+    release();
+    if (max_tokens == 0) {
+        return false;
+    }
+
+    d_lt_workspace_ = arena.suballoc(kLtWorkspaceBytes, 256);
+    d_tmp_x_bf16_ = static_cast<bf16_t*>(
+        arena.suballoc(static_cast<std::size_t>(max_tokens) * kMaxScratchK * sizeof(bf16_t), 256));
+    d_tmp_y_bf16_ = static_cast<bf16_t*>(
+        arena.suballoc(static_cast<std::size_t>(max_tokens) * kMaxScratchN * sizeof(bf16_t), 256));
+    if (d_lt_workspace_ == nullptr || d_tmp_x_bf16_ == nullptr || d_tmp_y_bf16_ == nullptr) {
+        return false;
+    }
+
+    hipblasLtHandle_t h = nullptr;
+    if (hipblasLtCreate(&h) != HIPBLAS_STATUS_SUCCESS || h == nullptr) {
+        return false;
+    }
+    lt_handle_ = reinterpret_cast<void*>(h);
+    max_tokens_ = max_tokens;
+    impl_ = new (std::nothrow) Impl();
+    if (impl_ == nullptr) {
+        release();
+        return false;
+    }
+    return true;
+}
+
+void PrefillBf16Context::release() noexcept {
+    if (impl_ != nullptr) {
+        delete impl_;
+        impl_ = nullptr;
+    }
+    if (lt_handle_ != nullptr) {
+        (void)hipblasLtDestroy(reinterpret_cast<hipblasLtHandle_t>(lt_handle_));
+        lt_handle_ = nullptr;
+    }
+    d_lt_workspace_ = nullptr;
+    d_tmp_x_bf16_ = nullptr;
+    d_tmp_y_bf16_ = nullptr;
+    max_tokens_ = 0;
+}
+
+hipError_t cast_f32_to_bf16_gpu(const float* d_src,
+                                bf16_t* d_dst,
+                                std::size_t count,
+                                hipStream_t stream) noexcept {
+    if (count == 0) return hipSuccess;
+    if (d_src == nullptr || d_dst == nullptr) return hipErrorInvalidValue;
+    const std::size_t vecs = (count + 3U) >> 2U;
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((vecs + 255U) / 256U, 480U));
+    k_cast_f32_to_bf16<<<dim3(std::max(1U, grid)), dim3(256), 0, stream>>>(d_src, d_dst, count);
+    return hipGetLastError();
+}
+
+hipError_t cast_bf16_to_f32_gpu(const bf16_t* d_src,
+                                float* d_dst,
+                                std::size_t count,
+                                hipStream_t stream) noexcept {
+    if (count == 0) return hipSuccess;
+    if (d_src == nullptr || d_dst == nullptr) return hipErrorInvalidValue;
+    const std::size_t vecs = (count + 3U) >> 2U;
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((vecs + 255U) / 256U, 480U));
+    k_cast_bf16_to_f32<<<dim3(std::max(1U, grid)), dim3(256), 0, stream>>>(d_src, d_dst, count);
+    return hipGetLastError();
+}
+
+hipError_t gemm_bf16_prefill_bf16io_gpu(PrefillBf16Context& ctx,
+                                        const bf16_t* d_w_bf16,
+                                        uint32_t N,
+                                        uint32_t K,
+                                        const bf16_t* d_x_bf16,
+                                        uint32_t M,
+                                        bf16_t* d_out_bf16,
+                                        Bf16GemmBackend backend,
+                                        hipStream_t stream) noexcept {
+    if (M == 0 || N == 0) return hipSuccess;
+    if (!ctx.is_initialized() || d_w_bf16 == nullptr || d_x_bf16 == nullptr ||
+        d_out_bf16 == nullptr || (K % 32U) != 0U) {
+        return hipErrorInvalidValue;
+    }
+
+    Bf16GemmBackend chosen =
+        (backend == Bf16GemmBackend::kAutoBest) ? ctx.impl()->pick_backend(M, N, K, false) : backend;
+
+    if (chosen == Bf16GemmBackend::kHipBlasLt) {
+        auto* handle = reinterpret_cast<hipblasLtHandle_t>(ctx.lt_handle());
+        const auto* plan = ctx.impl()->get_or_build_plan(
+            handle, M, N, K, PrefillBf16Context::kLtWorkspaceBytes);
+        if (plan != nullptr && plan->valid_lt) {
+            const float alpha = 1.0f;
+            const float beta = 0.0f;
+            const hipblasStatus_t st = hipblasLtMatmul(
+                handle, plan->op_desc, &alpha,
+                d_w_bf16, plan->w_desc,
+                d_x_bf16, plan->x_desc,
+                &beta,
+                d_out_bf16, plan->c_desc,
+                d_out_bf16, plan->c_desc,
+                &plan->algo, ctx.lt_workspace(), PrefillBf16Context::kLtWorkspaceBytes, stream);
+            if (st == HIPBLAS_STATUS_SUCCESS) {
+                return hipSuccess;
+            }
+        }
+        chosen = Bf16GemmBackend::kCustomWmma128;
+    }
+
+    return launch_custom_wmma_bf16<false, true, true>(
+        chosen, d_x_bf16, d_w_bf16, d_out_bf16, M, N, K, stream);
+}
+
+hipError_t gemm_bf16_prefill_gpu(PrefillBf16Context& ctx,
+                                 const bf16_t* d_w_bf16,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 const float* d_x_f32,
+                                 uint32_t M,
+                                 float* d_out_f32,
+                                 Bf16GemmBackend backend,
+                                 Bf16OutRounding rounding,
+                                 hipStream_t stream) noexcept {
+    if (M == 0 || N == 0) return hipSuccess;
+    if (!ctx.is_initialized() || d_w_bf16 == nullptr || d_x_f32 == nullptr ||
+        d_out_f32 == nullptr || (K % 32U) != 0U) {
+        return hipErrorInvalidValue;
+    }
+
+    const uint32_t step = ctx.max_tokens();
+    for (uint32_t m0 = 0; m0 < M; m0 += step) {
+        const uint32_t cur_m = std::min(step, M - m0);
+        const float* x_sub = d_x_f32 + static_cast<std::size_t>(m0) * K;
+        float* y_sub = d_out_f32 + static_cast<std::size_t>(m0) * N;
+
+        Bf16GemmBackend chosen = (backend == Bf16GemmBackend::kAutoBest)
+                                     ? ctx.impl()->pick_backend(cur_m, N, K, true)
+                                     : backend;
+
+        if (chosen == Bf16GemmBackend::kHipBlasLt &&
+            rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+            K <= PrefillBf16Context::kMaxScratchK &&
+            N <= PrefillBf16Context::kMaxScratchN) {
+            XCAL_HIP_RETURN_IF_ERR(cast_f32_to_bf16_gpu(
+                x_sub, ctx.tmp_x_bf16(), static_cast<std::size_t>(cur_m) * K, stream));
+            const hipError_t lt_err = gemm_bf16_prefill_bf16io_gpu(
+                ctx, d_w_bf16, N, K, ctx.tmp_x_bf16(), cur_m, ctx.tmp_y_bf16(),
+                Bf16GemmBackend::kHipBlasLt, stream);
+            if (lt_err == hipSuccess) {
+                XCAL_HIP_RETURN_IF_ERR(cast_bf16_to_f32_gpu(
+                    ctx.tmp_y_bf16(), y_sub, static_cast<std::size_t>(cur_m) * N, stream));
+                continue;
+            }
+            chosen = Bf16GemmBackend::kCustomWmma128;
+        } else if (chosen == Bf16GemmBackend::kHipBlasLt) {
+            chosen = Bf16GemmBackend::kCustomWmma128;
+        }
+
+        // High-precision FP32-input -> FP32-output mode (2-term BF16 split X ≈ X_hi + X_lo)
+        if (rounding == Bf16OutRounding::kFullFp32 && K <= PrefillBf16Context::kMaxScratchK) {
+            const std::size_t cnt = static_cast<std::size_t>(cur_m) * K;
+            const std::size_t pairs = (cnt + 1U) >> 1U;
+            const uint32_t grid =
+                static_cast<uint32_t>(std::min<std::size_t>((pairs + 255U) / 256U, 480U));
+            k_split_f32_to_bf16_hi_lo<<<dim3(std::max(1U, grid)), dim3(256), 0, stream>>>(
+                x_sub, ctx.tmp_x_bf16(), ctx.tmp_y_bf16(), cnt);
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            XCAL_HIP_RETURN_IF_ERR((launch_custom_wmma_bf16<false, false, false, false>(
+                chosen, ctx.tmp_x_bf16(), d_w_bf16, y_sub, cur_m, N, K, stream)));
+            XCAL_HIP_RETURN_IF_ERR((launch_custom_wmma_bf16<false, false, false, true>(
+                chosen, ctx.tmp_y_bf16(), d_w_bf16, y_sub, cur_m, N, K, stream)));
+            continue;
+        }
+
+        // For large N, pre-casting X once to BF16 halves X memory reads across N/128 tiles
+        if (N >= 1024U && K <= PrefillBf16Context::kMaxScratchK) {
+            XCAL_HIP_RETURN_IF_ERR(cast_f32_to_bf16_gpu(
+                x_sub, ctx.tmp_x_bf16(), static_cast<std::size_t>(cur_m) * K, stream));
+            if (rounding == Bf16OutRounding::kMatchLlamaBf16Hpa) {
+                XCAL_HIP_RETURN_IF_ERR((launch_custom_wmma_bf16<false, false, true>(
+                    chosen, ctx.tmp_x_bf16(), d_w_bf16, y_sub, cur_m, N, K, stream)));
+            } else {
+                XCAL_HIP_RETURN_IF_ERR((launch_custom_wmma_bf16<false, false, false>(
+                    chosen, ctx.tmp_x_bf16(), d_w_bf16, y_sub, cur_m, N, K, stream)));
+            }
+        } else {
+            if (rounding == Bf16OutRounding::kMatchLlamaBf16Hpa) {
+                XCAL_HIP_RETURN_IF_ERR((launch_custom_wmma_bf16<true, false, true>(
+                    chosen, x_sub, d_w_bf16, y_sub, cur_m, N, K, stream)));
+            } else {
+                XCAL_HIP_RETURN_IF_ERR((launch_custom_wmma_bf16<true, false, false>(
+                    chosen, x_sub, d_w_bf16, y_sub, cur_m, N, K, stream)));
+            }
+        }
+    }
+    return hipSuccess;
+}
+
+hipError_t swiglu_shexp_bf16_prefill_gpu(PrefillBf16Context& ctx,
+                                         const bf16_t* d_gate_up_bf16,
+                                         const bf16_t* d_down_bf16,
+                                         const float* d_gate_inp_shexp_f32,
+                                         const float* d_x_f32,
+                                         uint32_t n_tokens,
+                                         uint32_t hidden_dim,
+                                         uint32_t ffn_dim,
+                                         float* d_tmp_gu_f32,
+                                         float* d_tmp_h_f32,
+                                         float* d_out_gated_f32,
+                                         float* d_out_unscaled_f32,
+                                         Bf16OutRounding rounding,
+                                         hipStream_t stream) noexcept {
+    if (n_tokens == 0) return hipSuccess;
+    if (d_gate_up_bf16 == nullptr || d_down_bf16 == nullptr || d_x_f32 == nullptr ||
+        d_tmp_gu_f32 == nullptr || d_tmp_h_f32 == nullptr || d_out_gated_f32 == nullptr) {
+        return hipErrorInvalidValue;
+    }
+
+    const Bf16GemmBackend sh_be =
+        (n_tokens < 512U || rounding == Bf16OutRounding::kFullFp32)
+            ? Bf16GemmBackend::kCustomWmma128
+            : Bf16GemmBackend::kAutoBest;
+
+    XCAL_HIP_RETURN_IF_ERR(gemm_bf16_prefill_gpu(
+        ctx, d_gate_up_bf16, 2U * ffn_dim, hidden_dim, d_x_f32, n_tokens, d_tmp_gu_f32,
+        sh_be, rounding, stream));
+
+    const uint32_t total_h = n_tokens * ffn_dim;
+    k_swiglu_tile16_f32_prefill<<<dim3((total_h + 255U) / 256U), dim3(256), 0, stream>>>(
+        d_tmp_gu_f32, ffn_dim, total_h, d_tmp_h_f32);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    float* raw_dst = (d_out_unscaled_f32 != nullptr) ? d_out_unscaled_f32 : d_out_gated_f32;
+    XCAL_HIP_RETURN_IF_ERR(gemm_bf16_prefill_gpu(
+        ctx, d_down_bf16, hidden_dim, ffn_dim, d_tmp_h_f32, n_tokens, raw_dst,
+        sh_be, rounding, stream));
+
+    if (d_gate_inp_shexp_f32 != nullptr) {
+        k_shexp_gate_scale_prefill<<<dim3(n_tokens), dim3(256), 0, stream>>>(
+            d_gate_inp_shexp_f32, d_x_f32, raw_dst, hidden_dim, d_out_gated_f32);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    } else if (raw_dst != d_out_gated_f32) {
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+            d_out_gated_f32, raw_dst, static_cast<std::size_t>(n_tokens) * hidden_dim * sizeof(float),
+            hipMemcpyDeviceToDevice, stream));
+    }
+    return hipSuccess;
+}
+
+bool PrefillBf16Context::run_qwen4_bakeoff(VramArena& arena,
+                                           std::vector<Bf16BakeoffEntry>* out_entries) {
+    if (!is_initialized()) return false;
+    const std::size_t saved_cursor = arena.used();
+
+    struct ShapeSpec {
+        const char* tag;
+        uint32_t N;
+        uint32_t K;
+    };
+    static constexpr ShapeSpec kShapes[] = {
+        {"SSM_In_16k",     16384, 2048},
+        {"GDN_QKV_Gate",   12288, 2048},
+        {"QKV_Gate_10k",   10240, 2048},
+        {"QSA_Q_Gate",      8192, 2048},
+        {"Attn_SSM_Out",    2048, 4096},
+        {"HC_Up",           8192,  256},
+        {"SharedExp_GU",    1024, 2048},
+        {"SharedExp_Down",  2048,  512},
+        {"Router_256",       256, 2048},
+    };
+    static constexpr uint32_t kChunks[] = {512, 1024};
+
+    constexpr std::size_t kMaxW = 16384ULL * 2048;
+    constexpr std::size_t kMaxX = 1024ULL * 4096;
+    constexpr std::size_t kMaxY = 1024ULL * 16384;
+
+    auto* d_w = static_cast<bf16_t*>(arena.suballoc(kMaxW * sizeof(bf16_t), 256));
+    auto* d_x_bf16 = static_cast<bf16_t*>(arena.suballoc(kMaxX * sizeof(bf16_t), 256));
+    auto* d_y_bf16 = static_cast<bf16_t*>(arena.suballoc(kMaxY * sizeof(bf16_t), 256));
+    auto* d_x_f32 = static_cast<float*>(arena.suballoc(kMaxX * sizeof(float), 256));
+    auto* d_y_f32 = static_cast<float*>(arena.suballoc(kMaxY * sizeof(float), 256));
+    if (!d_w || !d_x_bf16 || !d_y_bf16 || !d_x_f32 || !d_y_f32) {
+        return false;
+    }
+
+    // Populate deterministic non-zero BF16 / FP32 patterns (0x3c00 = 1.0 in FP16, 0x3f80 = 1.0 in BF16)
+    (void)hipMemset(d_w, 0x3e, kMaxW * sizeof(bf16_t));
+    (void)hipMemset(d_x_bf16, 0x3e, kMaxX * sizeof(bf16_t));
+    (void)cast_bf16_to_f32_gpu(d_x_bf16, d_x_f32, kMaxX);
+    (void)hipDeviceSynchronize();
+
+    ScopedHipEvent ev0, ev1;
+    if (ev0.init() != hipSuccess || ev1.init() != hipSuccess) return false;
+
+    auto measure_med_ms = [&](auto&& fn, int warmup, int reps) -> double {
+        for (int w = 0; w < warmup; ++w) {
+            fn();
+        }
+        (void)hipDeviceSynchronize();
+        std::vector<double> samples;
+        samples.reserve(reps);
+        for (int r = 0; r < reps; ++r) {
+            (void)hipEventRecord(ev0.get(), nullptr);
+            fn();
+            (void)hipEventRecord(ev1.get(), nullptr);
+            (void)hipEventSynchronize(ev1.get());
+            float ms = 0.0f;
+            (void)hipEventElapsedTime(&ms, ev0.get(), ev1.get());
+            samples.push_back(static_cast<double>(ms));
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    auto* handle = reinterpret_cast<hipblasLtHandle_t>(lt_handle_);
+    impl_->rules.clear();
+    if (out_entries != nullptr) out_entries->clear();
+
+    for (uint32_t M : kChunks) {
+        for (const auto& sp : kShapes) {
+            const uint32_t N = sp.N;
+            const uint32_t K = sp.K;
+            const double flops = 2.0 * static_cast<double>(M) * N * K;
+
+            // 1. Find best hipBLASLt heuristic algorithm among top-4 candidates for (M, N, K)
+            hipblasLtMatmulDesc_t op_d = nullptr;
+            hipblasLtMatrixLayout_t w_d = nullptr, x_d = nullptr, c_d = nullptr;
+            hipblasLtMatmulPreference_t pref = nullptr;
+            (void)hipblasLtMatmulDescCreate(&op_d, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+            hipblasOperation_t ta = HIPBLAS_OP_T, tb = HIPBLAS_OP_N;
+            (void)hipblasLtMatmulDescSetAttribute(op_d, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
+            (void)hipblasLtMatmulDescSetAttribute(op_d, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
+            (void)hipblasLtMatrixLayoutCreate(&w_d, HIP_R_16BF, K, N, K);
+            (void)hipblasLtMatrixLayoutCreate(&x_d, HIP_R_16BF, K, M, K);
+            (void)hipblasLtMatrixLayoutCreate(&c_d, HIP_R_16BF, N, M, N);
+            (void)hipblasLtMatmulPreferenceCreate(&pref);
+            std::size_t ws_b = kLtWorkspaceBytes;
+            (void)hipblasLtMatmulPreferenceSetAttribute(
+                pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_b, sizeof(ws_b));
+
+            hipblasLtMatmulHeuristicResult_t heur[4]{};
+            int n_alg = 0;
+            (void)hipblasLtMatmulAlgoGetHeuristic(
+                handle, op_d, w_d, x_d, c_d, c_d, pref, 4, heur, &n_alg);
+
+            double best_lt_ms = 1e9;
+            hipblasLtMatmulAlgo_t best_algo{};
+            const float alpha = 1.0f, beta = 0.0f;
+            for (int a = 0; a < n_alg; ++a) {
+                const double ms = measure_med_ms([&]() {
+                    (void)hipblasLtMatmul(handle, op_d, &alpha, d_w, w_d, d_x_bf16, x_d,
+                                          &beta, d_y_bf16, c_d, d_y_bf16, c_d,
+                                          &heur[a].algo, d_lt_workspace_, kLtWorkspaceBytes, nullptr);
+                }, 2, 7);
+                if (ms < best_lt_ms) {
+                    best_lt_ms = ms;
+                    best_algo = heur[a].algo;
+                }
+            }
+            if (n_alg > 0) {
+                (void)impl_->get_or_build_plan(handle, M, N, K, kLtWorkspaceBytes, &best_algo);
+            }
+            if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+            if (c_d) (void)hipblasLtMatrixLayoutDestroy(c_d);
+            if (x_d) (void)hipblasLtMatrixLayoutDestroy(x_d);
+            if (w_d) (void)hipblasLtMatrixLayoutDestroy(w_d);
+            if (op_d) (void)hipblasLtMatmulDescDestroy(op_d);
+
+            // 2. Measure custom _bf16_w32 WMMA 128x128x32 and 64x64x32 + hipBLASLt F32-IO
+            const double w128_ms = measure_med_ms([&]() {
+                (void)launch_custom_wmma_bf16<false, true, true>(
+                    Bf16GemmBackend::kCustomWmma128, d_x_bf16, d_w, d_y_bf16, M, N, K, nullptr);
+            }, 2, 7);
+            const double w64_ms = measure_med_ms([&]() {
+                (void)launch_custom_wmma_bf16<false, true, true>(
+                    Bf16GemmBackend::kCustomWmma64, d_x_bf16, d_w, d_y_bf16, M, N, K, nullptr);
+            }, 2, 7);
+
+            const double w128_f32_ms = measure_med_ms([&]() {
+                (void)gemm_bf16_prefill_gpu(*this, d_w, N, K, d_x_f32, M, d_y_f32,
+                                            Bf16GemmBackend::kCustomWmma128);
+            }, 2, 7);
+            const double w64_f32_ms = measure_med_ms([&]() {
+                (void)gemm_bf16_prefill_gpu(*this, d_w, N, K, d_x_f32, M, d_y_f32,
+                                            Bf16GemmBackend::kCustomWmma64);
+            }, 2, 7);
+            const double lt_f32_ms = (n_alg > 0) ? measure_med_ms([&]() {
+                (void)gemm_bf16_prefill_gpu(*this, d_w, N, K, d_x_f32, M, d_y_f32,
+                                            Bf16GemmBackend::kHipBlasLt);
+            }, 2, 7) : 1e9;
+
+            Bf16BakeoffEntry e{};
+            e.shape_tag = sp.tag;
+            e.M = M; e.N = N; e.K = K;
+            e.wmma128_med_ms = w128_ms;
+            e.wmma128_tflops = flops / (w128_ms * 1e-3) / 1e12;
+            e.wmma64_med_ms = w64_ms;
+            e.wmma64_tflops = flops / (w64_ms * 1e-3) / 1e12;
+            e.lt_bf16io_med_ms = best_lt_ms;
+            e.lt_bf16io_tflops = flops / (best_lt_ms * 1e-3) / 1e12;
+            e.lt_f32io_med_ms = lt_f32_ms;
+            e.lt_f32io_tflops = flops / (lt_f32_ms * 1e-3) / 1e12;
+
+            // Winner for BF16-IO
+            double best_bf_ms = best_lt_ms;
+            e.winner_bf16io = Bf16GemmBackend::kHipBlasLt;
+            if (w128_ms < best_bf_ms) {
+                best_bf_ms = w128_ms;
+                e.winner_bf16io = Bf16GemmBackend::kCustomWmma128;
+            }
+            if (w64_ms < best_bf_ms) {
+                best_bf_ms = w64_ms;
+                e.winner_bf16io = Bf16GemmBackend::kCustomWmma64;
+            }
+            e.best_bf16io_tflops = flops / (best_bf_ms * 1e-3) / 1e12;
+
+            // Winner for F32-IO
+            double best_f32_ms = lt_f32_ms;
+            e.winner_f32io = Bf16GemmBackend::kHipBlasLt;
+            if (w128_f32_ms < best_f32_ms) {
+                best_f32_ms = w128_f32_ms;
+                e.winner_f32io = Bf16GemmBackend::kCustomWmma128;
+            }
+            if (w64_f32_ms < best_f32_ms) {
+                best_f32_ms = w64_f32_ms;
+                e.winner_f32io = Bf16GemmBackend::kCustomWmma64;
+            }
+            e.best_f32io_tflops = flops / (best_f32_ms * 1e-3) / 1e12;
+
+            impl_->rules.push_back(Impl::WinnerRule{M, N, K, e.winner_bf16io, e.winner_f32io});
+            if (out_entries != nullptr) out_entries->push_back(e);
+        }
+    }
+
+    // Rewind temporary bake-off buffers on VramArena? Note: VramArena only has reset_cursor(),
+    // so only rewind if saved_cursor == 0; otherwise caller manages arena sizing cleanly.
+    (void)saved_cursor;
+    return true;
+}
+
+}  // namespace xcal

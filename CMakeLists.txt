@@ -85,6 +85,9 @@ endif()
 if(EXISTS "${PROJECT_SOURCE_DIR}/src/runtime/expert_cache.cpp")
     list(APPEND XCAL_CORE_SOURCES src/runtime/expert_cache.cpp)
 endif()
+if(EXISTS "${PROJECT_SOURCE_DIR}/src/server/http_protocol.cpp")
+    list(APPEND XCAL_CORE_SOURCES src/server/http_protocol.cpp)
+endif()
 foreach(_cpu_src
     src/cpu/cpu_pool.cpp
     src/cpu/vnni_q8_moe.cpp
@@ -167,7 +170,11 @@ foreach(_hip_src
 endforeach()
 
 if(XCAL_HIP_SOURCES)
-    add_library(xcal_hip STATIC ${XCAL_HIP_SOURCES})
+    set(_xcal_hip_extra_cxx)
+    if(EXISTS "${PROJECT_SOURCE_DIR}/src/runtime/prefix_cache.cpp")
+        list(APPEND _xcal_hip_extra_cxx src/runtime/prefix_cache.cpp)
+    endif()
+    add_library(xcal_hip STATIC ${XCAL_HIP_SOURCES} ${_xcal_hip_extra_cxx})
     xcal_configure_target(xcal_hip)
     target_include_directories(xcal_hip PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(xcal_hip PUBLIC xcal_core)
@@ -213,4 +220,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_runtime_foundations.cpp" AND TARGET 
         hip::device
         libhipcxx::libhipcxx
     )
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_server_hydration.cpp" AND TARGET xcal_hip)
+    add_executable(test_server_hydration tests/test_server_hydration.cpp)
+    xcal_configure_target(test_server_hydration)
+    target_include_directories(test_server_hydration PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_server_hydration PRIVATE xcal_hip)
 endif()

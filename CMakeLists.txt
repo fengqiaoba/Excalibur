@@ -76,6 +76,9 @@ set(XCAL_CORE_SOURCES
 if(EXISTS "${PROJECT_SOURCE_DIR}/src/core/memory_arena.cpp")
     list(APPEND XCAL_CORE_SOURCES src/core/memory_arena.cpp)
 endif()
+if(EXISTS "${PROJECT_SOURCE_DIR}/src/core/pack_loader.cpp")
+    list(APPEND XCAL_CORE_SOURCES src/core/pack_loader.cpp)
+endif()
 
 add_library(xcal_core STATIC ${XCAL_CORE_SOURCES})
 xcal_configure_target(xcal_core)
@@ -107,4 +110,19 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/bench/bench_roofline.hip")
         libhipcxx::libhipcxx
         roc::hipblaslt
     )
+endif()
+
+# M0.4: .xcal zero-copy de-interleaved weight packer & lossless roundtrip verification test
+if(EXISTS "${PROJECT_SOURCE_DIR}/tools/xcal_pack.cpp")
+    add_executable(xcal_pack tools/xcal_pack.cpp)
+    xcal_configure_target(xcal_pack)
+    target_include_directories(xcal_pack PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(xcal_pack PRIVATE xcal_core)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_xcal_pack.cpp")
+    add_executable(test_xcal_pack tests/test_xcal_pack.cpp)
+    xcal_configure_target(test_xcal_pack)
+    target_include_directories(test_xcal_pack PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_xcal_pack PRIVATE xcal_core)
 endif()

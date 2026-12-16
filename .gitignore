@@ -20,9 +20,11 @@ out/
 *.gguf
 *.xcal
 *.bin
+packs/
 ref_dumps/
 bench_logs/
 logs/
+.rocprofv3/
 *.log
 
 # Python / OS / Editor

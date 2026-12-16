@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：`M0 — 基础工程、硬件实测天花板与 llama.cpp 真值导出`（待启动）
+- **当前活跃里程碑**：`M0 — 基础工程、硬件实测天花板与 llama.cpp 真值导出`（进行中：`M0.1`、`M0.2` 已完成；下一任务 **`M0.3`**）
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
 - **首发目标模型**：`/data/models/UD-Q8_K_XL/`（`Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` 双分片 + `mtp-bf16/mtp-q8_0.gguf`）
@@ -22,13 +22,13 @@
 
 | 指标项 | 理论峰值 | `M0.2` 实测上限 | 内核达标门禁线 | 实测日志路径 |
 |---|---|---|---|---|
-| CPU DRAM 顺序读带宽（5P+8E 物理核，`2 MiB` 巨页） | `42.7 GB/s` (DDR4-2666) | *待填* | `≥ 90%` 实测上限 | *待填* |
-| CPU DRAM 顺序读带宽（仅 5P vs 仅 8E 分离测试） | — | *待填* | 用于标定 P/E 吞吐比 | *待填* |
-| GPU VRAM 有效读带宽（`gfx1101` 60 CU） | `623.6 GB/s` | *待填* | Decode GEMV `≥ 80%` | *待填* |
-| GPU `iu8` (`16×16×16`) Clang 24 WMMA 实测算力 | `~148 TOPS` | *待填* | Prefill `Q8_0S` GEMM `≥ 65%` | *待填* |
-| GPU `bf16` (`16×16×16` WMMA vs `hipBLASLt 10.2` `gfx1101`) | `~74 TFLOPS` | *待填* | Prefill 稠密 BF16 择优 `≥ 65%` | *待填* |
-| PCIe 4.0 x16 锁页 H2D / D2H DMA 带宽 | `~31.5 GB/s` | *待填* | Prefill 专家流掩盖 | *待填* |
-| GPU↔CPU 单次往返交接延迟（锁页轮询 vs ReBAR vs `hipEvent`） | — | *待填* | 40 层总交接 `< 0.6 ms` | *待填* |
+| CPU DRAM 顺序读带宽（5P+8E 物理核，`2 MiB` 巨页） | `42.7 GB/s` (DDR4-2666) | **`37.76 GB/s`** (`28 GiB` `2MiB-Hugetlb`；加 SMT `18T` 反降至 `37.26 GB/s`) | `≥ 90%` 实测上限 (**`≥ 33.98 GB/s`**) | `/data/Excalibur/logs/m0_2_roofline.json` |
+| CPU DRAM 顺序读带宽（仅 5P vs 仅 8E 分离测试） | — | 仅 5P **`35.96 GB/s`** · 仅 8E **`33.91 GB/s`** · 单核 1P `31.67` vs 1E `12.39 GB/s`（独跑 `2.56×` / 13 核满载单核吞吐比 **`1.85×`**） | 用于标定动态 Tile 调度 P/E 吞吐比 | `/data/Excalibur/logs/m0_2_roofline.json` |
+| GPU VRAM 有效读带宽（`gfx1101` 60 CU + 64 MiB MALL） | `623.6 GB/s` | VRAM 顺序读 **`539.81 GB/s`** (`86.6%`) · 64 MiB MALL 命中 **`2,313.18 GB/s`** | Decode GEMV `≥ 80%` (**`≥ 431.8 GB/s`**) | `/data/Excalibur/logs/m0_2_roofline.json`, `logs/m0_2_rocprof/` |
+| GPU `iu8` (`16×16×16`) Clang 24 WMMA 实测算力 | `~74 TOPS`* (`iu8` 32 cyc/wave；仅 `iu4` 为 ~148 TOPS) | **`73.54 TOPS`**（RDNA3 `v_wmma_i32_16x16x16_iu8` 硬件与 `bf16` 同为 32 周期/Wave32 满速率） | Prefill `Q8_0S` GEMM `≥ 65%` (**`≥ 47.8 TOPS`**) | `/data/Excalibur/logs/m0_2_roofline.json`, `logs/m0_2_gfx1101.s` |
+| GPU `bf16` (`16×16×16` WMMA vs `hipBLASLt 10.2` `gfx1101`) | `~74 TFLOPS` | 纯指令峰值 **`75.49 TFLOPS`** · `hipBLASLt 10.2` (`BB_BB_HPA` `HIP_R_16BF` 输出) 4K **`66.52 TFLOPS`** / Qwen4 `1024×12288×2048` **`64.26 TFLOPS`**（注：`FP32` 输出缺 Tensile 核仅 `7.27 TFLOPS`） | Prefill 稠密 BF16 择优 `≥ 65%` (**`≥ 49.1 TFLOPS`**) | `/data/Excalibur/logs/m0_2_roofline.json` |
+| PCIe 4.0 x16 锁页 H2D / D2H DMA 带宽 | `~31.5 GB/s` | H2D **`27.58 GB/s`** (`87.6%`) · D2H **`28.59 GB/s`** (`90.8%`) · 双向并发总计 **`38.02 GB/s`** | Prefill 专家流掩盖 | `/data/Excalibur/logs/m0_2_roofline.json` |
+| GPU↔CPU 单次往返交接延迟（锁页轮询 vs ReBAR vs `hipEvent`） | — | **胜出：非对称 Posted-Write（GPU→Pinned UC + `umwait`，CPU `MOVDIR64B`→16 GiB ReBAR VRAM）40 层 `0.128 ms` (`3.20 µs/层`)** vs 纯 Pinned `0.194 ms` vs 纯 ReBAR `0.177 ms` vs `hipEvent` `0.650 ms` | 40 层总交接 `< 0.5 ms` (**实测 `0.128 ms` PASS**) | `/data/Excalibur/logs/m0_2_roofline.json` |
 
 ---
 
@@ -37,8 +37,8 @@
 | 任务 ID | 任务名称 | 状态 | Commit | 核心验收结果 / 误差 / 性能数据 | 落盘产物路径 |
 |---|---|---|---|---|---|
 | `DOC` | 全套架构与实施规范定稿（ROCm 10.2 + 五项无损调优黑科技合入） | `DONE` | *(见最新提交)* | 合入 ROCm 10.2 / Clang 24、同输入融合、ABBA 多臂快筛、65K 草稿提案头 + `min-p` 早停、`chunk=1024` 省显存与 NVMe 会话水合 | `docs/` |
-| `M0.1` | ROCm 10.2.0 检视、CMake+HIP 硬 `RPATH` 骨架与遥测库 | `TODO` | — | — | — |
-| `M0.2` | 硬件理论上限微基准套件（DRAM/VRAM/WMMA/`hipBLASLt`/PCIe/Doorbell） | `TODO` | — | — | — |
+| `M0.1` | ROCm 10.2.0 检视、CMake+HIP 硬 `RPATH` 骨架与遥测库 | `DONE` | `11d9168` | 零警告通过；`-isystem /opt/rocm/core-10.2/include` + `DT_RPATH` 100% 隔离 `/usr` 7.1；`ScratchSize=0`；`iu8/bf16 WMMA`、`sudot4`、`<hip/atomic>`、`hipBLASLt 10.2`、`AVX-VNNI/WAITPKG`、14 物理核绑核与 `rocprofv3 --hip-trace` 全 PASS | `CMakeLists.txt`, `include/xcal/{config,types,telemetry}.hpp`, `src/core/telemetry.cpp`, `bench/smoke_gfx1101.hip`, `logs/m0_1_*.log` |
+| `M0.2` | 硬件理论上限微基准套件（DRAM/VRAM/WMMA/`hipBLASLt`/PCIe/Doorbell） | `DONE` | `8c81851` | 全部 7 核 `ScratchSize=0`；28 GiB 2MiB 大页 5P+8E `37.76 GB/s` (P/E `1.85×`)；VRAM `539.81 GB/s` / MALL `2,313.18 GB/s`；`iu8` `73.54 TOPS` / `bf16` `75.49 TFLOPS` / `hipBLASLt BB_BB_HPA` `66.52 TFLOPS`；PCIe H2D `27.58` / D2H `28.59 GB/s`；**非对称 Pinned+ReBAR `MOVDIR64B` 40 层门铃 `0.128 ms`**；`GTT=55.44 MiB < 64 MiB`，`VmSwap=0` | `include/xcal/memory_arena.hpp`, `src/core/memory_arena.cpp`, `bench/{bench_roofline.hip,roofline_host.hpp,roofline_kernels.cuh}`, `logs/m0_2_roofline.json` |
 | `M0.3` | 纯净 `llama.cpp` 真值工具编译与逐层参考张量导出 | `TODO` | — | — | — |
 | `M0.4` | `.xcal` 解交织对齐 + 同输入融合 + 65K 草稿表打包器 (`xcal-pack`) | `TODO` | — | — | — |
 | `M1.1` | CPU `AVX-VNNI` 专家内核与异构 P/E 无锁线程池 | `TODO` | — | — | — |

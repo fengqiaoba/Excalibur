@@ -79,6 +79,15 @@ endif()
 if(EXISTS "${PROJECT_SOURCE_DIR}/src/core/pack_loader.cpp")
     list(APPEND XCAL_CORE_SOURCES src/core/pack_loader.cpp)
 endif()
+foreach(_cpu_src
+    src/cpu/cpu_pool.cpp
+    src/cpu/vnni_q8_moe.cpp
+    src/cpu/host_embd_ple.cpp
+)
+    if(EXISTS "${PROJECT_SOURCE_DIR}/${_cpu_src}")
+        list(APPEND XCAL_CORE_SOURCES ${_cpu_src})
+    endif()
+endforeach()
 
 add_library(xcal_core STATIC ${XCAL_CORE_SOURCES})
 xcal_configure_target(xcal_core)
@@ -125,4 +134,12 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_xcal_pack.cpp")
     xcal_configure_target(test_xcal_pack)
     target_include_directories(test_xcal_pack PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_xcal_pack PRIVATE xcal_core)
+endif()
+
+# M1.1: CPU AVX-VNNI MoE + heterogeneous 5P+8E thread pool + async PLE verification & roofline gate
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_cpu_vnni.cpp")
+    add_executable(test_cpu_vnni tests/test_cpu_vnni.cpp)
+    xcal_configure_target(test_cpu_vnni)
+    target_include_directories(test_cpu_vnni PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_cpu_vnni PRIVATE xcal_core)
 endif()

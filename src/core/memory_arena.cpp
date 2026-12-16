@@ -110,20 +110,32 @@ bool HugePageArena::init(std::size_t requested_bytes, bool strict_hugetlb, bool 
         }
     }
 
-    // Tier 3: Anonymous mmap + MADV_HUGEPAGE fallback (unless strict_hugetlb requested)
+    // Tier 3: 2 MiB-aligned Anonymous mmap + MADV_HUGEPAGE fallback (immediate PMD THP fault)
     if (ptr == MAP_FAILED && !strict_hugetlb) {
         const std::size_t len_thp = align_up(requested_bytes, kHugePage2MiB);
-        ptr = ::mmap(nullptr,
-                     len_thp,
-                     PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS,
-                     -1,
-                     0);
-        if (ptr != MAP_FAILED) {
+        const std::size_t over_len = len_thp + kHugePage2MiB;
+        void* raw = ::mmap(nullptr,
+                           over_len,
+                           PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS,
+                           -1,
+                           0);
+        if (raw != MAP_FAILED) {
+            const auto raw_addr = reinterpret_cast<std::uintptr_t>(raw);
+            const std::uintptr_t aligned_addr = align_up(raw_addr, kHugePage2MiB);
+            const std::size_t lead_trim = aligned_addr - raw_addr;
+            const std::size_t tail_trim = kHugePage2MiB - lead_trim;
+            if (lead_trim > 0) {
+                (void)::munmap(raw, lead_trim);
+            }
+            if (tail_trim > 0) {
+                (void)::munmap(reinterpret_cast<void*>(aligned_addr + len_thp), tail_trim);
+            }
+            ptr = reinterpret_cast<void*>(aligned_addr);
             (void)::madvise(ptr, len_thp, MADV_HUGEPAGE);
             mapped = len_thp;
             chosen = HugePageTier::kMadviseThp;
-            page_stride = kPageSize4KiB;
+            page_stride = kHugePage2MiB;
         }
     }
 

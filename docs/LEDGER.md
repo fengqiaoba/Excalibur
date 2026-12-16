@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：`M2 — 单层前向对齐（GDN 循环层、PLE 注入层与 QSA 稀疏注意力层）`（`M0.1`–`M2.1` 及 `M3/M4` 运行时底座 `eb3ebb9` 已完成；并发推进 **`M2.2` / `M6.1` / `M6.2`**）
+- **当前活跃里程碑**：`M2 / M6 并发收尾（M0.1–M2.1、M6.1 及 M3/M4/M7 底座已完成；并发推进 M2.2 与 M6.2）`
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
 - **首发目标模型**：`/data/models/UD-Q8_K_XL/`（`Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` 双分片 + `mtp-bf16/mtp-q8_0.gguf`）
@@ -48,7 +48,7 @@
 | `M3.1` | 40 层端到端 Decode 闭环（静态专家热集，32K，无 MTP） | `TODO` | — | — | — |
 | `M4.1` | 零同步门铃、一形状一张 HIP Graph 与 `3,398+` 槽自适应热专家缓存 | `TODO` | — | — | — |
 | `M5.1` | MTP 65K 提案头 + `min-p` 早停草稿、全词表无损验证与 `gdn_replay` 回退 | `TODO` | — | — | — |
-| `M6.1` | 微批 `chunk=1024` `iu8` 专家 WMMA、`BF16` 双轨择优与 PCIe 双缓冲 | `TODO` | — | — | — |
+| `M6.1` | 微批 `chunk=1024` `iu8` 专家 WMMA、`BF16` 双轨择优与 PCIe 双缓冲 | `DONE` | `8619fe7` | 全量 `42/42` `gfx1101` 内核 **`ScratchSize = 0`**，`rocprofv3` 硬件计数 **`11,268,707` 条 LDS 指令 `SQ_LDS_BANK_CONFLICT = 0` (`0.00000`)**；稠密 `BF16` 双轨择优峰值 **`62.65–64.08 TFLOPS` (`BF16IO`, 达 `M0.2` 上限 `84.9%`)** / 含 `FP32` 转型端到端 **`50.69–54.28 TFLOPS` (`≥ 49.07 TFLOPS` PASS)**，`HC_Up` 绑定手写 `_bf16_w32` (`36.34T` vs `26.98T`)；`Q8_0S` `iu8` WMMA 7 轮 ABBA 锁定 `64x128x128_w8` 达 **`49.60 TOPS` (`≥ 47.8 TOPS` PASS)**；`72/72` 真值对拍全 PASS（`seq4` `ffn_moe_out` `2.78e-5..6.09e-5`、`ffn_out` `9.51e-5..1.62e-4 < 2.0e-4`）；40 层 `2×96 MiB` `stream_sdma` 双缓冲掩盖 `96.7%` DMA，**MoE 端到端 PCIe 等待占比 `3.10% < 5.0%`**；`GTT=54.42 MiB < 64 MiB`，`VmSwap=0 kB` | `include/xcal/prefill_ops.hpp`, `src/hip/prefill/{wmma_bf16_gemm,wmma_iu8_moe}.hip`, `tests/test_prefill_parity.cpp`, `logs/m6_1_*` |
 | `M6.2` | Prefill 分块循环层与 FlashAttention-2 Wave32 长文内核 | `TODO` | — | — | — |
 | `M7.1` | 512K 分层、内存前缀缓存 + NVMe 会话水合、OpenAI 服务与现网验收 | `TODO` | — | — | — |
 | `M8.1` | 128 GB 内存扩容档、可选 `rk4v4` 4-bit KV、视觉 `mmproj` 与新模型适配 | `TODO` | — | — | — |

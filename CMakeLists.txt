@@ -164,6 +164,8 @@ foreach(_hip_src
     src/hip/qsa_decode.hip
     src/hip/prefill/wmma_bf16_gemm.hip
     src/hip/prefill/wmma_iu8_moe.hip
+    src/hip/prefill/gdn_chunk64.hip
+    src/hip/prefill/qsa_prefill_fa2.hip
     src/runtime/state_manager.cpp
 )
     if(EXISTS "${PROJECT_SOURCE_DIR}/${_hip_src}")
@@ -253,4 +255,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_prefill_parity.cpp" AND TARGET xcal_
     xcal_configure_target(test_prefill_parity)
     target_include_directories(test_prefill_parity PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_prefill_parity PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_prefill_attn_gdn.cpp" AND TARGET xcal_hip)
+    add_executable(test_prefill_attn_gdn tests/test_prefill_attn_gdn.cpp)
+    xcal_configure_target(test_prefill_attn_gdn)
+    target_include_directories(test_prefill_attn_gdn PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_prefill_attn_gdn PRIVATE xcal_hip)
 endif()

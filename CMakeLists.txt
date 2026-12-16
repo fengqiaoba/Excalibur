@@ -1,0 +1,110 @@
+cmake_minimum_required(VERSION 3.25)
+
+# Lock strictly to ROCm 10.2.0 (/opt/rocm/core-10.2) and gfx1101 (RX 7800 XT)
+if(NOT DEFINED ROCM_PATH)
+    if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "")
+        set(ROCM_PATH "$ENV{ROCM_PATH}")
+    else()
+        set(ROCM_PATH "/opt/rocm/core-10.2")
+    endif()
+endif()
+
+list(PREPEND CMAKE_PREFIX_PATH "${ROCM_PATH}")
+
+if(NOT DEFINED CMAKE_HIP_COMPILER)
+    set(CMAKE_HIP_COMPILER "${ROCM_PATH}/lib/llvm/bin/amdclang++")
+endif()
+
+if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
+    set(CMAKE_HIP_ARCHITECTURES "gfx1101")
+endif()
+
+project(Excalibur VERSION 0.1.0 LANGUAGES CXX HIP)
+
+if(NOT "${CMAKE_HIP_ARCHITECTURES}" STREQUAL "gfx1101")
+    message(FATAL_ERROR "Excalibur is strictly locked to gfx1101 (got ${CMAKE_HIP_ARCHITECTURES})")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Hard DT_RPATH isolation so binaries NEVER resolve /usr/lib/x86_64-linux-gnu ROCm 7.1 .so
+set(XCAL_ROCM_RPATH_LIST "${ROCM_PATH}/lib;${ROCM_PATH}/lib/llvm/lib")
+set(XCAL_ROCM_RPATH_COLON "${ROCM_PATH}/lib:${ROCM_PATH}/lib/llvm/lib")
+set(CMAKE_BUILD_RPATH "${XCAL_ROCM_RPATH_LIST}")
+set(CMAKE_INSTALL_RPATH "${XCAL_ROCM_RPATH_LIST}")
+set(CMAKE_BUILD_WITH_INSTALL_RPATH FALSE)
+
+find_package(Threads REQUIRED)
+find_package(hip REQUIRED)
+find_package(libhipcxx REQUIRED)
+find_package(hipblaslt REQUIRED)
+find_package(amd_smi REQUIRED)
+
+function(xcal_configure_target tgt)
+    target_include_directories(${tgt} PUBLIC "${PROJECT_SOURCE_DIR}/include")
+    # Force -isystem /opt/rocm/core-10.2/include BEFORE /usr/include (and deduplicating
+    # Clang HIP driver's late -idirafter) so legacy /usr/include/hip/* (ROCm 7.1) is NEVER used!
+    target_compile_options(${tgt} PUBLIC
+        "-isystem" "${ROCM_PATH}/include"
+        $<$<COMPILE_LANGUAGE:HIP>:--rocm-path=${ROCM_PATH}>
+    )
+    target_compile_options(${tgt} PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        $<$<CONFIG:Release>:-O3>
+        $<$<COMPILE_LANGUAGE:CXX>:-march=raptorlake>
+        $<$<COMPILE_LANGUAGE:HIP>:-Xarch_host;-march=raptorlake;-Rpass-analysis=kernel-resource-usage>
+    )
+    target_link_options(${tgt} PUBLIC
+        "-L${ROCM_PATH}/lib"
+        "-Wl,-rpath,${XCAL_ROCM_RPATH_COLON}"
+        "-Wl,--disable-new-dtags"
+    )
+endfunction()
+
+# Core host runtime & telemetry library
+set(XCAL_CORE_SOURCES
+    src/core/telemetry.cpp
+)
+if(EXISTS "${PROJECT_SOURCE_DIR}/src/core/memory_arena.cpp")
+    list(APPEND XCAL_CORE_SOURCES src/core/memory_arena.cpp)
+endif()
+
+add_library(xcal_core STATIC ${XCAL_CORE_SOURCES})
+xcal_configure_target(xcal_core)
+target_link_libraries(xcal_core PUBLIC
+    Threads::Threads
+    hip::host
+    amd_smi
+)
+
+# M0.1: ROCm 10.2.0 / Clang 24 / gfx1101 / Raptor Lake / Hard-RPATH smoke self-test
+if(EXISTS "${PROJECT_SOURCE_DIR}/bench/smoke_gfx1101.hip")
+    add_executable(smoke_gfx1101 bench/smoke_gfx1101.hip)
+    xcal_configure_target(smoke_gfx1101)
+    target_link_libraries(smoke_gfx1101 PRIVATE
+        xcal_core
+        hip::device
+        libhipcxx::libhipcxx
+        roc::hipblaslt
+    )
+endif()
+
+# M0.2: Hardware ceiling roofline benchmark suite
+if(EXISTS "${PROJECT_SOURCE_DIR}/bench/bench_roofline.hip")
+    add_executable(bench_roofline bench/bench_roofline.hip)
+    xcal_configure_target(bench_roofline)
+    target_link_libraries(bench_roofline PRIVATE
+        xcal_core
+        hip::device
+        libhipcxx::libhipcxx
+        roc::hipblaslt
+    )
+endif()

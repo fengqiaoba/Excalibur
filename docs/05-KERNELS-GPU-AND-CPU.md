@@ -50,22 +50,23 @@ Raptor Lake 的 `AVX-VNNI` 提供 `_mm256_dpbusd_epi32(acc, u8_a, s8_b)`（**无
 
 ---
 
-## 3. GPU Prefill 算子群（`gfx1101` · Clang 21 原生 Wave32 WMMA · $T \le 16384$）
+## 3. GPU Prefill 算子群（`gfx1101` · ROCm 10.2 / AMD Clang 24 Wave32 WMMA + `hipBLASLt 10.2` · $T \le 16384$）
 
-Prefill 阶段是算力受限（Compute-Bound），**严禁调外部通用 BLAS 查表**，直接基于 Clang 21 `<amdgpuintrin.h>` 编写 RDNA3 Wave32 `16×16×16` 矩阵核：
+Prefill 阶段是算力受限（Compute-Bound），升级至 **ROCm 10.2.0 (`/opt/rocm/core-10.2`, AMD Clang 24)** 后采用 **「量化块缩放 100% 手写 `iu8` WMMA + 稠密 `BF16` 双轨实测赛马」** 策略：
 
-### 3.1 RDNA3 Wave32 WMMA 寄存器契约（必须严格遵守）
+### 3.1 RDNA3 Wave32 WMMA 寄存器契约与 `hipBLASLt 10.2` 赛马准则
 
-1. **`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_i8x16, true, b_i8x16, acc_i32x8, false)`**：
-   - 适用于所有 `Q8_0S` 大矩阵（**MoE 分组专家 GEMM**、`output.weight`、`hc_down`）。
+1. **`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_i8x16, true, b_i8x16, acc_i32x8, false)`（`Q8_0S` 不可替代主力）**：
+   - 适用于所有 `Q8_0S` 大矩阵（**MoE 分组专家 GEMM**、`output.weight`、`hc_down`，占全模型 91.9% 权重）。
    - Wave32 中 `lane 0..15` 与 `lane 16..31` 镜像持有 16×16 `int8` 输入块（每 lane 传 `v4i32` = 16 个 `int8` 沿 $K=16$ 维），输出 `v8i32`（每 lane 8 个 `int32` 累加器）。
    - **32 元素块缩放对齐**：每执行 **2 次** $K=16$ 的 `iu8 WMMA`（恰好凑够 1 个 `QK8_0 = 32` 块！），将 `v8i32` 转为 `F32` 乘 `(d_w * d_x)` 累加到外层 `v8f32` 浮点主累加器中——**既吃满 148 TOPS INT8 Tensor 算力，又与 `llama.cpp` 每 32 元素缩放的 MMQ 精度完全一致**！
-2. **`__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_bf16x16, b_bf16x16, acc_f32x8)`**：
+2. **稠密 `BF16` 投影双轨择优：手写 `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32` vs ROCm 10.2 原生 `gfx1101` `hipBLASLt`**：
    - 适用于所有 `BF16` 稠密投影（`attn_qkv_gate`、`attn_q`、`ssm_out`、`attn_output`、`shexp`、`hc_up`）。
-   - 每 WG 组织为 `4` 或 `8` 个 Wave32（`128` / `256` threads），分块 `BM=128, BN=128, BK=32`（双缓冲 LDS `≤ 32 KiB`，给 Bank 加 `+8B` Padding 彻底消除 LDS Bank Conflict），确保每 CU 驻留 2 个 WG 隐藏全局显存延迟。
+   - **轨道 A（手写 Wave32 WMMA）**：每 WG `4` 或 `8` 个 Wave32（`128` / `256` threads），分块 `BM=128, BN=128, BK=32`（双缓冲 LDS `≤ 32 KiB`，`+8B` Padding 消除 Bank Conflict），支持与前后轻量激活算子紧耦合融合。
+   - **轨道 B（`hipBLASLt 10.2` `gfx1101` TensileLite HPA）**：直接链接 `/opt/rocm/core-10.2/lib/libhipblaslt.so`（含 `gfx1101` 专属 `BB_BB_*_Type_BB_HPA` 预编译汇编核与 `origami` 解析选核）。在 `M0.2` 与 `M6.1` 按真实形状（$T \in [256, 16384]$）同场测速，在满足 `llama.cpp` 精度门禁前提下绑定实测 TFLOPS 更高者。
 3. **MoE 分组矩阵乘（Grouped GEMM）+ PCIe 异步流融合**：
    - 路由后先在 GPU 上用 `rocPRIM` / 桶排序按专家 ID `0..255` 聚拢 token 索引，剔除激活 token 数为 0 的空专家，对非空专家按 `16` 行对齐分派固定网格（Persistent Threadblocks），一次 Kernel Launch 扫完本层全部 256 个专家（常驻显存槽 + 刚由上一层计算期间经 PCIe 双缓冲 DMA 预取到 `96 MiB` 暂存槽的非常驻专家）。
 4. **分块并行 GDN（WY Chunk-64）与 Wave32 FlashAttention-2**：
    - GDN Prefill 采用 `delta-net-base.cpp` 同款精确 **Chunk-64 WY 分块并行递推**（块内 `64×64` 下三角矩阵乘走 `bf16/f16 WMMA`，块间推进 `[128,128]` `F32` 状态 $S$）。
    - QSA Prefill 先批量池化写入 `k_pool` 并批量跑 Lightning Indexer 选出每查询的 `512` 个块，随后运行 Wave32 FlashAttention-2（`head_dim = 256` 分两段寄存器或 `32 KiB` LDS 在线 Softmax）。
-5. **编译期硬门禁**：所有 WMMA / Decode 内核编译加 `-Rpass-analysis=kernel-resource-usage`，**`ScratchSize` 必须为 `0`**，VGPR 控制在 `≤ 128`（保证每 SIMD 至少并发 4–8 Waves）。
+5. **编译期 + `rocprofv3` 硬件剖析双门禁**：所有自研 WMMA / Decode 内核编译加 `-Rpass-analysis=kernel-resource-usage`，**`ScratchSize` 必须为 `0`**，VGPR 控制在 `≤ 128`（保证每 SIMD 至少并发 4–8 Waves），并用 `/opt/rocm/core-10.2/bin/rocprofv3` 实测确认零 LDS Bank Conflict 恶化与 64 MiB MALL 高命中率。

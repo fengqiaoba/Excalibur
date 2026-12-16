@@ -19,7 +19,7 @@
    - 每个原子任务的代码增量控制在 **400–1,200 行 C++/HIP**，在单次对话 **40K–90K token** 的黄金舒适区内就能完成「写代码 → 远端编译 → 数值对拍 → 性能门禁 → 更新 `LEDGER.md` → `git commit & push`」。
    - **绝不硬撑长对话，也绝不用 `/compact` 压缩丢失精度**：一个任务 `git push` 落袋为安后，直接关掉旧对话、开一个干净的新对话干下一个任务。代码在 Git 里，进度和实测数字在 `docs/LEDGER.md` 里，记忆 **100% 无损传承**。
 3. **主对话与短周期子 Agent 分工（重日志绝不进主上下文）**：
-   - 凡是会产生大段输出的动作（如 `cmake --build` 编译报错排查、`llvm-objdump` 反汇编查 VGPR、跑 `qwen4_ab_r2.py` 压测），一律在远端重定向到 `/data/Excalibur/logs/<task_id>.log`，只用 `tail` / `grep` 提取关键 20 行摘要，或者派一个短周期子 Agent 跑完闭环只回传结构化表格。
+   - 凡是会产生大段输出的动作（如 `cmake --build` 编译报错排查、`/opt/rocm/core-10.2/lib/llvm/bin/llvm-objdump` 反汇编查 VGPR、`rocprofv3` 硬件计数器采集、跑 `qwen4_ab_r2.py` 压测），一律在远端重定向到 `/data/Excalibur/logs/<task_id>.log`，只用 `tail` / `grep` 提取关键 20 行摘要，或者派一个短周期子 Agent 跑完闭环只回传结构化表格。
 4. **防 30 秒静默断流规范**：
    - 写 C++/HIP 源文件或长文档时，坚持模块化拆分（单文件 200–400 行）或分段 `edit_file`（每次 ≤ 60 行），绝不单轮憋几百行超大工具调用。
    - 远端 SSH 命令固定走：`ssh -o BatchMode=yes -o ConnectTimeout=20 -o ProxyCommand="cloudflared access ssh --hostname %h" fengqiao@ssh.laonr.cn '<cmd>'`（若在同局域网可直连 `fengqiao@192.168.50.104`）。
@@ -39,7 +39,7 @@
 3. 严控上下文与防静默断流：
    - 远端编译、反汇编、对拍、压测的原始长日志一律重定向落盘到 `/data/Excalibur/logs/`，主对话只读取精简指标摘要；重度排查拆给短周期独立子 Agent 闭环完成。
    - 写/改代码文件小步高频推进，避免单次超大生成导致超过 25 秒静默断流。
-4. 严格执行该任务的**定量过关门禁**（零寄存器 Spill、`llama.cpp` 数值误差阈值、带宽/算力达成率、GTT `< 64 MiB` 零溢出）。未达标前不得标记 DONE。
+4. 严格执行该任务的**定量过关门禁**（ROCm 10.2 硬 `RPATH` 零 7.1 串库、零寄存器 Spill、`llama.cpp` 数值误差阈值、带宽/算力达成率、GTT `< 64 MiB` 零溢出）。未达标前不得标记 DONE。
 5. 验收通过后，更新 `docs/LEDGER.md`，在 `/data/Excalibur` 提交并推送到 GitHub `Excalibur` 仓库，向我汇报结果与下一个任务编号。
 ```
 

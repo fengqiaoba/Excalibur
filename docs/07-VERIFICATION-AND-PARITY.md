@@ -67,8 +67,9 @@ cmake --build /data/Avalon-latest/build --target llama-cli llama-eval-callback l
 2. **超长上下文抗稀释与多轮缓存复用压测**：
    - 脚本：`python3 /data/benchmarks/stress_dilution_cache.py`
    - 门禁：在目标精确上下文档位下，大海捞针（4 针）+ 2 干扰项排除 + 跨段精确算术 + Python 代码合成 + 严格 JSON 结构 **100% PASS**。
-3. **四大硬件稳定性死线（任一违背即判定 FAIL）**：
-   - **零寄存器溢出**：所有热路径 HIP 内核编译期 `-Rpass-analysis=kernel-resource-usage` 检查 **`ScratchSize == 0`**。
+3. **五大硬件稳定性与工具链纯净度死线（任一违背即判定 FAIL）**：
+   - **ROCm 10.2 动态库硬隔离（零 7.1 串库）**：所有构建产物 `ldd` 检查中 `libamdhip64.so`、`libhsa-runtime64.so`、`libhipblaslt.so` 必须 **100% 解析至 `/opt/rocm/core-10.2/lib/`**，严禁滑落到 `/usr/lib/x86_64-linux-gnu` 下的旧版 ROCm 7.1。
+   - **零寄存器溢出**：所有热路径 HIP 内核经 AMD Clang 24 `-Rpass-analysis=kernel-resource-usage` 检查 **`ScratchSize == 0`**（并由 `rocprofv3` 复核硬件 SQ 计数器）。
    - **零 GTT 显存溢出**：运行全程监控 `/sys/class/drm/card1/device/mem_info_gtt_used`，必须稳定在 **`< 64 MiB`**（严禁触发 ROCm 静默将显存分配滑落到主机 GTT 导致速度暴跌 10 倍或 `shmem-rss` 暴涨 OOM）。
    - **零 Swap 恶化**：进程 `/proc/<pid>/status` 中 **`VmSwap == 0 kB`**。
    - **零内存/显存泄漏**：连续 100 轮长短会话交替与前缀缓存淘汰后，`mem_info_vram_used` 与进程 `VmRSS` 保持恒定水平线。

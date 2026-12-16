@@ -60,7 +60,17 @@ ROCm is **not** installed under `/opt/rocm`. Instead, Ubuntu 26.04's native ROCm
 - **System / Performance Tools**:
   - `perf`: `/usr/bin/perf` (`7.0.14`), **`/proc/sys/kernel/perf_event_paranoid = 4`** (blocks unprivileged hardware PMU events).
   - `numactl`: `/usr/bin/numactl` installed. `likwid-*`, `hwloc-ls`/`lstopo`, and McCalpin `stream` are **not** installed (`/usr/bin/stream` is ImageMagick).
-  - `sudo`: Non-interactive `sudo -n` is **unavailable** (`interactive authentication is required`).
+  - `sudo`: Non-interactive `sudo -n` is **unavailable** (`interactive authentication is required`, except `NOPASSWD: /usr/local/sbin/llm-profile-mem`).
+
+### 1.5 Official AMD ROCm 10.2.0 Repository (`amdrocm-stable.sources`) — Selected Excalibur Target
+- **Pre-configured APT Source**: `/etc/apt/sources.list.d/amdrocm-stable.sources` (`https://stable.repo.amd.com/rocm/core/packages/ubuntu2604/`, suite `stable`, signed by `/etc/apt/keyrings/amdrocm.gpg`).
+- **Latest Official Release Available**: **ROCm 10.2.0 (`10.2.0-2`, TheRock modular packages)**, installing into **`/opt/rocm/core-10.2/`** with **`0` package upgrades and `0` conflicts/removals** against `/usr` ROCm 7.1 (`apt-get -s install` verified; `/` has `80 GiB` free).
+- **Verified `.deb` Contents for `gfx1101`**:
+  - `amdrocm-llvm10.2` / `amdrocm-llvm-dev10.2`: **AMD Clang 24** (`/opt/rocm/core-10.2/lib/llvm/bin/{amdclang++,clang-24,llvm-objdump}`, `/opt/rocm/core-10.2/lib/llvm/lib/clang/24/include/amdgpuintrin.h`).
+  - `amdrocm-runtime10.2` / `amdrocm-runtime-dev10.2`: HIP/HSA 10.2 headers & first-party CMake configs (`/opt/rocm/core-10.2/lib/cmake/{hip,hip-lang,hsa-runtime64}`).
+  - `amdrocm-blas-dev10.2` + `amdrocm-blas10.2-gfx1101`: Native `gfx1101` `hipBLASLt` (`lib/hipblaslt/library/gfx1101/TensileLibrary_BB_BB_*_Type_BB_HPA_*_gfx1101.co` + `origami`) and `rocBLAS`.
+  - `amdrocm-ccl-dev10.2` + `amdrocm-threads10.2`: `rocWMMA`, `rocPRIM`, `hipCUB`, `libhipcxx` (`<hip/atomic>`), `rocThrust`, `hipThreads`.
+  - `amdrocm-amdsmi10.2` + `amdrocm-profiler10.2`: `amd-smi`, `rocprofv3`, `rocprofiler-compute`, `rocprofiler-systems`, `rocpd2summary`.
 
 ---
 

@@ -16,9 +16,9 @@
 2. **每步 80 次驱动级同步交接税（GPU↔CPU Ping-Pong）**：
    - 16 GiB 显存只能驻留约 25%–35% 的路由专家，其余未命中专家必须由 CPU 在主存巨页中就地计算。通用调度每层走 `hipEventRecord` / `hipStreamWaitEvent` / 条件变量唤醒线程池，40 层往返 80 次驱动与内核态切换，每步白白损耗 1.5–3 ms。
    - **Excalibur 解法**：利用 16 GiB 全量 ReBAR 与锁页缓存行 **零同步门铃（Cacheline Doorbell）** + P-Core 0 `WAITPKG` (`umwait`/`tpause`) 微秒级用户态自旋交接，GPU 内核与 CPU 专家池直接通过原子序号握手，**全程零驱动同步调用**。
-3. **`gfx1101` 在通用框架中沦为「二等公民」**：
-   - Strata 底层混杂大量仅针对 NVIDIA CUDA 或 `gfx12` / `AVX-512` 的分支，且在 `gfx1101` 上靠外部 `hipBLASLt` 查表拼凑。
-   - **Excalibur 解法**：只编译 `--offload-arch=gfx1101` 单一目标，直接使用 Clang 21 原生 Wave32 内置指令 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` / `_bf16_w32` 与 `v_dot4_i32_i8`，把 `D=2048`、`F=512`、`H_hc=4`、`E=256`、`K=8` 全部写死为 C++20 `constexpr` 编译期常量，强制 **`ScratchSize == 0` 零寄存器溢出**。
+3. **`gfx1101` 在通用框架与旧版 ROCm 7.1 栈中沦为「二等公民」**：
+   - Strata 运行在 Ubuntu 26.04 自带的残血 ROCm 7.1（Clang 21，缺失系统级 `hipBLASLt` 头文件与 `rocprofv3`），且底层混杂大量仅针对 NVIDIA CUDA 或 `gfx12` / `AVX-512` 的兼容分支。
+   - **Excalibur 解法**：独立绑定 AMD 最新官方 **ROCm 10.2.0 (`/opt/rocm/core-10.2` · AMD Clang 24)** 并只编译 `--offload-arch=gfx1101` 单一目标——对占 91.9% 权重的 `Q8_0S` 采用手写 Clang 24 Wave32 内置指令 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` 与 `v_dot4_i32_i8`；对纯稠密 `BF16` Prefill 大矩阵引入 **ROCm 10.2 原生 `gfx1101` `hipBLASLt` (`origami` HPA) 与手写 `_bf16_w32` 实测赛马择优**；把 `D=2048`、`F=512`、`H_hc=4`、`E=256`、`K=8` 全部写死为 C++20 `constexpr` 常量，并用 `rocprofv3` 闭环核查 SQ 并发度与 64 MiB MALL 命中率，强制 **`ScratchSize == 0` 零寄存器溢出**。
 4. **大小核异构木桶效应（`6P + 8E`）**：
    - 14600KF 的 5.3 GHz P 核（独占 2 MiB L2）与 4.0 GHz E 核（4 核共享 4 MiB L2）单核吞吐相差 ~1.5 倍，均分任务会导致全池等慢核。
    - **Excalibur 解法**：`CPU 0` 专职零延迟主控（`CPU 1` 留空防超线程争抢），`5P (2,4,6,8,10) + 8E (12..19)` 物理核运行无锁原子 Tile 抢占队列，并将每个专家的 `gate` 与 `up` 融合共享同一次输入向量读取、中间 `512` 维驻留 L1d 直接喂给 `down`。
@@ -49,11 +49,11 @@ flowchart TB
         CPUPOOL["CPU 专家池: 5P (2,4,6,8,10) + 8E (12..19)<br/>AVX-VNNI 无锁 Tile 抢占"]
     end
 
-    subgraph GPUVRAM["RX 7800 XT 16 GiB VRAM (gfx1101 · 16G ReBAR)"]
+    subgraph GPUVRAM["RX 7800 XT 16 GiB VRAM (gfx1101 · ROCm 10.2 · 16G ReBAR)"]
         DENSE["全量主干+MTP 稠密权重 (~3.91 GiB)"]
         STATE["30 层 GDN 循环态 + 重放缓冲 (~72 MiB)<br/>+ 11 层 QSA 常驻 KV & 全量池化索引器"]
         VCACHE["显存热专家池 (~7.6–10.9 GiB = 2,450–3,500 槽)<br/>静态热集 + 在线滑动频次替换"]
-        HIPK["Wave32 原生内核: HC融合 / GDN / QSA / iu8+bf16 WMMA"]
+        HIPK["Clang 24 Wave32 原生内核 + hipBLASLt 10.2 (BF16)"]
     end
 
     XCAL --> HUGE & PLE & DENSE

@@ -8,10 +8,10 @@
 ## 1. 当前全局状态
 
 - **当前活跃里程碑**：`M0 — 基础工程、硬件实测天花板与 llama.cpp 真值导出`（待启动）
-- **目标主机**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur`）
+- **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
 - **首发目标模型**：`/data/models/UD-Q8_K_XL/`（`Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` 双分片 + `mtp-bf16/mtp-q8_0.gguf`）
-- **现网对照基线（Strata 二期特调 v3）**：
+- **现网对照基线（Strata 二期特调 v3 · 基于旧版 `/usr` ROCm 7.1）**：
   - Prefill：4K `2,605 tok/s` · 12K `3,329 tok/s` · 32K `3,427 tok/s` · 170K `3,160 tok/s` · 290K `2,895 tok/s`
   - Decode：冷/热均值 `68.6 / 68.9 tok/s`（4K 热态 `72.3 tok/s`，290K `58.7–59.1 tok/s`）
   - 稳定性水位：`GTT = 35.4 MiB`（零溢出），`VmSwap = 0 kB`
@@ -25,8 +25,8 @@
 | CPU DRAM 顺序读带宽（5P+8E 物理核，`2 MiB` 巨页） | `42.7 GB/s` (DDR4-2666) | *待填* | `≥ 90%` 实测上限 | *待填* |
 | CPU DRAM 顺序读带宽（仅 5P vs 仅 8E 分离测试） | — | *待填* | 用于标定 P/E 吞吐比 | *待填* |
 | GPU VRAM 有效读带宽（`gfx1101` 60 CU） | `623.6 GB/s` | *待填* | Decode GEMV `≥ 80%` | *待填* |
-| GPU `iu8` (`16×16×16`) WMMA 实测算力 | `~148 TOPS` | *待填* | Prefill GEMM `≥ 65%` | *待填* |
-| GPU `bf16` / `f16` (`16×16×16`) WMMA 实测算力 | `~74 TFLOPS` | *待填* | Prefill Attn/Dense | *待填* |
+| GPU `iu8` (`16×16×16`) Clang 24 WMMA 实测算力 | `~148 TOPS` | *待填* | Prefill `Q8_0S` GEMM `≥ 65%` | *待填* |
+| GPU `bf16` (`16×16×16` WMMA vs `hipBLASLt 10.2` `gfx1101`) | `~74 TFLOPS` | *待填* | Prefill 稠密 BF16 择优 `≥ 65%` | *待填* |
 | PCIe 4.0 x16 锁页 H2D / D2H DMA 带宽 | `~31.5 GB/s` | *待填* | Prefill 专家流掩盖 | *待填* |
 | GPU↔CPU 单次往返交接延迟（锁页轮询 vs ReBAR vs `hipEvent`） | — | *待填* | 40 层总交接 `< 0.6 ms` | *待填* |
 
@@ -36,8 +36,8 @@
 
 | 任务 ID | 任务名称 | 状态 | Commit | 核心验收结果 / 误差 / 性能数据 | 落盘产物路径 |
 |---|---|---|---|---|---|
-| `DOC` | 全套架构与实施规范定稿 | `DONE` | *(见首提)* | 完成 `00`–`09` 共 10 份工程规格书与实机环境/模型调研 | `docs/` |
-| `M0.1` | 远端仓库初始化、CMake+HIP 骨架与硬件遥测库 | `TODO` | — | — | — |
+| `DOC` | 全套架构与实施规范定稿（已升级 ROCm 10.2.0 / Clang 24 方案） | `DONE` | *(见最新提交)* | 完成 `00`–`09` 共 10 份工程规格书与实机 ROCm 10.2.0 源验证 | `docs/` |
+| `M0.1` | ROCm 10.2.0 检视、CMake+HIP 硬 `RPATH` 骨架与遥测库 | `TODO` | — | — | — |
 | `M0.2` | 硬件理论上限微基准套件（DRAM/VRAM/WMMA/PCIe/Doorbell） | `TODO` | — | — | — |
 | `M0.3` | 纯净 `llama.cpp` 真值工具编译与逐层参考张量导出 | `TODO` | — | — | — |
 | `M0.4` | `.xcal` 零拷贝权重打包器 (`xcal-pack`) 与校验器 | `TODO` | — | — | — |

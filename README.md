@@ -2,7 +2,7 @@
 
 **Excalibur** 是专为单台本地大模型主机 **`fengqiao-ai-pc`（AMD Radeon RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + 96→128 GB DDR4）** 从零打造的专属 C++20 / HIP 混合推理引擎。
 
-- **零通用性包袱**：只编译 `--offload-arch=gfx1101`（RDNA3 Wave32 + 原生 `iu8`/`bf16` WMMA）与 `-march=raptorlake`（`AVX2` + `AVX-VNNI` + `WAITPKG`），模型维度全部编译期特化。
+- **零通用性包袱 & 最新 ROCm 10.2 专属栈**：摆脱 Strata 所用的 Ubuntu 旧版残血 ROCm 7.1，独立绑定 AMD 最新官方 **ROCm 10.2.0 (`/opt/rocm/core-10.2` · AMD Clang 24)**，只编译 `--offload-arch=gfx1101`（RDNA3 Wave32 + 原生 `iu8`/`bf16` WMMA + `gfx1101` 原生 `hipBLASLt 10.2` + `libhipcxx` 系统域原子 + `rocprofv3` 硬件剖析）与 `-march=raptorlake`（`AVX2` + `AVX-VNNI` + `WAITPKG`），模型维度全部编译期特化。
 - **首发模型与数值基准**：首发针对 `Qwen4-35B-A3B` (`UD-Q8_K_XL`，`qwen4exp` 架构，40 层主干 + `blk.40` 原生同源 MTP + `20.27 GiB` PLE，完整支持 **512K 上下文**)，数学与数值 100% 对齐纯净 **`llama.cpp`**（本机 `/data/Avalon-latest`）。
 - **六大专属结构优势**：
   1. **`.xcal` 无损解交织对齐格式**：彻底消除原始 GGUF `block_q8_0` 34 字节非对齐访存惩罚，且全模型仅需 `Q8_0` + `BF16` + `F32` 算子（零 K-quant/I-quant）。
@@ -24,7 +24,7 @@
 | [`docs/09-SESSION-PLAYBOOK.md`](docs/09-SESSION-PLAYBOOK.md) | **跨对话开发作战手册**：如何做到「零上下文死命压缩、零 30s 静默断流」及通用启动 Prompt | **开新对话前复制 Prompt** |
 | [`docs/08-ROADMAP-AND-TASKS.md`](docs/08-ROADMAP-AND-TASKS.md) | **标准源码目录树 + `M0.1`→`M8.1` 共 15 个原子任务实施书**（含精确产出文件与定量过关门禁） | **每个新对话按任务 ID 查对应小节** |
 | [`docs/00-ARCHITECTURE.md`](docs/00-ARCHITECTURE.md) | 总体架构拓扑、物理天花板（Roofline）核算、96 GB → 128 GB 内存扩容演进规划 | 全局架构理解 |
-| [`docs/01-HARDWARE-AND-ENV.md`](docs/01-HARDWARE-AND-ENV.md) | 实机硬件与工具链基线：ROCm 7.1 `/usr` + `rocm-shim` CMake 配方、`gfx1101` 参数、`14600KF` 大小核编号与静态巨页 | `M0.1`, `M0.2`, `M1.1` |
+| [`docs/01-HARDWARE-AND-ENV.md`](docs/01-HARDWARE-AND-ENV.md) | 实机硬件与工具链基线：**ROCm 10.2.0 (`/opt/rocm/core-10.2`, Clang 24)** 并存隔离配方、`gfx1101` 参数、`14600KF` 大小核编号与静态巨页 | `M0.1`, `M0.2`, `M1.1` |
 | [`docs/02-MODEL-QWEN4-SPEC.md`](docs/02-MODEL-QWEN4-SPEC.md) | `Qwen4-35B-A3B` (`UD-Q8_K_XL`) 精确超参、40+1 层混合拓扑、全张量字节表与 `Q8_0` 34B 对齐分析 | `M0.4`, `M5.1` |
 | [`docs/03-FORWARD-PASS-MATH.md`](docs/03-FORWARD-PASS-MATH.md) | **`llama.cpp` (`qwen4exp.cpp`) 逐算子精确数学公式**、累加精度规则、`gdn_replay` 回滚与 `cb_eval` 对拍张量名 | `M0.3`, `M1`–`M6` 按子层按需读 |
 | [`docs/04-WEIGHT-FORMAT-AND-MEMORY.md`](docs/04-WEIGHT-FORMAT-AND-MEMORY.md) | `.xcal` 解交织零拷贝权重格式、16 GiB 显存四档（32K/128K/256K/512K）精确预算与热专家缓存设计 | `M0.4`, `M3.1`, `M4.1`, `M7.1` |

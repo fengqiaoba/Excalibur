@@ -32,7 +32,7 @@ Excalibur/
 │   │   ├── vnni_q8_moe.cpp          # AVX-VNNI (vpdpbusd + 离线 w_sum 补偿) Gate+Up/Down 内核
 │   │   └── host_embd_ple.cpp        # token_embd 查表 + blk.0 并发 shard2 16 头质数模哈希查表
 │   ├── hip/
-│   │   ├── hip_utils.hpp            # Wave32 __shfl_xor 归约, sdot4, Clang 21 WMMA 封装
+│   │   ├── hip_utils.hpp            # Wave32 __shfl_xor 归约, sdot4, <hip/atomic>, Clang 24 WMMA 封装
 │   │   ├── hc_kernels.hip           # k_hc_mix_fused (4 流 RMSNorm+低秩门控) & k_hc_combine
 │   │   ├── ple_kernels.hip          # k_ple_inject_l1 (仅 blk.1: signed-sqrt 门控 + K=4,D=3 膨胀卷积)
 │   │   ├── gemv_decode.hip          # k_gemv_bf16_w32 & k_gemv_q8s_w32 (T=1..5 多行归约)
@@ -40,8 +40,8 @@ Excalibur/
 │   │   ├── qsa_decode.hip           # k_qsa_pool_index (4-tok 池化+IMRoPE+ReLU Top-512) & FlashDecoding GQA
 │   │   ├── moe_route_merge.hip      # k_moe_route_part (Softmax Top-8 + 写门铃) & k_moe_merge_hc_combine
 │   │   └── prefill/
-│   │       ├── wmma_bf16_gemm.hip   # Wave32 __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32 稠密 GEMM
-│   │       ├── wmma_iu8_moe.hip     # Wave32 __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32 分组专家 GEMM
+│   │       ├── wmma_bf16_gemm.hip   # 稠密 BF16 GEMM: Clang 24 Wave32 _bf16_w32 vs hipBLASLt 10.2 gfx1101 择优封装
+│   │       ├── wmma_iu8_moe.hip     # Clang 24 Wave32 __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32 分组专家 GEMM
 │   │       ├── gdn_chunk64.hip      # WY Chunk-64 分块并行 Gated DeltaNet
 │   │       └── qsa_prefill_fa2.hip  # 批量池化索引 + Wave32 FlashAttention-2 (d=256)
 │   ├── runtime/
@@ -70,13 +70,14 @@ Excalibur/
 
 ## 2. 第一阶段任务书：`M0`–`M2`（基建、物理天花板、真值导出与算子/单层对齐）
 
-### `M0.1` — 远端仓库初始化、CMake+HIP 编译骨架与硬件遥测库
+### `M0.1` — ROCm 10.2.0 检视、CMake+HIP 硬 `RPATH` 编译骨架与硬件遥测库
 - **按需读取文档**：`docs/LEDGER.md`、`docs/01-HARDWARE-AND-ENV.md`（全篇）
-- **需停线上服务吗**：**否**（仅做编译与轻量 `telemetry` 读 `/sys`，不占大显存；如需运行 `hello_gfx1101` 小核函数，若显存不足 64 MiB 再临时 `llm-switch stop`）
-- **产出文件**：远端克隆 `/data/Excalibur`；编写 `CMakeLists.txt`、`include/xcal/{config.hpp,types.hpp,telemetry.hpp}`、`src/core/telemetry.cpp` 及一个最小设备自检程序 `bench/smoke_gfx1101.hip`（验证 Clang 21 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`、`__builtin_amdgcn_sdot4` 与 `-march=raptorlake` `_mm256_dpbusd_epi32` / `_tpause` 编译运行全通）。
+- **前置检查**：先检查 `/opt/rocm/core-10.2/lib/llvm/bin/amdclang++` 是否已就位（若未装，提示用户执行 `01 §5.1` 的一次性 `sudo apt install` 精简 ROCm 10.2.0 命令）。
+- **需停线上服务吗**：**否**（仅做编译与轻量 `telemetry` 读 `/sys` / `amdsmi`，不占大显存；如需运行 `smoke_gfx1101` 小核函数，若显存不足 64 MiB 再临时 `llm-switch stop`）
+- **产出文件**：在 `/data/Excalibur` 编写 `CMakeLists.txt`（绑定 `/opt/rocm/core-10.2`、Ninja、`DT_RPATH` 零 7.1 串库隔离）、`include/xcal/{config.hpp,types.hpp,telemetry.hpp}`、`src/core/telemetry.cpp` 及最小设备自检程序 `bench/smoke_gfx1101.hip`（验证 **AMD Clang 24** `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`、`__builtin_amdgcn_sdot4`、`<hip/atomic>` `thread_scope_system`、`hipBLASLt 10.2` 初始化，以及 `-march=raptorlake` `_mm256_dpbusd_epi32` / `_tpause` 编译运行全通）。
 - **过关门禁**：
-  1. `cmake` + `make -j20` 零警告通过，`-Rpass-analysis=kernel-resource-usage` 正常打印 `ScratchSize: 0`。
-  2. `smoke_gfx1101` 正确打印 `gfx1101` 60 CU、ReBAR 16 GiB、实时 VRAM/GTT/温度及 14 物理核亲和性自检 PASS。
+  1. `cmake` + `ninja` 零警告通过，`ldd build/smoke_gfx1101` 验证所有 ROCm 动态库 **100% 指向 `/opt/rocm/core-10.2/lib/`**（零 `/usr` 7.1 串库），且 `-Rpass-analysis=kernel-resource-usage` 打印 `ScratchSize: 0`。
+  2. `smoke_gfx1101`（及 `/opt/rocm/core-10.2/bin/rocprofv3 --hip-trace` 冒烟）正确打印 ROCm `10.2`、`gfx1101` 60 CU、ReBAR 16 GiB、实时 VRAM/GTT/温度及 14 物理核亲和性自检 PASS。
 
 ### `M0.2` — 硬件理论上限微基准套件（DRAM / VRAM / WMMA / PCIe / 零同步门铃）
 - **按需读取文档**：`docs/LEDGER.md`、`docs/01-HARDWARE-AND-ENV.md` §2–4、`docs/06-SCHEDULER-AND-RUNTIME.md` §1
@@ -84,10 +85,10 @@ Excalibur/
 - **产出文件**：`include/xcal/memory_arena.hpp`、`src/core/memory_arena.cpp`、`bench/bench_roofline.hip`
 - **测量内容**：
   1. 32 GiB 静态 2 MiB 巨页池上的多线程 AVX2 流式读带宽：分别测 **仅 5P (`2,4,6,8,10`)**、**仅 8E (`12..19`)**、**5P+8E 混合**、以及 **加入 P 核超线程** 四组，定量得出 P/E 单核带宽比与全机 DRAM 真实天花板。
-  2. `gfx1101` 60 CU 显存顺序读带宽（目标接近 `530–560 GB/s`）与 64 MiB MALL 命中带宽。
-  3. 原生 Wave32 `iu8 WMMA` 与 `bf16 WMMA` 纯计算峰值 TOPS / TFLOPS。
+  2. `gfx1101` 60 CU 显存顺序读带宽（目标接近 `530–560 GB/s`）与 64 MiB MALL 命中带宽（配合 `rocprofv3` 采集硬件计数器）。
+  3. 原生 Clang 24 Wave32 `iu8 WMMA`、`bf16 WMMA` 与 **ROCm 10.2 原生 `gfx1101` `hipBLASLt` (`BF16 -> FP32 HPA`)** 算力峰值 TOPS / TFLOPS 同场实测对决。
   4. PCIe 4.0 x16 锁页 H2D / D2H DMA 带宽（单向 & 双向并发）。
-  5. **三种 GPU↔CPU 40 层往返门铃延迟实测对决**：① Mapped Pinned 缓存行轮询 + `umwait`；② CPU `MOVDIR64B`/AVX2 直写 16 GiB ReBAR 设备显存 + GPU 系统域原子轮询；③ 传统 `hipEventSynchronize` 基线。
+  5. **三种 GPU↔CPU 40 层往返门铃延迟实测对决**：① Mapped Pinned 缓存行轮询（`<hip/atomic>` `thread_scope_system`）+ `umwait`；② CPU `MOVDIR64B`/AVX2 直写 16 GiB ReBAR 设备显存 + GPU 系统域原子轮询；③ 传统 `hipEventSynchronize` 基线。
 - **过关门禁**：全部实测上限写入 `/data/Excalibur/logs/m0_2_roofline.json` 并回填 `docs/LEDGER.md` 第 2 节表格；选定延迟最低的门铃方案（要求 40 层空载往返总耗时 **`< 0.5 ms`**）；`GTT < 64 MiB`。
 
 ### `M0.3` — 纯净 `llama.cpp` 真值工具构建与逐层参考张量导出
@@ -169,12 +170,12 @@ Excalibur/
 
 ---
 
-### `M6.1` — Wave32 原生 `bf16` & `iu8` WMMA Prefill 矩阵核与 PCIe 双缓冲专家流
+### `M6.1` — Wave32 `iu8` 分组专家 WMMA、稠密 `BF16` (`WMMA` vs `hipBLASLt 10.2`) 择优与 PCIe 双缓冲流
 - **按需读取文档**：`docs/LEDGER.md`、`docs/04-WEIGHT-FORMAT-AND-MEMORY.md` §2、`docs/05-KERNELS-GPU-AND-CPU.md` §3、`docs/06-SCHEDULER-AND-RUNTIME.md` §2
 - **需停线上服务吗**：**是**
 - **产出文件**：`src/hip/prefill/{wmma_bf16_gemm.hip,wmma_iu8_moe.hip}`、`tests/test_prefill_parity.cpp`（GEMM & MoE 部分）
-- **实现要点**：直接调用 Clang 21 `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32` 与 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`（每 2 次 `K=16` `iu8` 乘 32-块缩放因子转 `F32` 累加），配合 `stream_sdma` 2×`96 MiB` 乒乓缓冲流式搬运非常驻激活专家。
-- **过关门禁**：`ScratchSize == 0`；单算子相对 `llama.cpp` `rel_L2_err < 2.0e-4`；`T=4096..16384` 下 `wmma_bf16_gemm` 算力达成率 **`≥ 65%`** `M0.2` 峰值，MoE 层端到端 PCIe 等待占比 **`< 5%`**。
+- **实现要点**：`Q8_0S` 分组专家与 `output.weight` 直接调用 AMD Clang 24 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`（每 2 次 `K=16` `iu8` 乘 32-块缩放因子转 `F32` 累加）；稠密 `BF16` 投影按 `QKV/AttnOut/SSMOut` 真实矩阵形状实测对比手写 `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32` 与 ROCm 10.2 `hipBLASLt (gfx1101 HPA)` 并绑定最快路径；配合 `stream_sdma` 2×`96 MiB` 乒乓缓冲流式搬运非常驻激活专家。
+- **过关门禁**：自研内核全部 `ScratchSize == 0`（并经 `rocprofv3` 核查零异常 Bank Conflict）；单算子相对 `llama.cpp` `rel_L2_err < 2.0e-4`；`T=4096..16384` 下稠密 `BF16` GEMM 算力达成率 **`≥ 65%`** `M0.2` 峰值，MoE 层端到端 PCIe 等待占比 **`< 5%`**。
 
 ### `M6.2` — Prefill 分块并行 GDN (WY Chunk-64) 与 Wave32 FlashAttention-2 长文管线
 - **按需读取文档**：`docs/LEDGER.md`、`docs/03-FORWARD-PASS-MATH.md` §2c.4 & §2d.3–4、`docs/05-KERNELS-GPU-AND-CPU.md` §3.4

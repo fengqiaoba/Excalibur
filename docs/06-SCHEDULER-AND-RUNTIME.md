@@ -49,7 +49,7 @@ sequenceDiagram
 ```
 
 - **全命中快速短路（Fast-Path Bypass）**：当某层 `n_miss_unique == 0`（8 个专家全在显存热池中）时，`k_moe_route_part` 仍写 `gpu_ready_seq` 让 `CPU 0` 滑过该层，但 GPU 端的 `k_moe_merge_hc_combine` **根本不等待 `cpu_done_seq`**，零停顿直奔下一层！
-- **HIP Graph 分段捕获**：当设备端轻量轮询核（`__hip_atomic_load(..., __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)` + `s_sleep 2`）验证在 ROCm 7.1 `gfx1101` 上稳定无死锁时，可将 **整整 40 层主干（针对每个固定验证宽度 $T \in \{1, 2, 3, 4, 5\}$ 各捕获 1 张图）捕获为单张 HIP Graph**！一旦单图捕获生效，每步 40 层 hundreds of kernel launches 的驱动提交开销瞬间归零（同时保留「按层切分 40 段小 Graph」作为稳妥回退方案，在 `M4.1` 实测择优）。
+- **HIP Graph 分段/整图捕获（ROCm 10.2 + `libhipcxx` 系统域原子）**：设备端轻量轮询核统一采用 ROCm 10.2 `<hip/atomic>` 标准原语 `hip::atomic_ref<uint32_t, hip::thread_scope_system>::load(hip::std::memory_order_acquire)` + `__builtin_amdgcn_s_sleep(2)`（或 `__hip_atomic_load`）。借助 ROCm 10.2 `amdrocm-runtime10.2` 增强的 Graph Launch 稳定性，在 `gfx1101` 上实测验证无死锁后，可将 **整整 40 层主干（针对每个固定验证宽度 $T \in \{1, 2, 3, 4, 5\}$ 各捕获 1 张图）捕获为单张 HIP Graph**！一旦单图捕获生效，每步 40 层数百次 Kernel Launch 的驱动提交开销瞬间归零（同时保留「按层切分 40 段小 Graph」作为稳妥回退方案，在 `M4.1` 用 `rocprofv3` 实测核间空隙择优）。
 
 ---
 

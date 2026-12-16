@@ -8,13 +8,13 @@
 
 | 项目 | 实机参数 | 工程含义 |
 |---|---|---|
-| 主机 / OS | `fengqiao-ai-pc` · Ubuntu 26.04.1 LTS (`Resolute Raccoon`) | 原生 FHS `/usr` 布局（**无 `/opt/rocm`**） |
+| 主机 / OS | `fengqiao-ai-pc` · Ubuntu 26.04.1 LTS (`Resolute Raccoon`) | 双栈零冲突并存：`/usr` 保留系统 ROCm 7.1 供旧版 Strata/Avalon，Excalibur 独立绑定 **`/opt/rocm/core-10.2` (ROCm 10.2.0)** |
 | 内核 | `Linux 7.0.0-48-generic x86_64` (`PREEMPT_DYNAMIC`) | 支持 2 MiB / 1 GiB 静态大页、mTHP、`WaitPKG` |
 | 内核启动参数 | `iommu=pt pcie_aspm=off crashkernel=...` | **IOMMU 直通零 DMA 转换开销**，PCIe 禁用节能休眠 |
 | NUMA 拓扑 | 单节点 `Node 0`（CPUs `0..19`，`91.87 GiB` OS 可见内存） | 无跨 Socket NUMA 惩罚，统一内存控制器 |
 | 锁页限制 | `ulimit -l` = **`unlimited`**，`vm.swappiness = 1` | 可直接 `mlock` / `hipHostMalloc` 大块锁页缓冲 |
 | 工作目录磁盘 | `/data`（NVMe 2TB，剩余 **`1.1 TiB`**） | 源码、构建产物、`.xcal` 权重包与对拍张量统一放 **`/data/Excalibur`** |
-| 权限约束 | 普通 SSH 无免密通用 `sudo`（仅 `/usr/local/sbin/llm-profile-mem` 免密切换 2 MiB 巨页） | 构建与运行不得依赖 `apt install` 或 `sudo perf` |
+| 权限约束 | 普通 SSH 无免密通用 `sudo`（仅 `/usr/local/sbin/llm-profile-mem` 免密切换 2 MiB 巨页） | `M0.1` 前由用户一次性执行 `sudo apt install` 装入 `/opt/rocm/core-10.2`；日常构建与运行零 `sudo` 依赖 |
 
 ---
 
@@ -79,51 +79,73 @@
 
 ---
 
-## 5. 编译工具链与 CMake 标准配方（Ubuntu 26.04 `/usr` FHS 特有）
+## 5. 编译工具链与 CMake 标准配方（ROCm 10.2.0 `/opt/rocm/core-10.2` 专属隔离栈）
 
 > [!IMPORTANT]
-> 本机 ROCm 7.1 直接安装在 `/usr`（**不存在 `/opt/rocm`**），且非交互式 SSH 默认 `PATH` 不含 `~/.local/bin`（`cmake 4.5.1` 所在位置）。任何新对话执行编译前必须遵守以下固定环境变量与参数。
+> Strata 与旧版 Avalon 使用的是 Ubuntu 26.04 `universe` 自带的残血 **ROCm 7.1**（装在 `/usr`，仅 Clang 21.1，缺失 `hipBLASLt`、`rocWMMA`、`rocprofv3`、`amd-smi`，且依赖手工 `/home/fengqiao/rocm-shim` 垫片）。
+> 本机 `/etc/apt/sources.list.d/amdrocm-stable.sources` 已配好 AMD 官方源（`https://stable.repo.amd.com/rocm/core/packages/ubuntu2604/`），提供最新 **ROCm 10.2.0 (`10.2.0-2`, TheRock 模块化架构)**。Excalibur 全面切换至 **`/opt/rocm/core-10.2`**，与 `/usr` 下的 ROCm 7.1 **零包冲突并存**（不影响现网 Strata 或 `/data/Avalon-latest`）。
 
-### 5.1 关键路径清单
+### 5.1 一次性前置安装命令（`M0.1` 开工前在主机执行一次）
 
-- **PATH 初始化**：`export PATH="$HOME/.local/bin:$PATH"`
-- **CMake**：`/home/fengqiao/.local/bin/cmake` (`4.5.1`)，构建生成器用 `Unix Makefiles`（`/usr/bin/make -j20`；或先执行 `/home/fengqiao/venv/bin/pip install ninja` 后用 `Ninja`）
-- **Host C++20 编译器**：`/usr/bin/g++` (`GCC 15.2.0`) 或 `/usr/bin/clang++-21` (`Clang 21.1.8`)
-- **HIP 设备编译器**：
-  - 命令行直编：`/usr/bin/hipcc -std=c++20 -O3 --offload-arch=gfx1101`
-  - CMake `enable_language(HIP)` 垫片（本机已配好并经 Avalon 验证）：
-    ```bash
-    export PATH="$HOME/.local/bin:$PATH"
-    cmake -B build -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
-      -DCMAKE_HIP_COMPILER=/home/fengqiao/rocm-shim/lib/llvm/bin/clang++ \
-      -DCMAKE_HIP_ARCHITECTURES=gfx1101
-    cmake --build build -j20
-    ```
+实机 `apt-get -s` 已验证 **`0` 升级、`0` 卸载**（绝不触碰 `/usr` 现有包及 `Linux 7.0` 内核态 `amdgpu` 驱动）：
+
+```bash
+# 推荐：精简满血推理开发栈（仅 23 个包，精准限定 gfx1101，剔除 MIOpen/视频编解码等无关组件）
+sudo apt update && sudo apt install -y --no-install-recommends \
+  amdrocm-runtime-dev10.2 amdrocm-llvm-dev10.2 \
+  amdrocm-blas-dev10.2 amdrocm-blas10.2-gfx1101 \
+  amdrocm-ccl-dev10.2 amdrocm-threads10.2 \
+  amdrocm-amdsmi10.2 amdrocm-profiler10.2 \
+  ninja-build ccache
+# （备选：若需包含 CK / OpenCL / RDC 的完整全家桶，可直接装：sudo apt install -y amdrocm-core-sdk10.2-gfx1101 ninja-build ccache）
+```
+
+### 5.2 关键路径与 CMake 原生隔离配方（告别 `rocm-shim` + 强制硬 `RPATH`）
+
+- **环境初始化**：
+  - `export ROCM_PATH=/opt/rocm/core-10.2`
+  - `export PATH="$HOME/.local/bin:$ROCM_PATH/bin:$ROCM_PATH/lib/llvm/bin:$PATH"`
+- **构建器与编译器**：
+  - **CMake / Ninja**：`/home/fengqiao/.local/bin/cmake` (`4.5.1`) + `/usr/bin/ninja`（或 `make -j20`）+ `ccache`
+  - **Host C++20 编译器**：`/usr/bin/g++` (`GCC 15.2.0`) 或 `$ROCM_PATH/lib/llvm/bin/amdclang++` (**`AMD Clang 24`**)
+  - **HIP 设备编译器**：`/opt/rocm/core-10.2/lib/llvm/bin/amdclang++`（即 `clang-24`，内置头文件位于 `/opt/rocm/core-10.2/lib/llvm/lib/clang/24/include/amdgpuintrin.h`）
+- **CMake `enable_language(HIP)` 标准命令（强制硬 `RPATH` 防 `/usr` ROCm 7.1 串库）**：
+  ```bash
+  export ROCM_PATH=/opt/rocm/core-10.2
+  export PATH="$HOME/.local/bin:$ROCM_PATH/bin:$ROCM_PATH/lib/llvm/bin:$PATH"
+  cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH=/opt/rocm/core-10.2 \
+    -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
+    -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.2/lib/llvm/bin/amdclang++ \
+    -DCMAKE_HIP_ARCHITECTURES=gfx1101 \
+    -DCMAKE_BUILD_RPATH="/opt/rocm/core-10.2/lib;/opt/rocm/core-10.2/lib/llvm/lib" \
+    -DCMAKE_EXE_LINKER_FLAGS="-Wl,--disable-new-dtags"
+  cmake --build build -j20
+  ```
+  > **串库门禁**：因为 `/usr/lib/x86_64-linux-gnu` 下仍存在 ROCm 7.1 的 `libamdhip64.so.7.1`，所有 Excalibur 可执行文件必须启用 `--disable-new-dtags`（写入 `DT_RPATH` 而非 `DT_RUNPATH`），并通过 `ldd` 校验 `libamdhip64.so` / `libhsa-runtime64.so` / `libhipblaslt.so` **100% 指向 `/opt/rocm/core-10.2/lib/`**。
 - **Python & `gguf-py` 环境**：
-  - Python 虚拟环境（含 `numpy 2.5.4` + `torch 2.14.1+rocm7.2`）：`/home/fengqiao/venv/bin/python3`
-  - `gguf-py`（`v0.19.0`，已支持 `QWEN4EXP` 与 `HC_*` 张量定义）：`PYTHONPATH=/data/Avalon-latest/gguf-py /home/fengqiao/venv/bin/python3`
+  - Python 虚拟环境：`/home/fengqiao/venv/bin/python3`（`PYTHONPATH=/data/Avalon-latest/gguf-py` 提供 `v0.19.0` `QWEN4EXP` 张量定义）
 
-### 5.2 库依赖与 RDNA3 原生 WMMA 内置函数准则
+### 5.3 ROCm 10.2.0 相比 Strata (ROCm 7.1) 解锁的四大技术升级
 
-1. **零外部矩阵库黑盒依赖**：
-   - 本机 `/usr` **未安装 `librocwmma-dev` 与 `libhipblaslt-dev` 头文件**。这恰恰符合 Excalibur 的设计目标：**严禁依赖 `rocWMMA` 模板封装或 `hipBLASLt` 黑盒**，直接调用 Clang 21 原生 `<amdgpuintrin.h>` 中的 RDNA3 Wave32 WMMA 内置指令：
-     - INT8 矩阵乘（Prefill Q8 主力）：`__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32`
-     - BF16 矩阵乘：`__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32`
-     - FP16 矩阵乘：`__builtin_amdgcn_wmma_f32_16x16x16_f16_w32`
-   - 系统已安装 `librocblas-dev`（含 `/usr/lib/x86_64-linux-gnu/rocblas/5.1.0/library/Kernels.so-000-gfx1101.hsaco`），仅可在基准测试中作为大矩阵 FP16/BF16 对照组。
-2. **寄存器溢出（Register Spill）静态红线检查**：
-   - 由于本机未装 `rocprofv3`，所有核心 HIP 内核编译时必须开启资源诊断标志：
-     `-Rpass-analysis=kernel-resource-usage`（或用 `/usr/lib/llvm-21/bin/llvm-objdump --arch-name=amdgcn` 反汇编 `.hsaco`），强制门禁 **`ScratchSize = 0`（零寄存器溢出到显存）**，并核查 VGPR 数对应的每 SIMD Wave 并发度（Occupancy）。
+1. **编译器跨三代升级（Clang 21 → AMD Clang 24 `gfx1101` 后端）**：
+   - 受益于 LLVM 24 对 RDNA3 Wave32 的寄存器分配、`s_waitcnt` 访存计数消减与 WMMA 流水调度优化，更易在复杂融合核（如 32 头寄存器常驻 GDN 核）中达成 **`ScratchSize == 0`**。
+2. **原生 `gfx1101` `hipBLASLt 10.2` 解锁：确立「量化手写 `iu8` WMMA + 稠密 `BF16` 实测赛马」双轨准则**：
+   - `amdrocm-blas10.2-gfx1101` 原生携带 `gfx1101` 预编译 TensileLite 汇编核（`lib/hipblaslt/library/gfx1101/TensileLibrary_BB_BB_*_Type_BB_HPA_*_gfx1101.co`）与 `origami` 解析选核器。
+   - **量化 `Q8_0S`（占全模型 91.9% 权重，含 256 专家 Grouped MoE 与 `output.weight`）**：通用 BLAS 无法原生处理 32 元素块缩放，**100% 坚持手写 Clang 24 Wave32 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` + `__builtin_amdgcn_sdot4`**。
+   - **纯稠密 `BF16` Prefill 大矩阵（`attn_qkv_gate`、`attn_q`、`ssm_out`、`attn_output`、`shexp`）**：不再因旧环境缺头文件而盲目排斥 `hipBLASLt`——在 `M0.2` 与 `M6.1` 中将 **`hipBLASLt 10.2 (gfx1101 FP32 HPA)`** 与 **手写 `wmma_bf16_gemm.hip` (`__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32`)** 同场实测对决，在满足 `llama.cpp` 精度门禁前提下**谁实测 TFLOPS 高就选谁**！
+3. **`libhipcxx` (`<hip/atomic>`) + `rocPRIM / hipCUB / rocWMMA / hipThreads 10.2` 原语齐全**：
+   - GPU↔CPU 零同步门铃可直接使用标准 `<hip/atomic>` 中的 `hip::atomic_ref<uint32_t, hip::thread_scope_system>`（`acquire`/`release` 系统域原子操作），配合 ROCm 10.2 增强的 HIP Graph 捕获与大块 H2D Staging DMA 优化。
+4. **`rocprofv3` + `rocprofiler-compute` + `amd-smi` 硬件级剖析闭环**：
+   - 包含 ROCm 10.x 针对 `gfx11xx` 硬件性能计数器卡死的修复；编译期继续强制 `-Rpass-analysis=kernel-resource-usage`（`ScratchSize == 0`）与 `$ROCM_PATH/lib/llvm/bin/llvm-objdump` 静态审查，运行期直接使用 **`rocprofv3`** 实测 SQ Wave 并发度、LDS Bank Conflict、**64 MiB MALL (Infinity Cache) 命中率** 与 HIP Graph 核间空隙。
 
 ---
 
-## 6. 自带遥测与本机参考资产路径
+## 6. 硬件遥测接口与本机参考资产路径
 
-- **无需 `rocm-smi` / `perf` 的轻量硬件遥测接口**：
-  - 实时显存：`cat /sys/class/drm/card1/device/mem_info_vram_used`（总计 `mem_info_vram_total`）
-  - 实时 GTT（**必须保持 `< 64 MiB` 零溢出**）：`cat /sys/class/drm/card1/device/mem_info_gtt_used`
-  - 实时频率/温度/功耗：`/sys/class/drm/card1/device/pp_dpm_sclk`、`hwmon/hwmon*/{temp1_input,temp2_input,power1_average}`（亦可链接 `/usr/lib/x86_64-linux-gnu/librocm_smi64.so`）
+- **双层硬件遥测体系（零开销常驻 `/sys` + 官方 `amd-smi` / `rocprofv3`）**：
+  - 常驻微秒级零开销遥测：`/sys/class/drm/card1/device/{mem_info_vram_used,mem_info_gtt_used,pp_dpm_sclk}` 与 `hwmon/hwmon*/{temp1_input,temp2_input,power1_average}`（保持 **`GTT < 64 MiB` 零溢出**）。
+  - 官方管理与深度剖析接口：`/opt/rocm/core-10.2/include/amd_smi/amdsmi.h`（`libamd_smi.so`）及 CLI `/opt/rocm/core-10.2/bin/rocprofv3`。
   - CPU 周期级计时：`__rdtsc()` + `clock_gettime(CLOCK_MONOTONIC_RAW)`；GPU 内核计时：`hipEventElapsedTime` + 设备端 `wall_clock64()` / `s_memrealtime`。
 - **本机 `llama.cpp` 唯一数值真值源（Reference Oracle）**：
   - 未修改干净源码树：**`/data/Avalon-latest`**（commit `2d0c982a46b9`，`0` 改动，含完整 `src/models/qwen4exp.cpp`）

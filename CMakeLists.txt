@@ -143,3 +143,44 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_cpu_vnni.cpp")
     target_include_directories(test_cpu_vnni PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_cpu_vnni PRIVATE xcal_core)
 endif()
+
+# M1.2+: GPU gfx1101 Wave32 kernel library, ABBA multi-arm probe & operator parity suite
+set(XCAL_HIP_SOURCES)
+foreach(_hip_src
+    src/hip/hc_kernels.hip
+    src/hip/gemv_decode.hip
+    src/hip/moe_route_merge.hip
+)
+    if(EXISTS "${PROJECT_SOURCE_DIR}/${_hip_src}")
+        list(APPEND XCAL_HIP_SOURCES ${_hip_src})
+    endif()
+endforeach()
+
+if(XCAL_HIP_SOURCES)
+    add_library(xcal_hip STATIC ${XCAL_HIP_SOURCES})
+    xcal_configure_target(xcal_hip)
+    target_include_directories(xcal_hip PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(xcal_hip PUBLIC xcal_core)
+    target_link_libraries(xcal_hip PRIVATE
+        hip::device
+        libhipcxx::libhipcxx
+    )
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/bench/probe_kernels.hip" AND TARGET xcal_hip)
+    add_executable(probe_kernels bench/probe_kernels.hip)
+    xcal_configure_target(probe_kernels)
+    target_include_directories(probe_kernels PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(probe_kernels PRIVATE
+        xcal_hip
+        hip::device
+        libhipcxx::libhipcxx
+    )
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_hip_ops.cpp" AND TARGET xcal_hip)
+    add_executable(test_hip_ops tests/test_hip_ops.cpp)
+    xcal_configure_target(test_hip_ops)
+    target_include_directories(test_hip_ops PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_hip_ops PRIVATE xcal_hip)
+endif()

@@ -31,7 +31,7 @@
 每次你准备推进下一个任务时，新建一个对话框，只需把下面这段话复制进去（把 `<任务ID>` 换成如 `M0.1`、`M1.1`，如果是第一次上机它会自动先看本地/远端仓库）：
 
 ```markdown
-我们要推进 Excalibur 专属推理引擎项目的下一个原子任务：**<任务ID>**（仓库：`https://github.com/fengqiaoba/Excalibur`，本机如有 `/Users/Fengqiaobaba/.gemini/antigravity/scratch/Excalibur` 可先对齐 git，远端编译与测试目录固定在 `fengqiao@ssh.laonr.cn` 的 `/data/Excalibur`）。
+我们要推进 Excalibur 专属推理引擎项目的下一个原子任务：**<任务ID>**（仓库：`https://github.com/fengqiaoba/Excalibur`，本机工作区：`/Users/Fengqiaobaba/Documents/Excalibur`，远端编译与测试目录固定在 `fengqiao-ai-pc` 的 `/data/Excalibur`）。
 
 请严格按以下规范执行：
 1. 先读取仓库中的 `docs/LEDGER.md` 与 `docs/08-ROADMAP-AND-TASKS.md` 中对应 **<任务ID>** 的定义，然后**只按需读取**该任务指定的规格文档章节，不要一次性读取无关文档污染上下文。

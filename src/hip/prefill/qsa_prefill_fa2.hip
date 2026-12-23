@@ -1258,6 +1258,7 @@ bool QsaPrefillWorkspaceGpu::bind(void* dev_buf,
         return false;
     }
     const std::size_t c = max_chunk;
+    const std::size_t qt = score_tile_q_for(max_chunk);
     const uint32_t mp = pad_pools(max_ctx);
     auto* p = static_cast<uint8_t*>(dev_buf);
 
@@ -1275,11 +1276,12 @@ bool QsaPrefillWorkspaceGpu::bind(void* dev_buf,
     d_q_scaled_f16 = static_cast<fp16_t*>(take(c * kAttnOutWidth * sizeof(fp16_t)));
     d_gate_f32 = static_cast<float*>(take(c * kAttnOutWidth * sizeof(float)));
     d_idx_q_f16 = static_cast<fp16_t*>(take(c * (kIndexerHeadsQ * kIndexerDim) * sizeof(fp16_t)));
-    d_idx_scores = static_cast<float*>(take(c * static_cast<std::size_t>(mp) * sizeof(float)));
+    d_idx_scores = static_cast<float*>(take(qt * static_cast<std::size_t>(mp) * sizeof(float)));
     d_top512_pools = static_cast<int32_t*>(take(c * kIndexerTopKBlocks * sizeof(int32_t)));
 
     max_chunk_tokens = max_chunk;
     max_pools_padded = mp;
+    idx_score_tile_q = static_cast<uint32_t>(qt);
     return true;
 }
 
@@ -1439,18 +1441,32 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
             return hipErrorInvalidValue;
         }
 
-        const dim3 idx_grid((max_pad + 63U) / 64U, (n_tokens + 15U) / 16U);
-        k_qsa_lightning_indexer_wmma<<<idx_grid, 128, 0, stream>>>(
-            ws.d_idx_q_f16, kv_cache.d_idx_k_pool_f16,
-            pos_start, n_tokens, n_real_pools, max_pad,
-            ws.d_idx_scores, ws.max_pools_padded,
-            dbg ? dbg->d_indexer_score : nullptr, dbg_stride);
-        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+        const uint32_t q_tile = (ws.idx_score_tile_q > 0U)
+                                    ? ws.idx_score_tile_q
+                                    : QsaPrefillWorkspaceGpu::score_tile_q_for(ws.max_chunk_tokens);
+        for (uint32_t q0 = 0U; q0 < n_tokens; q0 += q_tile) {
+            const uint32_t tile_n = std::min<uint32_t>(q_tile, n_tokens - q0);
+            const dim3 idx_grid((max_pad + 63U) / 64U, (tile_n + 15U) / 16U);
+            float* dbg_sc_tile = (dbg != nullptr && dbg->d_indexer_score != nullptr)
+                                     ? (dbg->d_indexer_score + static_cast<std::size_t>(q0) * dbg_stride)
+                                     : nullptr;
+            int32_t* dbg_tk_tile = (dbg != nullptr && dbg->d_indexer_topk != nullptr)
+                                       ? (dbg->d_indexer_topk + static_cast<std::size_t>(q0) * kIndexerTopKBlocks)
+                                       : nullptr;
+            k_qsa_lightning_indexer_wmma<<<idx_grid, 128, 0, stream>>>(
+                ws.d_idx_q_f16 + static_cast<std::size_t>(q0) * kIndexerHeadsQ * kIndexerDim,
+                kv_cache.d_idx_k_pool_f16,
+                pos_start + q0, tile_n, n_real_pools, max_pad,
+                ws.d_idx_scores, ws.max_pools_padded,
+                dbg_sc_tile, dbg_stride);
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
-        k_qsa_select_top512<<<n_tokens, 256, 0, stream>>>(
-            ws.d_idx_scores, ws.max_pools_padded, pos_start,
-            ws.d_top512_pools, dbg ? dbg->d_indexer_topk : nullptr);
-        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            k_qsa_select_top512<<<tile_n, 256, 0, stream>>>(
+                ws.d_idx_scores, ws.max_pools_padded, pos_start + q0,
+                ws.d_top512_pools + static_cast<std::size_t>(q0) * kIndexerTopKBlocks,
+                dbg_tk_tile);
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+        }
     }
 
     // 5. Wave32 WMMA FlashAttention-2 (head_dim=256, GQA 16:2, 2Q/WG, nbatch_fa=32, np=2) + Sigmoid Gate

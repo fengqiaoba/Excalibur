@@ -1555,7 +1555,7 @@ bool GdnChunk64WorkspaceGpu::bind(void* dev_buf,
     return true;
 }
 
-hipError_t gdn_reset_state_gpu(GdnLayerStateGpu& state, hipStream_t stream) noexcept {
+hipError_t gdn_reset_state_gpu(GdnPrefillStateGpu& state, hipStream_t stream) noexcept {
     if (state.d_ssm_state_slots == nullptr || state.d_conv_ring6 == nullptr ||
         state.n_state_slots == 0U || state.n_state_slots > kGdnMaxRollbackSlots) {
         return hipErrorInvalidValue;
@@ -1576,7 +1576,7 @@ hipError_t gdn_reset_state_gpu(GdnLayerStateGpu& state, hipStream_t stream) noex
 hipError_t gdn_prefill_chunk64_gpu(uint32_t /*pos_start*/,
                                    uint32_t n_tokens,
                                    const GdnPrefillWeightsGpu& weights,
-                                   GdnLayerStateGpu& state,
+                                   GdnPrefillStateGpu& state,
                                    GdnChunk64WorkspaceGpu& ws,
                                    float* d_out_final_gated,
                                    const float* d_hc_mixed,
@@ -1729,7 +1729,7 @@ hipError_t gdn_prefill_chunk64_gpu(uint32_t /*pos_start*/,
 
 hipError_t gdn_step_by_step_ref_gpu(uint32_t n_tokens,
                                     const GdnPrefillWeightsGpu& weights,
-                                    GdnLayerStateGpu& state,
+                                    GdnPrefillStateGpu& state,
                                     const float* d_qkv_mixed,
                                     const float* d_z_gate,
                                     const float* d_beta_raw,

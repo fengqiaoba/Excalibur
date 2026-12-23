@@ -25,14 +25,10 @@ namespace xcal {
 // ============================================================================
 // M6.2 40-Layer Chunked Prefill Orchestrator (chunk <= 1024)
 //
-// NOTE: Intentionally does NOT include `xcal/gdn_ple_ops.hpp` because both
-// `gdn_ple_ops.hpp` and `prefill_attn_ops.hpp` currently declare incompatible
-// `struct GdnLayerStateGpu` definitions. Here `GdnLayerStateGpu` resolves to
-// `xcal/prefill_attn_ops.hpp`. Wave 2 should rename the prefill variant to
-// `GdnPrefillStateGpu` before including both headers in `src/runtime/engine.cpp`.
-//
-// Also intentionally decoupled from `Engine::Impl` / `engine.hpp`: callers pass
-// plain device/host pointers and non-owning service hooks via `PrefillEngineViews`.
+// NOTE: Prefill GDN state uses `GdnPrefillStateGpu` (renamed from
+// `GdnLayerStateGpu` to eliminate the ODR clash with `xcal/gdn_ple_ops.hpp`).
+// Decoupled from `Engine::Impl` / `engine.hpp`: callers pass plain
+// device/host pointers and non-owning service hooks via `PrefillEngineViews`.
 // ============================================================================
 
 struct PrefillLayerWeightsGpu {
@@ -78,7 +74,7 @@ struct PrefillEngineViews {
     Q8_0SView output_lm_head_q8{};
 
     // Mutable recurrent / conv / KV / indexer states (hand-off directly to Decode / M5.1)
-    std::array<GdnLayerStateGpu, kNumGdnLayers> gdn_states{};
+    std::array<GdnPrefillStateGpu, kNumGdnLayers> gdn_states{};
     PlePrefillStateGpu ple_state{};
     std::array<QsaKvCacheGpu, kNumBackboneQsaLayers> qsa_kv{};
 };

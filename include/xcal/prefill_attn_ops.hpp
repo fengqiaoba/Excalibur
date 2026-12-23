@@ -22,6 +22,7 @@ inline constexpr uint32_t kGdnConvHistoryRingSlots = 6;   // hist(3) + 3-step MT
 inline constexpr uint32_t kPleConvHistoryRingSlots = 16;  // hist(9) + rollback power-of-2 window
 inline constexpr uint32_t kGdnMaxRollbackSlots = 4;       // n_rs_seq + 1 <= 4 (S_T, S_{T-1}, ...)
 inline constexpr uint32_t kQsaDenseThresholdLen = 2051;   // L <= 2051 (pos <= 2050) -> dense causal
+inline constexpr uint32_t kQsaIdxScoreTileQ = 64;         // Query tile size keeping d_idx_scores <= 32.02 MiB @ 512K
 
 // ============================================================================
 // 1. Layer-1 PLE Multi-Token Chunked Prefill (docs/03 §2a.3)
@@ -113,7 +114,7 @@ struct GdnPrefillWeightsGpu {
     const float* w_ssm_norm_f32 = nullptr;     // [128] F32 (ssm_norm.weight)
 };
 
-struct GdnLayerStateGpu {
+struct GdnPrefillStateGpu {
     // Recurrent state snapshot slots [n_state_slots, 32, 128, 128] F32 (GGML layout: S[j*128 + i] = S_{i,j}):
     //   slot 0 = S_T     (after final token T-1)
     //   slot 1 = S_{T-1} (n_rs_seq+1 rollback slot for immediate M5.1 MTP speculative draft/verify!)
@@ -178,7 +179,7 @@ struct GdnPrefillDebugOutGpu {
     float* d_core_attn_out = nullptr;          // [C, 32, 128] F32 (attn_output before gated RMSNorm)
 };
 
-hipError_t gdn_reset_state_gpu(GdnLayerStateGpu& state,
+hipError_t gdn_reset_state_gpu(GdnPrefillStateGpu& state,
                                hipStream_t stream = nullptr) noexcept;
 
 // Executes multi-token GDN across chunk [pos_start, pos_start + n_tokens) (n_tokens in [1, max_chunk_tokens]):
@@ -194,7 +195,7 @@ hipError_t gdn_reset_state_gpu(GdnLayerStateGpu& state,
 hipError_t gdn_prefill_chunk64_gpu(uint32_t pos_start,
                                    uint32_t n_tokens,
                                    const GdnPrefillWeightsGpu& weights,
-                                   GdnLayerStateGpu& state,
+                                   GdnPrefillStateGpu& state,
                                    GdnChunk64WorkspaceGpu& ws,
                                    float* d_out_final_gated,
                                    const float* d_hc_mixed = nullptr,
@@ -212,7 +213,7 @@ hipError_t gdn_prefill_chunk64_gpu(uint32_t pos_start,
 // Exact T=1 step-by-step reference recurrence kernel over n_tokens (for Gate 2 T=4096 equivalence verification)
 hipError_t gdn_step_by_step_ref_gpu(uint32_t n_tokens,
                                     const GdnPrefillWeightsGpu& weights,
-                                    GdnLayerStateGpu& state,
+                                    GdnPrefillStateGpu& state,
                                     const float* d_qkv_mixed,
                                     const float* d_z_gate,
                                     const float* d_beta_raw,
@@ -285,6 +286,7 @@ struct QsaPrefillWorkspaceGpu {
 
     uint32_t max_chunk_tokens = 0;
     uint32_t max_pools_padded = 0;
+    uint32_t idx_score_tile_q = 0;
 
     static constexpr uint32_t pad_pools(uint32_t max_ctx) noexcept {
         const uint32_t n_pool = max_ctx / kIndexerPoolStride;
@@ -292,9 +294,14 @@ struct QsaPrefillWorkspaceGpu {
         return (p1 < 64U) ? 64U : static_cast<uint32_t>(align_up(p1, 64U));
     }
 
+    static constexpr uint32_t score_tile_q_for(uint32_t max_chunk) noexcept {
+        return (max_chunk < kQsaIdxScoreTileQ) ? max_chunk : kQsaIdxScoreTileQ;
+    }
+
     static constexpr std::size_t required_bytes(uint32_t max_chunk,
                                                 uint32_t max_ctx) noexcept {
         const std::size_t c = max_chunk;
+        const std::size_t qt = score_tile_q_for(max_chunk);
         const std::size_t mp = pad_pools(max_ctx);
         return align_up(c * kAttnQGateWidth * sizeof(float), 128) +
                align_up(c * kAttnKVWidth * sizeof(float), 128) +
@@ -304,7 +311,7 @@ struct QsaPrefillWorkspaceGpu {
                align_up(c * kAttnOutWidth * sizeof(fp16_t), 128) +
                align_up(c * kAttnOutWidth * sizeof(float), 128) +
                align_up(c * (kIndexerHeadsQ * kIndexerDim) * sizeof(fp16_t), 128) +
-               align_up(c * mp * sizeof(float), 128) +
+               align_up(qt * mp * sizeof(float), 128) +
                align_up(c * kIndexerTopKBlocks * sizeof(int32_t), 128);
     }
 

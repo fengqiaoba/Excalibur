@@ -925,11 +925,12 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                 cache_n = hyd.matched_tokens;
                 active_session_tokens_.assign(prompt_tokens.begin(),
                                               prompt_tokens.begin() + cache_n);
-                // Safe conservative check: MtpDrafter does not yet expose sync_after_state_restore().
-                mtp_kv_synced = (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
-                                 mtp_drafter_->true_kv_len() == cache_n &&
-                                 match_history_prefix(mtp_drafter_->token_history(),
-                                                      prompt_tokens, cache_n));
+                // Re-sync MTP metadata & suffix-copy index without zeroing restored blk.40 KV.
+                if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
+                    const bool kv_ok = (engine_->state_manager().mtp_kv_len() == cache_n);
+                    mtp_kv_synced = mtp_drafter_->sync_after_state_restore(
+                        prompt_tokens.data(), cache_n, kv_ok) && kv_ok;
+                }
             }
         }
     }

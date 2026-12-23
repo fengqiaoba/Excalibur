@@ -1450,6 +1450,36 @@ bool MtpDrafter::reset(hipStream_t stream) noexcept {
     return true;
 }
 
+bool MtpDrafter::sync_after_state_restore(const int32_t* tokens,
+                                          uint32_t count,
+                                          bool blk40_kv_matches_count) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+    if (count > 0U && tokens == nullptr) {
+        return false;
+    }
+    catchup_queue_.clear();
+    has_unflushed_suffix_anchor_ = false;
+    for (auto& q : draft_q_full_probs_) {
+        q.clear();
+    }
+    if (count > 0U) {
+        token_history_.assign(tokens, tokens + count);
+    } else {
+        token_history_.clear();
+    }
+    rebuild_suffix_index();
+
+    const uint32_t synced_len = blk40_kv_matches_count ? count : 0U;
+    mtp_true_kv_len_ = synced_len;
+    mtp_spec_kv_len_ = synced_len;
+    if (ext_state_mgr_ != nullptr && blk40_kv_matches_count) {
+        ext_state_mgr_->set_mtp_kv_len(synced_len);
+    }
+    return true;
+}
+
 bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noexcept {
     if (!initialized_) {
         return false;

@@ -158,6 +158,12 @@ public:
     // Resets blk.40 KV/indexer state, catch-up queue, and suffix-copy token history.
     bool reset(hipStream_t stream = nullptr) noexcept;
 
+    // Synchronizes host-side MTP metadata after `PrefixCache` restores `StateManager`
+    // WITHOUT zeroing the restored blk.40 KV/indexer buffers in VRAM.
+    bool sync_after_state_restore(const int32_t* tokens,
+                                  uint32_t count,
+                                  bool blk40_kv_matches_count) noexcept;
+
     // Configures which blk.40 BF16 routed experts reside in the GPU VRAM hot cache
     // (`count <= cfg_.num_gpu_expert_slots`; count == 0 forces 100% CPU 5P+8E AVX2 execution).
     bool set_gpu_hot_experts(const uint32_t* expert_ids,

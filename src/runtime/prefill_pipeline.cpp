@@ -468,7 +468,7 @@ bool PrefillPipeline::validate_views(const PrefillEngineViews& views,
         return set_err(err_out, "PrefillPipeline: ple_state.d_conv_ring16 is null");
     }
     for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
-        const GdnLayerStateGpu& gs = views.gdn_states[s];
+        const GdnPrefillStateGpu& gs = views.gdn_states[s];
         if (gs.d_ssm_state_slots == nullptr || gs.d_conv_ring6 == nullptr) {
             return set_err(err_out, "PrefillPipeline: null GDN state buffers at slot " + std::to_string(s));
         }
@@ -605,6 +605,7 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
     // Mutable copy of ple_state for kernel invocation (advance host tokens right after blk.1)
     PlePrefillStateGpu ple_state_local = views.ple_state;
     const float eps = cfg_.rms_norm_eps;
+    moe_streamer_.reset_sdma_wait_ms();
 
     // 2. 40-layer trunk forward loop
     for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
@@ -673,7 +674,7 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
         // 2c. Token mixer: 30 GDN layers vs 10 QSA layers
         if (is_gdn_layer(il)) {
             const int32_t slot = gdn_slot_index(il);
-            GdnLayerStateGpu gdn_state_local = views.gdn_states[slot];
+            GdnPrefillStateGpu gdn_state_local = views.gdn_states[slot];
 
             if (!check_hip_err(run_phase_begin(2, stream), "gdn_phase_begin", err_out)) return false;
             const float* d_qkv_gate = nullptr;
@@ -995,6 +996,7 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
 
     const auto wall_t1 = std::chrono::steady_clock::now();
     tm.total_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
+    tm.sdma_wait_est_ms = moe_streamer_.sdma_wait_ms();
     res.timings = tm;
     res.ok = true;
 

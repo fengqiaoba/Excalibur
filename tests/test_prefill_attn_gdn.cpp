@@ -351,8 +351,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto alloc_gdn_state = [&](uint32_t n_slots) -> GdnLayerStateGpu {
-        GdnLayerStateGpu st{};
+    auto alloc_gdn_state = [&](uint32_t n_slots) -> GdnPrefillStateGpu {
+        GdnPrefillStateGpu st{};
         st.n_state_slots = n_slots;
         st.d_ssm_state_slots = static_cast<float*>(
             arena.suballoc(static_cast<std::size_t>(n_slots) * kGdnHeadsV *
@@ -365,8 +365,8 @@ int main(int argc, char** argv) {
         return st;
     };
 
-    GdnLayerStateGpu gdn_st_a = alloc_gdn_state(4U);
-    GdnLayerStateGpu gdn_st_b = alloc_gdn_state(4U);
+    GdnPrefillStateGpu gdn_st_a = alloc_gdn_state(4U);
+    GdnPrefillStateGpu gdn_st_b = alloc_gdn_state(4U);
 
     QsaPrefillWorkspaceGpu qsa_ws{};
     const std::size_t qsa_ws_bytes = QsaPrefillWorkspaceGpu::required_bytes(kMaxChunk, kMaxBenchCtx);

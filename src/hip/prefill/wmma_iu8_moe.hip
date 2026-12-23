@@ -1886,10 +1886,15 @@ bool PrefillMoeStreamer::enqueue_prefetch_async(uint32_t buf_idx,
 hipError_t PrefillMoeStreamer::wait_ready_on_compute(uint32_t buf_idx,
                                                      hipStream_t stream_compute) noexcept {
     const uint32_t b = buf_idx & 1U;
+    const uint64_t wait_t0 = monotonic_raw_ns();
     {
         std::unique_lock<std::mutex> lk(mu_);
         const uint64_t target = buf_pending_seq_[b];
         cv_enq_.wait(lk, [&]() { return buf_enqueued_seq_[b] >= target; });
+    }
+    const uint64_t wait_t1 = monotonic_raw_ns();
+    if (wait_t1 > wait_t0) {
+        sdma_wait_ns_.fetch_add(wait_t1 - wait_t0, std::memory_order_relaxed);
     }
     return hipStreamWaitEvent(stream_compute, ev_buf_ready_[b], 0);
 }

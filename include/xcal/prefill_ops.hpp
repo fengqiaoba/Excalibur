@@ -308,6 +308,14 @@ public:
     // until all grouped WMMA kernels reading `buf_idx` finish.
     hipError_t mark_consumed_on_compute(uint32_t buf_idx, hipStream_t stream_compute) noexcept;
 
+    // Host-side enqueue wait accumulated in `wait_ready_on_compute` (ms).
+    double sdma_wait_ms() const noexcept {
+        return static_cast<double>(sdma_wait_ns_.load(std::memory_order_relaxed)) * 1.0e-6;
+    }
+    void reset_sdma_wait_ms() noexcept {
+        sdma_wait_ns_.store(0, std::memory_order_relaxed);
+    }
+
 private:
     struct PrefetchJob {
         uint64_t seq = 0;
@@ -347,6 +355,7 @@ private:
     std::array<uint64_t, 2> buf_pending_seq_{0, 0};
     std::array<uint64_t, 2> buf_enqueued_seq_{0, 0};
     std::vector<PrefetchJob> queue_;
+    std::atomic<uint64_t> sdma_wait_ns_{0};
 };
 
 // Executes Softmax-256 -> descending Top-8 -> max(sum, 2^-14) renorm for arbitrary n_tokens.

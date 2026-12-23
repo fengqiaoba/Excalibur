@@ -44,6 +44,7 @@ find_package(Threads REQUIRED)
 find_package(hip REQUIRED)
 find_package(libhipcxx REQUIRED)
 find_package(hipblaslt REQUIRED)
+find_package(rocblas REQUIRED)
 find_package(amd_smi REQUIRED)
 
 function(xcal_configure_target tgt)
@@ -167,6 +168,7 @@ foreach(_hip_src
     src/hip/prefill/gdn_chunk64.hip
     src/hip/prefill/qsa_prefill_fa2.hip
     src/runtime/state_manager.cpp
+    src/runtime/engine.cpp
     src/runtime/mtp_drafter.cpp
 )
     if(EXISTS "${PROJECT_SOURCE_DIR}/${_hip_src}")
@@ -186,6 +188,7 @@ if(XCAL_HIP_SOURCES)
     target_link_libraries(xcal_hip PUBLIC
         xcal_core
         roc::hipblaslt
+        roc::rocblas
     )
     target_link_libraries(xcal_hip PRIVATE
         hip::device
@@ -270,4 +273,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_mtp_drafter.cpp" AND TARGET xcal_hip
     xcal_configure_target(test_mtp_drafter)
     target_include_directories(test_mtp_drafter PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_mtp_drafter PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_e2e_decode.cpp" AND TARGET xcal_hip)
+    add_executable(test_e2e_decode tests/test_e2e_decode.cpp)
+    xcal_configure_target(test_e2e_decode)
+    target_include_directories(test_e2e_decode PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_e2e_decode PRIVATE xcal_hip)
 endif()

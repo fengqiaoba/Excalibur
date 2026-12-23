@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 
 #include "xcal/config.hpp"
@@ -175,6 +176,36 @@ inline void doorbell_cpu_post_reply_rebar(CpuReplyBox* h_rebar_reply,
     (void)payload_bytes;
     (void)done_seq;
 #endif
+}
+
+inline void doorbell_cpu_post_reply_pinned(CpuReplyBox* h_pinned_reply,
+                                           const float* src_64b,
+                                           std::size_t payload_bytes,
+                                           uint64_t done_seq) noexcept {
+#if !defined(__HIP_DEVICE_COMPILE__)
+    if (payload_bytes > 0 && src_64b != nullptr) {
+        std::memcpy(h_pinned_reply->cpu_moe_out, src_64b, payload_bytes);
+    }
+    std::atomic_ref<uint64_t> c_bell(h_pinned_reply->cpu_done_seq);
+    c_bell.store(done_seq, std::memory_order_release);
+#else
+    (void)h_pinned_reply;
+    (void)src_64b;
+    (void)payload_bytes;
+    (void)done_seq;
+#endif
+}
+
+inline void doorbell_cpu_post_reply_auto(CpuReplyBox* h_reply,
+                                         const float* src_64b,
+                                         std::size_t payload_bytes,
+                                         uint64_t done_seq,
+                                         bool use_rebar) noexcept {
+    if (use_rebar) {
+        doorbell_cpu_post_reply_rebar(h_reply, src_64b, payload_bytes, done_seq);
+    } else {
+        doorbell_cpu_post_reply_pinned(h_reply, src_64b, payload_bytes, done_seq);
+    }
 }
 
 inline void doorbell_cpu_post_u64_rebar(void* rebar_dst_64b, uint64_t value) noexcept {
@@ -501,18 +532,34 @@ public:
         }
 
         const std::size_t replies_bytes = static_cast<std::size_t>(num_layers) * sizeof(CpuReplyBox);
-        if (!rebar_vram_.init(replies_bytes + 4096U, VramAllocMode::kRebarHostVisible, 0)) {
-            release();
-            return false;
+        int is_large_bar = 0;
+        (void)hipDeviceGetAttribute(&is_large_bar, hipDeviceAttributeIsLargeBar, 0);
+        void* d_rep = nullptr;
+        void* h_rep = nullptr;
+        if (is_large_bar != 0 &&
+            rebar_vram_.init(replies_bytes + 4096U, VramAllocMode::kRebarHostVisible, 0) &&
+            rebar_vram_.is_host_accessible()) {
+            d_rep = rebar_vram_.suballoc(replies_bytes, kCpuCacheLineBytes);
+            if (d_rep != nullptr) {
+                const std::size_t rep_off =
+                    static_cast<const uint8_t*>(d_rep) -
+                    static_cast<const uint8_t*>(rebar_vram_.device_base());
+                h_rep = static_cast<uint8_t*>(rebar_vram_.rebar_host_base()) + rep_off;
+                use_rebar_replies_ = true;
+            }
         }
-        void* d_rep = rebar_vram_.suballoc(replies_bytes, kCpuCacheLineBytes);
-        if (d_rep == nullptr || !rebar_vram_.is_host_accessible()) {
-            release();
-            return false;
+        if (d_rep == nullptr || h_rep == nullptr) {
+            rebar_vram_.release();
+            use_rebar_replies_ = false;
+            std::fprintf(stderr,
+                         "[WARN] ReBAR disabled (IsLargeBar=%d); using PinnedHostArena doorbell fallback\n",
+                         is_large_bar);
+            if (!pinned_replies_.init(replies_bytes + 4096U, PinnedMode::kNonCoherentDoorbell) ||
+                !pinned_replies_.suballoc(replies_bytes, &h_rep, &d_rep, kCpuCacheLineBytes)) {
+                release();
+                return false;
+            }
         }
-        const std::size_t rep_off =
-            static_cast<const uint8_t*>(d_rep) - static_cast<const uint8_t*>(rebar_vram_.device_base());
-        void* h_rep = static_cast<uint8_t*>(rebar_vram_.rebar_host_base()) + rep_off;
 
         if (!ctrl_vram_.init(kPageSize4KiB, VramAllocMode::kDeviceFast, 0)) {
             release();
@@ -540,9 +587,11 @@ public:
     void release() noexcept {
         ctrl_vram_.release();
         rebar_vram_.release();
+        pinned_replies_.release();
         pinned_acts_.release();
         pinned_uncached_.release();
         num_layers_ = 0;
+        use_rebar_replies_ = false;
         host_step_base_seq_ = 0;
         h_bells_ = nullptr;
         d_bells_ = nullptr;
@@ -562,12 +611,22 @@ public:
         std::memset(h_acts_, 0, static_cast<std::size_t>(num_layers_) * sizeof(LayerActBox));
 #if !defined(__HIP_DEVICE_COMPILE__)
         for (uint32_t l = 0; l < num_layers_; ++l) {
-            doorbell_cpu_post_u64_rebar(&h_rebar_replies_[l].cpu_done_seq, 0ULL);
+            if (use_rebar_replies_) {
+                doorbell_cpu_post_u64_rebar(&h_rebar_replies_[l].cpu_done_seq, 0ULL);
+            } else {
+                std::atomic_ref<uint64_t>(h_rebar_replies_[l].cpu_done_seq)
+                    .store(0ULL, std::memory_order_release);
+            }
         }
 #endif
-        if (hipMemset(d_rebar_replies_, 0,
-                      static_cast<std::size_t>(num_layers_) * sizeof(CpuReplyBox)) != hipSuccess) {
-            return false;
+        if (use_rebar_replies_) {
+            if (hipMemset(d_rebar_replies_, 0,
+                          static_cast<std::size_t>(num_layers_) * sizeof(CpuReplyBox)) != hipSuccess) {
+                return false;
+            }
+        } else {
+            std::memset(h_rebar_replies_, 0,
+                        static_cast<std::size_t>(num_layers_) * sizeof(CpuReplyBox));
         }
         if (hipMemset(d_step_base_seq_, 0, sizeof(uint64_t)) != hipSuccess) {
             return false;
@@ -580,6 +639,7 @@ public:
     }
 
     bool is_initialized() const noexcept { return num_layers_ > 0 && h_bells_ != nullptr; }
+    bool uses_rebar_replies() const noexcept { return use_rebar_replies_; }
     uint32_t num_layers() const noexcept { return num_layers_; }
 
     uint64_t host_step_base_seq() const noexcept { return host_step_base_seq_; }
@@ -600,7 +660,7 @@ public:
     uint32_t* device_abort_flag() noexcept { return d_abort_flag_; }
 
     std::size_t pinned_bytes() const noexcept {
-        return pinned_uncached_.capacity() + pinned_acts_.capacity();
+        return pinned_uncached_.capacity() + pinned_acts_.capacity() + pinned_replies_.capacity();
     }
     std::size_t vram_bytes() const noexcept {
         return rebar_vram_.capacity() + ctrl_vram_.capacity();
@@ -608,9 +668,11 @@ public:
 
 private:
     uint32_t num_layers_ = 0;
+    bool use_rebar_replies_ = false;
     uint64_t host_step_base_seq_ = 0;
     PinnedHostArena pinned_uncached_;
     PinnedHostArena pinned_acts_;
+    PinnedHostArena pinned_replies_;
     VramArena rebar_vram_;
     VramArena ctrl_vram_;
 

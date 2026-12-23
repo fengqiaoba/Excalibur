@@ -16,6 +16,7 @@
 #endif
 
 #include "src/hip/hip_utils.hpp"
+#include "xcal/mtp_drafter.hpp"
 #include "xcal/prefill_ops.hpp"
 #include "xcal/telemetry.hpp"
 
@@ -1118,6 +1119,39 @@ __global__ __launch_bounds__(256, 4) void k_eng_moe_route_part_bitonic(
                     out_part->cpu_weights[static_cast<uint32_t>(rk) * n_tokens + t] += w;
                 }
             }
+        }
+        for (uint32_t i = 1U; i < ng; ++i) {
+            const uint32_t key_e = out_part->gpu_expert_ids[i];
+            const int32_t key_s = out_part->gpu_vram_slots[i];
+            float key_w[kMaxVerifyTokens];
+            for (uint32_t t = 0; t < n_tokens; ++t) key_w[t] = out_part->gpu_weights[i * n_tokens + t];
+            uint32_t j = i;
+            while (j > 0U && out_part->gpu_expert_ids[j - 1U] > key_e) {
+                out_part->gpu_expert_ids[j] = out_part->gpu_expert_ids[j - 1U];
+                out_part->gpu_vram_slots[j] = out_part->gpu_vram_slots[j - 1U];
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    out_part->gpu_weights[j * n_tokens + t] = out_part->gpu_weights[(j - 1U) * n_tokens + t];
+                }
+                --j;
+            }
+            out_part->gpu_expert_ids[j] = key_e;
+            out_part->gpu_vram_slots[j] = key_s;
+            for (uint32_t t = 0; t < n_tokens; ++t) out_part->gpu_weights[j * n_tokens + t] = key_w[t];
+        }
+        for (uint32_t i = 1U; i < nc; ++i) {
+            const uint32_t key_e = out_part->cpu_expert_ids[i];
+            float key_w[kMaxVerifyTokens];
+            for (uint32_t t = 0; t < n_tokens; ++t) key_w[t] = out_part->cpu_weights[i * n_tokens + t];
+            uint32_t j = i;
+            while (j > 0U && out_part->cpu_expert_ids[j - 1U] > key_e) {
+                out_part->cpu_expert_ids[j] = out_part->cpu_expert_ids[j - 1U];
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    out_part->cpu_weights[j * n_tokens + t] = out_part->cpu_weights[(j - 1U) * n_tokens + t];
+                }
+                --j;
+            }
+            out_part->cpu_expert_ids[j] = key_e;
+            for (uint32_t t = 0; t < n_tokens; ++t) out_part->cpu_weights[j * n_tokens + t] = key_w[t];
         }
         out_part->n_tokens = n_tokens;
         out_part->num_gpu_experts = ng;
@@ -3287,11 +3321,11 @@ struct Engine::Impl {
             return set_err(err_out, "Failed to suballoc dense_gpu.xcal VRAM");
         }
         {
-            constexpr std::size_t kUploadChunk = 64ULL * 1024 * 1024;
+            constexpr std::size_t kUploadChunk = 4ULL * 1024 * 1024;
             PinnedHostArena tmp_pin;
             if (!tmp_pin.init(kUploadChunk + 4096U, PinnedMode::kCachedDma)) {
                 release();
-                return set_err(err_out, "Failed to allocate temporary 64 MiB pinned upload buffer");
+                return set_err(err_out, "Failed to allocate temporary 4 MiB pinned upload buffer");
             }
             void* h_chunk = nullptr;
             (void)tmp_pin.suballoc(kUploadChunk, &h_chunk, nullptr, kGpuSectorAlignBytes);
@@ -3539,7 +3573,7 @@ struct Engine::Impl {
         const std::size_t graph_reserve =
             cfg.pre_capture_hip_graphs ? (64ULL * 1024 * 1024) : 0ULL;
         const std::size_t ec_margin = cfg.vram_safety_margin_bytes;
-        const std::size_t fit_reserve = ec_margin + graph_reserve;
+        const std::size_t fit_reserve = ec_margin + graph_reserve + cfg.extra_vram_reserve_bytes;
 
         std::size_t free_vram = 0;
         std::size_t tot_vram = 0;
@@ -4544,7 +4578,8 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
                                    DecodeOutputs* out,
                                    bool defer_gdn_commit,
                                    HcPrecisionMode hc_prec,
-                                   std::string* err_out) {
+                                   std::string* err_out,
+                                   bool allow_lfu_update) {
     if (!impl_->initialized_) {
         return set_err(err_out, "Engine not initialized");
     }
@@ -4553,6 +4588,7 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
     }
     const bool use_defer = defer_gdn_commit || (n_tokens > 1U);
     if (impl_->active_mode_ == SchedMode::kSync) {
+        (void)allow_lfu_update;
         return impl_->forward_step_sync(
             tokens, n_tokens, /*compute_lm_head=*/true, /*head_last_token_only=*/false,
             use_defer, hc_prec, out, err_out);
@@ -4560,7 +4596,7 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
     return impl_->forward_step_zerosync(
         tokens, n_tokens, impl_->active_mode_, /*compute_lm_head=*/true,
         /*head_last_token_only=*/false, use_defer, hc_prec,
-        /*allow_lfu_update=*/true, out, err_out);
+        allow_lfu_update, out, err_out);
 }
 
 bool Engine::rollback_to(uint32_t target_pos) noexcept {
@@ -4578,6 +4614,27 @@ bool Engine::rollback_to(uint32_t target_pos) noexcept {
     if (!impl_->state_mgr_.rollback_to(target_pos, /*clean_rejected_vram_tail=*/true,
                                        impl_->stream_compute_)) {
         return false;
+    }
+    for (uint32_t q = 0; q < impl_->state_mgr_.num_qsa_layers(); ++q) {
+        auto& kv = impl_->qsa_kv_views_[q];
+        if (kv.d_idx_k_raw == nullptr || kv.idx_raw_cap == 0U) {
+            continue;
+        }
+        const uint32_t clear_n = std::min(rejected, kv.idx_raw_cap);
+        for (uint32_t r = 0; r < clear_n; ++r) {
+            const uint32_t rslot = (target_pos + r) % kv.idx_raw_cap;
+            if (hipMemsetAsync(kv.d_idx_k_raw + static_cast<std::size_t>(rslot) * kIndexerDim,
+                               0, kIndexerDim * sizeof(fp16_t),
+                               impl_->stream_compute_) != hipSuccess) {
+                return false;
+            }
+            if (kv.d_idx_pos_4d != nullptr &&
+                hipMemsetAsync(kv.d_idx_pos_4d + static_cast<std::size_t>(rslot) * 4U,
+                               0, 4U * sizeof(int32_t),
+                               impl_->stream_compute_) != hipSuccess) {
+                return false;
+            }
+        }
     }
     for (auto& gs : impl_->gdn_states_) {
         if (!gs.rollback(rejected)) {
@@ -4820,6 +4877,114 @@ const Q8_0SView& Engine::output_lm_head_q8() const noexcept { return impl_->outp
 const uint32_t* Engine::device_draft_vocab_65k() const noexcept { return impl_->d_draft_vocab_65k_; }
 QsaKvCacheView& Engine::qsa_kv_view_by_slot(uint32_t qsa_slot) noexcept {
     return impl_->qsa_kv_views_[qsa_slot];
+}
+
+bool Engine::mtp_blk40_dense_views(QsaLayerWeightsGpu* out_qsa,
+                                   MtpNextnWeightsGpu* out_nextn) const noexcept {
+    if (!impl_->initialized_ || impl_->d_dense_base_ == nullptr ||
+        out_qsa == nullptr || out_nextn == nullptr) {
+        return false;
+    }
+    auto req_td = [&](const std::string& name) -> const PackTensorDesc* {
+        const PackTensorDesc* td = impl_->pack_.find_tensor(name);
+        if (td == nullptr ||
+            static_cast<PackFileKind>(td->file_kind) != PackFileKind::kDenseGpu) {
+            return nullptr;
+        }
+        return td;
+    };
+    auto bind_hc = [&](const std::string& prefix, bool has_inject, HcMixWeightsGpu* out_hc) -> bool {
+        const auto* td_norm = req_td(prefix + "_norm.weight");
+        const auto* td_down = req_td(has_inject ? (prefix + "_down_inject.weight") : (prefix + "_down.weight"));
+        const auto* td_up = req_td(prefix + "_up.weight");
+        if (!td_norm || !td_down || !td_up) return false;
+        out_hc->w_norm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*td_norm));
+        out_hc->has_inject = has_inject;
+        if (static_cast<DType>(td_down->dtype) == DType::kBF16) {
+            out_hc->down_is_bf16 = true;
+            out_hc->w_down_inject_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*td_down));
+        } else {
+            out_hc->down_is_bf16 = false;
+            out_hc->w_down_inject_q8 = impl_->dense_dev_q8(*td_down);
+        }
+        if (static_cast<DType>(td_up->dtype) == DType::kQ8_0S) {
+            out_hc->up_is_q8 = true;
+            out_hc->w_up_q8 = impl_->dense_dev_q8(*td_up);
+        } else {
+            out_hc->up_is_q8 = false;
+            out_hc->w_up_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*td_up));
+        }
+        return out_hc->w_norm_f32 != nullptr &&
+               (out_hc->down_is_bf16 ? (out_hc->w_down_inject_bf16 != nullptr)
+                                     : (out_hc->w_down_inject_q8.qs_plane != nullptr)) &&
+               (out_hc->up_is_q8 ? (out_hc->w_up_q8.qs_plane != nullptr)
+                                 : (out_hc->w_up_bf16 != nullptr));
+    };
+
+    QsaLayerWeightsGpu qw{};
+    qw.layer_idx = kMtpLayerIdx;
+    const std::string pfx = "blk." + std::to_string(kMtpLayerIdx) + ".";
+    if (!bind_hc(pfx + "hc_attn", true, &qw.hc_attn) ||
+        !bind_hc(pfx + "hc_ffn", true, &qw.hc_ffn)) {
+        return false;
+    }
+    const auto* tq = req_td(pfx + "attn_q.weight");
+    const auto* tk = req_td(pfx + "attn_k.weight");
+    const auto* tv = req_td(pfx + "attn_v.weight");
+    const auto* to = req_td(pfx + "attn_output.weight");
+    const auto* tqn = req_td(pfx + "attn_q_norm.weight");
+    const auto* tkn = req_td(pfx + "attn_k_norm.weight");
+    const auto* tiq = req_td(pfx + "indexer.q_proj.weight");
+    const auto* tik = req_td(pfx + "indexer.k_proj.weight");
+    const auto* tiqn = req_td(pfx + "indexer.q_norm.weight");
+    const auto* tikn = req_td(pfx + "indexer.k_norm.weight");
+    const auto* tgi = req_td(pfx + "ffn_gate_inp.weight");
+    const auto* tsgi = req_td(pfx + "ffn_gate_inp_shexp.weight");
+    const auto* tsgu = req_td(pfx + "ffn_gate_up_shexp.weight");
+    const auto* tsdn = req_td(pfx + "ffn_down_shexp.weight");
+    if (!tq || !tk || !tv || !to || !tqn || !tkn || !tiq || !tik || !tiqn || !tikn ||
+        !tgi || !tsgi || !tsgu || !tsdn) {
+        return false;
+    }
+    qw.attn.w_q_gate_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tq));
+    qw.attn.w_k_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tk));
+    qw.attn.w_v_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tv));
+    qw.attn.w_out_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*to));
+    qw.attn.w_q_norm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*tqn));
+    qw.attn.w_k_norm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*tkn));
+    qw.attn.w_idx_q_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tiq));
+    qw.attn.w_idx_k_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tik));
+    qw.attn.w_idx_q_norm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*tiqn));
+    qw.attn.w_idx_k_norm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*tikn));
+    qw.w_ffn_gate_inp_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tgi));
+    qw.w_shexp_gate_inp_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*tsgi));
+    qw.w_shexp_gate_up_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tsgu));
+    qw.w_shexp_down_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*tsdn));
+
+    MtpNextnWeightsGpu nw{};
+    const auto* td_en = req_td(pfx + "nextn.enorm.weight");
+    const auto* td_hn = req_td(pfx + "nextn.hnorm.weight");
+    const auto* td_eh = req_td(pfx + "nextn.eh_proj.weight");
+    if (!td_en || !td_hn || !td_eh || !bind_hc(pfx + "nextn.hc_head", false, &nw.hc_head)) {
+        return false;
+    }
+    nw.w_enorm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*td_en));
+    nw.w_hnorm_f32 = static_cast<const float*>(impl_->dense_dev_ptr(*td_hn));
+    nw.w_eh_proj_bf16 = static_cast<const bf16_t*>(impl_->dense_dev_ptr(*td_eh));
+    if (!nw.w_enorm_f32 || !nw.w_hnorm_f32 || !nw.w_eh_proj_bf16) {
+        return false;
+    }
+    *out_qsa = qw;
+    *out_nextn = nw;
+    return true;
+}
+
+const GdnLayerStateGpu& Engine::gdn_state_by_slot(uint32_t gdn_slot) const noexcept {
+    return impl_->gdn_states_[gdn_slot];
+}
+
+const PleConvStateGpu& Engine::ple_state_view() const noexcept {
+    return impl_->ple_state_;
 }
 
 }  // namespace xcal

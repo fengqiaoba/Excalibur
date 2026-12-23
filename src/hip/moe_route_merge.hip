@@ -242,6 +242,41 @@ __global__ __launch_bounds__(256, 4) void k_moe_route_part(
                 }
             }
         }
+        // Canonical ascending expert_id order so T=1 and T=2..5 accumulate every token's
+        // GPU/CPU experts in the exact same FP32 addition order (bit-exact across batch sizes!).
+        for (uint32_t i = 1U; i < n_gpu; ++i) {
+            const uint32_t key_e = s_gpu_eids[i];
+            const int32_t key_s = s_gpu_slots[i];
+            float key_w[kMaxVerifyTokens];
+            for (uint32_t t = 0; t < n_tokens; ++t) key_w[t] = s_gpu_w[i * n_tokens + t];
+            uint32_t j = i;
+            while (j > 0U && s_gpu_eids[j - 1U] > key_e) {
+                s_gpu_eids[j] = s_gpu_eids[j - 1U];
+                s_gpu_slots[j] = s_gpu_slots[j - 1U];
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    s_gpu_w[j * n_tokens + t] = s_gpu_w[(j - 1U) * n_tokens + t];
+                }
+                --j;
+            }
+            s_gpu_eids[j] = key_e;
+            s_gpu_slots[j] = key_s;
+            for (uint32_t t = 0; t < n_tokens; ++t) s_gpu_w[j * n_tokens + t] = key_w[t];
+        }
+        for (uint32_t i = 1U; i < n_cpu; ++i) {
+            const uint32_t key_e = s_cpu_eids[i];
+            float key_w[kMaxVerifyTokens];
+            for (uint32_t t = 0; t < n_tokens; ++t) key_w[t] = s_cpu_w[i * n_tokens + t];
+            uint32_t j = i;
+            while (j > 0U && s_cpu_eids[j - 1U] > key_e) {
+                s_cpu_eids[j] = s_cpu_eids[j - 1U];
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    s_cpu_w[j * n_tokens + t] = s_cpu_w[(j - 1U) * n_tokens + t];
+                }
+                --j;
+            }
+            s_cpu_eids[j] = key_e;
+            for (uint32_t t = 0; t < n_tokens; ++t) s_cpu_w[j * n_tokens + t] = key_w[t];
+        }
         s_counts[0] = n_gpu;
         s_counts[1] = n_cpu;
     }

@@ -1000,6 +1000,7 @@ void MtpDrafter::release() noexcept {
     h_pinned_cpu_x_ = nullptr;
     h_pinned_cpu_out_ = nullptr;
     h_pinned_draft_logits_ = nullptr;
+    pinned_draft_logits_cap_ = 0;
 
     cpu_bf16_ws_.reset();
     cpu_q8_ws_.reset();
@@ -1020,7 +1021,12 @@ bool MtpDrafter::init(const PackLoader& pack,
                       StateManager* ext_state_mgr,
                       const Q8_0SView* ext_d_output_weight,
                       const uint32_t* ext_d_draft_vocab_65k,
-                      std::string* err_out) {
+                      std::string* err_out,
+                      const QsaLayerWeightsGpu* ext_qsa_w,
+                      const MtpNextnWeightsGpu* ext_nextn_w,
+                      fp16_t* ext_d_idx_k_raw,
+                      int32_t* ext_d_idx_pos_4d,
+                      uint32_t ext_idx_raw_cap) {
     release();
     if (!pack.is_open() || !host_embd.is_initialized()) {
         return set_err(err_out, "MtpDrafter::init requires open PackLoader and HostEmbdPle");
@@ -1106,8 +1112,12 @@ bool MtpDrafter::init(const PackLoader& pack,
     const uint32_t max_b = cfg_.max_batch_tokens;
     const uint32_t max_pools = (cfg_.max_seq_len + kIndexerPoolStride - 1U) / kIndexerPoolStride;
     const uint32_t ext_raw_ring_cap = std::max<uint32_t>(64U, 2U * max_b);
+    const bool use_ext_dense = (ext_qsa_w != nullptr && ext_nextn_w != nullptr);
+    const bool use_ext_idx_raw =
+        (ext_state_mgr_ != nullptr && ext_d_idx_k_raw != nullptr &&
+         ext_d_idx_pos_4d != nullptr && ext_idx_raw_cap >= ext_raw_ring_cap);
 
-    std::size_t vram_bytes = 128ULL * 1024 * 1024;  // blk.40 QSA + nextn dense weights (~103 MiB)
+    std::size_t vram_bytes = use_ext_dense ? 0ULL : (128ULL * 1024 * 1024);  // Zero-dup when reusing Engine dense_gpu!
     if (ext_d_output_weight == nullptr) {
         vram_bytes += 520ULL * 1024 * 1024;         // Self-uploaded output.weight (515.3 MiB)
     }
@@ -1116,7 +1126,7 @@ bool MtpDrafter::init(const PackLoader& pack,
     }
     if (ext_state_mgr_ == nullptr) {
         vram_bytes += QsaKvCacheView::required_vram_bytes(cfg_.max_seq_len, cfg_.vram_kv_window, 0U);
-    } else {
+    } else if (!use_ext_idx_raw) {
         vram_bytes += align_up(static_cast<std::size_t>(ext_raw_ring_cap) * kIndexerDim * sizeof(fp16_t), 256) +
                       align_up(static_cast<std::size_t>(ext_raw_ring_cap) * 4ULL * sizeof(int32_t), 256);
     }
@@ -1141,12 +1151,6 @@ bool MtpDrafter::init(const PackLoader& pack,
         return set_err(err_out, "Failed to allocate VRAM arena for MtpDrafter");
     }
 
-    // 3. Upload blk.40 QSA + NextN dense weights
-    if (!upload_qsa_layer_weights(vram_arena_, pack, kMtpLayerIdx, &qsa_w_)) {
-        release();
-        return set_err(err_out, "upload_qsa_layer_weights(blk.40) failed");
-    }
-
     auto up_span = [&](const void* src, std::size_t nbytes) -> void* {
         if (src == nullptr) return nullptr;
         void* dst = vram_arena_.suballoc(nbytes);
@@ -1156,41 +1160,59 @@ bool MtpDrafter::init(const PackLoader& pack,
         return dst;
     };
 
-    const auto* td_en = pack.find_tensor("blk.40.nextn.enorm.weight");
-    const auto* td_hn = pack.find_tensor("blk.40.nextn.hnorm.weight");
-    const auto* td_eh = pack.find_tensor("blk.40.nextn.eh_proj.weight");
-    const auto* td_hcn = pack.find_tensor("blk.40.nextn.hc_head_norm.weight");
-    const auto* td_hcd = pack.find_tensor("blk.40.nextn.hc_head_down.weight");
-    const auto* td_hcu = pack.find_tensor("blk.40.nextn.hc_head_up.weight");
-    if (!td_en || !td_hn || !td_eh || !td_hcn || !td_hcd || !td_hcu) {
-        release();
-        return set_err(err_out, "Missing blk.40.nextn.* tensor(s) in pack");
-    }
+    // 3. Bind external zero-copy blk.40 dense weights (128 MiB saved!) or upload standalone
+    if (use_ext_dense) {
+        qsa_w_ = *ext_qsa_w;
+        nextn_w_ = *ext_nextn_w;
+        if (!qsa_w_.attn.w_q_gate_bf16 || !qsa_w_.attn.w_k_bf16 || !qsa_w_.attn.w_v_bf16 ||
+            !qsa_w_.attn.w_out_bf16 || !qsa_w_.w_ffn_gate_inp_bf16 ||
+            !nextn_w_.w_enorm_f32 || !nextn_w_.w_hnorm_f32 || !nextn_w_.w_eh_proj_bf16 ||
+            !nextn_w_.hc_head.w_norm_f32) {
+            release();
+            return set_err(err_out, "External blk.40 dense weight view contains null pointers");
+        }
+    } else {
+        if (!upload_qsa_layer_weights(vram_arena_, pack, kMtpLayerIdx, &qsa_w_)) {
+            release();
+            return set_err(err_out, "upload_qsa_layer_weights(blk.40) failed");
+        }
 
-    nextn_w_.w_enorm_f32 = static_cast<const float*>(
-        up_span(pack.tensor_f32_ptr(*td_en), kHiddenDim * sizeof(float)));
-    nextn_w_.w_hnorm_f32 = static_cast<const float*>(
-        up_span(pack.tensor_f32_ptr(*td_hn), kHcTotalWidth * sizeof(float)));
-    nextn_w_.w_eh_proj_bf16 = static_cast<const bf16_t*>(
-        up_span(pack.tensor_bf16_ptr(*td_eh), 2ULL * kHiddenDim * kHiddenDim * sizeof(bf16_t)));
+        const auto* td_en = pack.find_tensor("blk.40.nextn.enorm.weight");
+        const auto* td_hn = pack.find_tensor("blk.40.nextn.hnorm.weight");
+        const auto* td_eh = pack.find_tensor("blk.40.nextn.eh_proj.weight");
+        const auto* td_hcn = pack.find_tensor("blk.40.nextn.hc_head_norm.weight");
+        const auto* td_hcd = pack.find_tensor("blk.40.nextn.hc_head_down.weight");
+        const auto* td_hcu = pack.find_tensor("blk.40.nextn.hc_head_up.weight");
+        if (!td_en || !td_hn || !td_eh || !td_hcn || !td_hcd || !td_hcu) {
+            release();
+            return set_err(err_out, "Missing blk.40.nextn.* tensor(s) in pack");
+        }
 
-    nextn_w_.hc_head.w_norm_f32 = static_cast<const float*>(
-        up_span(pack.tensor_f32_ptr(*td_hcn), kHcTotalWidth * sizeof(float)));
-    nextn_w_.hc_head.down_is_bf16 = true;
-    nextn_w_.hc_head.w_down_inject_bf16 = static_cast<const bf16_t*>(
-        up_span(pack.tensor_bf16_ptr(*td_hcd),
-                static_cast<std::size_t>(kHcLowRank) * kHcTotalWidth * sizeof(bf16_t)));
-    nextn_w_.hc_head.up_is_q8 = false;
-    nextn_w_.hc_head.w_up_bf16 = static_cast<const bf16_t*>(
-        up_span(pack.tensor_bf16_ptr(*td_hcu),
-                static_cast<std::size_t>(kHcTotalWidth) * kHcLowRank * sizeof(bf16_t)));
-    nextn_w_.hc_head.has_inject = false;
+        nextn_w_.w_enorm_f32 = static_cast<const float*>(
+            up_span(pack.tensor_f32_ptr(*td_en), kHiddenDim * sizeof(float)));
+        nextn_w_.w_hnorm_f32 = static_cast<const float*>(
+            up_span(pack.tensor_f32_ptr(*td_hn), kHcTotalWidth * sizeof(float)));
+        nextn_w_.w_eh_proj_bf16 = static_cast<const bf16_t*>(
+            up_span(pack.tensor_bf16_ptr(*td_eh), 2ULL * kHiddenDim * kHiddenDim * sizeof(bf16_t)));
 
-    if (!nextn_w_.w_enorm_f32 || !nextn_w_.w_hnorm_f32 || !nextn_w_.w_eh_proj_bf16 ||
-        !nextn_w_.hc_head.w_norm_f32 || !nextn_w_.hc_head.w_down_inject_bf16 ||
-        !nextn_w_.hc_head.w_up_bf16) {
-        release();
-        return set_err(err_out, "Failed to upload blk.40.nextn.* weights to VRAM");
+        nextn_w_.hc_head.w_norm_f32 = static_cast<const float*>(
+            up_span(pack.tensor_f32_ptr(*td_hcn), kHcTotalWidth * sizeof(float)));
+        nextn_w_.hc_head.down_is_bf16 = true;
+        nextn_w_.hc_head.w_down_inject_bf16 = static_cast<const bf16_t*>(
+            up_span(pack.tensor_bf16_ptr(*td_hcd),
+                    static_cast<std::size_t>(kHcLowRank) * kHcTotalWidth * sizeof(bf16_t)));
+        nextn_w_.hc_head.up_is_q8 = false;
+        nextn_w_.hc_head.w_up_bf16 = static_cast<const bf16_t*>(
+            up_span(pack.tensor_bf16_ptr(*td_hcu),
+                    static_cast<std::size_t>(kHcTotalWidth) * kHcLowRank * sizeof(bf16_t)));
+        nextn_w_.hc_head.has_inject = false;
+
+        if (!nextn_w_.w_enorm_f32 || !nextn_w_.w_hnorm_f32 || !nextn_w_.w_eh_proj_bf16 ||
+            !nextn_w_.hc_head.w_norm_f32 || !nextn_w_.hc_head.w_down_inject_bf16 ||
+            !nextn_w_.hc_head.w_up_bf16) {
+            release();
+            return set_err(err_out, "Failed to upload blk.40.nextn.* weights to VRAM");
+        }
     }
 
     // 4. Bind or upload shared output.weight & draft_vocab_65k[65536]
@@ -1231,13 +1253,19 @@ bool MtpDrafter::init(const PackLoader& pack,
         kv_cache_.d_k_cache = ext_state_mgr_->qsa_vram_k(kMtpLayerIdx, 0);
         kv_cache_.d_v_cache = ext_state_mgr_->qsa_vram_v(kMtpLayerIdx, 0);
         kv_cache_.d_idx_k_pool = ext_state_mgr_->qsa_indexer_pool(kMtpLayerIdx, 0);
-        kv_cache_.d_idx_k_raw = static_cast<fp16_t*>(
-            vram_arena_.suballoc(static_cast<std::size_t>(ext_raw_ring_cap) * kIndexerDim * sizeof(fp16_t)));
-        kv_cache_.d_idx_pos_4d = static_cast<int32_t*>(
-            vram_arena_.suballoc(static_cast<std::size_t>(ext_raw_ring_cap) * 4ULL * sizeof(int32_t)));
+        if (use_ext_idx_raw) {
+            kv_cache_.d_idx_k_raw = ext_d_idx_k_raw;
+            kv_cache_.d_idx_pos_4d = ext_d_idx_pos_4d;
+            kv_cache_.idx_raw_cap = ext_idx_raw_cap;
+        } else {
+            kv_cache_.d_idx_k_raw = static_cast<fp16_t*>(
+                vram_arena_.suballoc(static_cast<std::size_t>(ext_raw_ring_cap) * kIndexerDim * sizeof(fp16_t)));
+            kv_cache_.d_idx_pos_4d = static_cast<int32_t*>(
+                vram_arena_.suballoc(static_cast<std::size_t>(ext_raw_ring_cap) * 4ULL * sizeof(int32_t)));
+            kv_cache_.idx_raw_cap = ext_raw_ring_cap;
+        }
         kv_cache_.max_seq = cfg_.max_seq_len;
         kv_cache_.vram_kv_cap = cfg_.vram_kv_window;
-        kv_cache_.idx_raw_cap = ext_raw_ring_cap;
         kv_cache_.max_pools = max_pools;
         if (!kv_cache_.d_k_cache || !kv_cache_.d_v_cache || !kv_cache_.d_idx_k_pool ||
             !kv_cache_.d_idx_k_raw || !kv_cache_.d_idx_pos_4d) {
@@ -1307,13 +1335,16 @@ bool MtpDrafter::init(const PackLoader& pack,
         return set_err(err_out, "Failed to suballocate MTP scratch buffers in VRAM");
     }
 
-    // 7. Pinned host staging (~2.2 MiB << 64 MiB GTT gate!) + non-blocking H2D completion event
+    // 7. Pinned host staging (saves 0.697 MiB GTT when use_draft_vocab_65k == true!)
+    const std::size_t draft_logits_cap =
+        cfg_.use_draft_vocab_65k ? static_cast<std::size_t>(kDraftVocab65KSize)
+                                 : static_cast<std::size_t>(kVocabSize);
     const std::size_t pinned_bytes =
         align_up(sizeof(MoeRoutePartition), 128) +
         align_up(kMaxVerifyTokens * sizeof(DraftHeadSummary), 128) +
         align_up(static_cast<std::size_t>(max_b) * kHiddenDim * sizeof(float), 128) +
         2ULL * align_up(static_cast<std::size_t>(kMaxVerifyTokens) * kHiddenDim * sizeof(float), 128) +
-        align_up(static_cast<std::size_t>(kVocabSize) * sizeof(float), 128) + 4096U;
+        align_up(draft_logits_cap * sizeof(float), 128) + 4096U;
 
     if (!pinned_arena_.init(pinned_bytes, PinnedMode::kCachedDma)) {
         release();
@@ -1338,8 +1369,9 @@ bool MtpDrafter::init(const PackLoader& pack,
     h_pinned_cpu_x_ = static_cast<float*>(h_only);
     (void)pinned_arena_.suballoc(static_cast<std::size_t>(kMaxVerifyTokens) * kHiddenDim * sizeof(float), &h_only, nullptr, 128);
     h_pinned_cpu_out_ = static_cast<float*>(h_only);
-    (void)pinned_arena_.suballoc(static_cast<std::size_t>(kVocabSize) * sizeof(float), &h_only, nullptr, 128);
+    (void)pinned_arena_.suballoc(draft_logits_cap * sizeof(float), &h_only, nullptr, 128);
     h_pinned_draft_logits_ = static_cast<float*>(h_only);
+    pinned_draft_logits_cap_ = draft_logits_cap;
 
     if (hipEventCreateWithFlags(&tok_embd_h2d_event_, hipEventDisableTiming) != hipSuccess) {
         release();
@@ -2302,6 +2334,9 @@ bool MtpDrafter::draft(int32_t anchor_token,
         }
         mtp_true_kv_len_ = catchup_queue_[drain - 1U].pos + 1U;
         mtp_spec_kv_len_ = mtp_true_kv_len_;
+        if (ext_state_mgr_ != nullptr) {
+            ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        }
         out_proposal->catchup_flushed += drain;
         catchup_queue_.erase(catchup_queue_.begin(), catchup_queue_.begin() + drain);
     }
@@ -2378,6 +2413,9 @@ bool MtpDrafter::draft(int32_t anchor_token,
         float chosen_q = 1.0f;
 
         if (sampling.temperature > 0.0f) {
+            if (static_cast<std::size_t>(vocab_len) > pinned_draft_logits_cap_) {
+                return false;
+            }
             if (hipMemcpyAsync(h_pinned_draft_logits_, d_logits_buf_,
                                static_cast<std::size_t>(vocab_len) * sizeof(float),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||

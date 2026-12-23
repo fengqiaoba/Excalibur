@@ -150,7 +150,12 @@ public:
               StateManager* ext_state_mgr = nullptr,
               const Q8_0SView* ext_d_output_weight = nullptr,
               const uint32_t* ext_d_draft_vocab_65k = nullptr,
-              std::string* err_out = nullptr);
+              std::string* err_out = nullptr,
+              const QsaLayerWeightsGpu* ext_qsa_w = nullptr,
+              const MtpNextnWeightsGpu* ext_nextn_w = nullptr,
+              fp16_t* ext_d_idx_k_raw = nullptr,
+              int32_t* ext_d_idx_pos_4d = nullptr,
+              uint32_t ext_idx_raw_cap = 0);
 
     void release() noexcept;
     bool is_initialized() const noexcept { return initialized_; }
@@ -365,6 +370,7 @@ private:
     float* h_pinned_cpu_x_ = nullptr;
     float* h_pinned_cpu_out_ = nullptr;
     float* h_pinned_draft_logits_ = nullptr;  // [65536 or 248320] for temp > 0
+    std::size_t pinned_draft_logits_cap_ = 0;
     hipEvent_t tok_embd_h2d_event_ = nullptr;
 
     // CPU MoE workspaces (heap-allocated once in init() so sizeof(MtpDrafter) stays < 40 KiB!)

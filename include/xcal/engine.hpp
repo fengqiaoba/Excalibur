@@ -21,6 +21,8 @@
 
 namespace xcal {
 
+struct MtpNextnWeightsGpu;
+
 // ============================================================================
 // 1. Execution Modes & Engine Configuration (M3.1 Sync vs M4.1 Zero-Sync Graph)
 // ============================================================================
@@ -65,6 +67,8 @@ struct EngineConfig {
     // Free hipMemGetInfo margin required for steady-state headroom after graph capture & rocBLAS
     // (320 MiB => ~300–350 MiB physical VRAM free at steady state with all graphs captured).
     std::size_t vram_safety_margin_bytes = 320ULL * 1024 * 1024;
+    // Extra VRAM headroom reserved before sizing ExpertCache (e.g. 64 MiB for lean MtpDrafter).
+    std::size_t extra_vram_reserve_bytes = 0;
 };
 
 // ============================================================================
@@ -169,7 +173,8 @@ public:
                                DecodeOutputs* out = nullptr,
                                bool defer_gdn_commit = false,
                                HcPrecisionMode hc_prec = HcPrecisionMode::kAutoLlamaCpp,
-                               std::string* err_out = nullptr);
+                               std::string* err_out = nullptr,
+                               bool allow_lfu_update = true);
 
     // O(1) lossless speculative rollback across 30 GDN layers, blk.1 PLE, and 10+1 QSA layers.
     bool rollback_to(uint32_t target_pos) noexcept;
@@ -223,6 +228,12 @@ public:
     const Q8_0SView& output_lm_head_q8() const noexcept;
     const uint32_t* device_draft_vocab_65k() const noexcept;
     QsaKvCacheView& qsa_kv_view_by_slot(uint32_t qsa_slot) noexcept;
+    // Zero-copy blk.40 dense weight views pointing directly into Engine's dense_gpu.xcal VRAM.
+    bool mtp_blk40_dense_views(QsaLayerWeightsGpu* out_qsa,
+                               MtpNextnWeightsGpu* out_nextn) const noexcept;
+    // Read-only active GDN/PLE state views (for bitwise rollback zero-residue verification).
+    const GdnLayerStateGpu& gdn_state_by_slot(uint32_t gdn_slot) const noexcept;
+    const PleConvStateGpu& ple_state_view() const noexcept;
 
 private:
     struct Impl;

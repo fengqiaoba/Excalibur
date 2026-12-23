@@ -389,7 +389,114 @@ __global__ __launch_bounds__(BlockThreads, MinWaves) void k_gemv_bf16_w32_tmpl(
         return;
     }
 
-    // General Path B: cols > kLdsTileK (e.g. K=4096 with T>=2, or K=8192) or arbitrary cols
+    // Unified LDS-tiled Path B for cols > kLdsTileK with (cols & 255U) == 0U:
+    // Bit-exact with Fast Path A across all NTok in [1..5] AND keeps x_f32 cached in LDS!
+    if ((cols & 255U) == 0U) {
+        if (tile_beg >= tile_end) {
+            return;
+        }
+        for (uint32_t tile = tile_beg; tile < tile_end; ++tile) {
+            const uint32_t r0 = tile * kRowsPerWg + wave_id * static_cast<uint32_t>(RowsPerWave);
+            const bool wave_active = (r0 < out_rows);
+
+            uint32_t phys[RowsPerWave];
+            if (wave_active) {
+                #pragma unroll
+                for (int m = 0; m < RowsPerWave; ++m) {
+                    const uint32_t rm = (r0 + static_cast<uint32_t>(m) < out_rows)
+                                            ? (r0 + static_cast<uint32_t>(m))
+                                            : r0;
+                    phys[m] = (row_map != nullptr) ? row_map[rm] : rm;
+                }
+            } else {
+                #pragma unroll
+                for (int m = 0; m < RowsPerWave; ++m) {
+                    phys[m] = 0U;
+                }
+            }
+
+            float acc[RowsPerWave][NTok];
+            #pragma unroll
+            for (int m = 0; m < RowsPerWave; ++m) {
+                #pragma unroll
+                for (int t = 0; t < NTok; ++t) {
+                    acc[m][t] = 0.0f;
+                }
+            }
+
+            for (uint32_t k_base = 0; k_base < cols; k_base += kLdsTileK) {
+                const uint32_t k_tile = (cols - k_base < kLdsTileK) ? (cols - k_base) : kLdsTileK;
+                const uint32_t vec4_cnt = k_tile >> 2U;
+                #pragma unroll
+                for (int t = 0; t < NTok; ++t) {
+                    const auto* src_v4 = reinterpret_cast<const float4*>(
+                        x_f32 + static_cast<std::size_t>(t) * cols + k_base);
+                    auto* dst_v4 = reinterpret_cast<float4*>(&s_x[t][0]);
+                    for (uint32_t i = tid; i < vec4_cnt; i += static_cast<uint32_t>(BlockThreads)) {
+                        dst_v4[i] = src_v4[i];
+                    }
+                }
+                __syncthreads();
+
+                if (wave_active) {
+                    for (uint32_t k0 = 0; k0 < k_tile; k0 += 256U) {
+                        const uint32_t lcol = k0 + lane * 8U;
+                        const uint32_t gcol = k_base + lcol;
+                        float xf[NTok][8];
+                        #pragma unroll
+                        for (int t = 0; t < NTok; ++t) {
+                            const float4 x0 = *reinterpret_cast<const float4*>(&s_x[t][lcol]);
+                            const float4 x1 = *reinterpret_cast<const float4*>(&s_x[t][lcol + 4U]);
+                            xf[t][0] = x0.x; xf[t][1] = x0.y; xf[t][2] = x0.z; xf[t][3] = x0.w;
+                            xf[t][4] = x1.x; xf[t][5] = x1.y; xf[t][6] = x1.z; xf[t][7] = x1.w;
+                        }
+
+                        uint4 wv[RowsPerWave];
+                        #pragma unroll
+                        for (int m = 0; m < RowsPerWave; ++m) {
+                            wv[m] = *reinterpret_cast<const uint4*>(
+                                w_bf16 + static_cast<std::size_t>(phys[m]) * cols + gcol);
+                        }
+
+                        #pragma unroll
+                        for (int m = 0; m < RowsPerWave; ++m) {
+                            float wf[8];
+                            unpack_bf16x8(wv[m], wf);
+                            #pragma unroll
+                            for (int t = 0; t < NTok; ++t) {
+                                float p = 0.0f;
+                                #pragma unroll
+                                for (int i = 0; i < 8; ++i) {
+                                    p += wf[i] * xf[t][i];
+                                }
+                                acc[m][t] += p;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+
+            if (wave_active) {
+                #pragma unroll
+                for (int m = 0; m < RowsPerWave; ++m) {
+                    const uint32_t rm = r0 + static_cast<uint32_t>(m);
+                    if (rm < out_rows) {
+                        #pragma unroll
+                        for (int t = 0; t < NTok; ++t) {
+                            const float sum = wave32_sum_f32(acc[m][t]);
+                            if (lane == 0U) {
+                                out_f32[static_cast<std::size_t>(t) * out_rows + rm] = sum;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Fallback for non-256-multiple cols
     for (uint32_t tile = tile_beg; tile < tile_end; ++tile) {
         const uint32_t r0 = tile * kRowsPerWg + wave_id * static_cast<uint32_t>(RowsPerWave);
         if (r0 >= out_rows) {
@@ -408,32 +515,13 @@ __global__ __launch_bounds__(BlockThreads, MinWaves) void k_gemv_bf16_w32_tmpl(
             for (int t = 0; t < NTok; ++t) {
                 acc[t] = 0.0f;
             }
-
-            if ((cols & 255U) == 0U) {
-                for (uint32_t k0 = 0; k0 < cols; k0 += 256U) {
-                    const uint32_t col = k0 + lane * 8U;
-                    const uint4 wv = *reinterpret_cast<const uint4*>(wr + col);
-                    float wf[8];
-                    unpack_bf16x8(wv, wf);
-                    #pragma unroll
-                    for (int t = 0; t < NTok; ++t) {
-                        const float* xt = x_f32 + static_cast<std::size_t>(t) * cols + col;
-                        const float4 x0 = *reinterpret_cast<const float4*>(xt);
-                        const float4 x1 = *reinterpret_cast<const float4*>(xt + 4U);
-                        acc[t] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w +
-                                  wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w;
-                    }
-                }
-            } else {
-                for (uint32_t col = lane; col < cols; col += 32U) {
-                    const float wf = dev_bf16_bits_to_f32(wr[col].bits);
-                    #pragma unroll
-                    for (int t = 0; t < NTok; ++t) {
-                        acc[t] += wf * x_f32[static_cast<std::size_t>(t) * cols + col];
-                    }
+            for (uint32_t col = lane; col < cols; col += 32U) {
+                const float wf = dev_bf16_bits_to_f32(wr[col].bits);
+                #pragma unroll
+                for (int t = 0; t < NTok; ++t) {
+                    acc[t] += wf * x_f32[static_cast<std::size_t>(t) * cols + col];
                 }
             }
-
             #pragma unroll
             for (int t = 0; t < NTok; ++t) {
                 const float sum = wave32_sum_f32(acc[t]);

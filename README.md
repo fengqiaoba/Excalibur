@@ -1,6 +1,6 @@
 # Excalibur
 
-**Excalibur** 是专为单台本地大模型主机 **`fengqiao-ai-pc`（AMD Radeon RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + 96→128 GB DDR4）** 从零打造的专属 C++20 / HIP 混合推理引擎。
+**Excalibur** 是专为单台本地大模型主机 **`fengqiao-ai-pc`（AMD Radeon RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + 96 GB DDR4-2666；128 GB / `M8.1` 暂缓）** 从零打造的专属 C++20 / HIP 混合推理引擎。
 
 - **零通用性包袱 & 最新 ROCm 10.2 专属栈**：摆脱 Strata 所用的 Ubuntu 旧版残血 ROCm 7.1，独立绑定 AMD 最新官方 **ROCm 10.2.0 (`/opt/rocm/core-10.2` · AMD Clang 24)**，只编译 `--offload-arch=gfx1101`（RDNA3 Wave32 + 原生 `iu8`/`bf16` WMMA + `gfx1101` 原生 `hipBLASLt 10.2` + `libhipcxx` 系统域原子 + `rocprofv3` 硬件剖析）与 `-march=raptorlake`（`AVX2` + `AVX-VNNI` + `WAITPKG`），模型维度全部编译期特化。
 - **首发模型与数值基准**：首发针对 `Qwen4-35B-A3B` (`UD-Q8_K_XL`，`qwen4exp` 架构，40 层主干 + `blk.40` 原生同源 MTP + `20.27 GiB` PLE，完整支持 **512K 上下文**)，数学与数值 100% 对齐纯净 **`llama.cpp`**（本机 `/data/Avalon-latest`）。

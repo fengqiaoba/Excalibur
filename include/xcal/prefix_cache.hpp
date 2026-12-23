@@ -56,9 +56,9 @@ constexpr uint32_t align_checkpoint_boundary(
 }
 
 struct PrefixCacheConfig {
-    uint32_t max_ram_slots = kDefaultPrefixCacheSlots;  // 8 slots on 96 GB, 64 on 128 GB
-    std::size_t max_ram_bytes = 16ULL * 1024 * 1024 * 1024;  // 16 GiB host RAM cap
-    bool store_host_kv_in_ram = true;  // Store Tier-512K host KV planes in RAM if within budget
+    uint32_t max_ram_slots = kDefaultPrefixCacheSlots;  // 8 slots locked for 96 GB DDR4 baseline (M8.1 128 GB deferred)
+    std::size_t max_ram_bytes = 6ULL * 1024 * 1024 * 1024;   // 6 GiB host RAM cap on 96 GB DDR4
+    bool store_host_kv_in_ram = false; // 96 GB baseline: rely on NVMe hydration for >32K host KV
 
     std::string nvme_hydration_dir;    // e.g. "/data/Excalibur/cache/sessions"
     bool auto_discover_nvme_on_init = true;

@@ -7,7 +7,8 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：`M5.1 / M6.2 / M7.1 端到端集成冲刺（M0.1–M4.1 及 M6.1 已全部 DONE，M5.1/M6.2/M7.1 内核与集成骨架已全数就位）`
+- **当前活跃里程碑**：`阶段 0（96 GB 基线锁定）-> 阶段 1 M5.1 -> 阶段 2 M6.2 -> 阶段 3 M7.1 实机验收`（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=0`, 256M BAR0)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
 - **首发目标模型**：`/data/models/UD-Q8_K_XL/`（`Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` 双分片 + `mtp-bf16/mtp-q8_0.gguf`）
@@ -15,6 +16,19 @@
   - Prefill：4K `2,605 tok/s` · 12K `3,329 tok/s` · 32K `3,427 tok/s` · 170K `3,160 tok/s` · 290K `2,895 tok/s`
   - Decode：冷/热均值 `68.6 / 68.9 tok/s`（4K 热态 `72.3 tok/s`，290K `58.7–59.1 tok/s`）
   - 稳定性水位：`GTT = 35.4 MiB`（零溢出），`VmSwap = 0 kB`
+
+### 1.1 96 GB DDR4 物理内存与 GTT 预算约束（阶段 0 审计基线，`M8.1 / 128 GB` 搁置）
+
+- **非巨页主机内存池**：`91.873 GiB MemTotal - 32.227 GiB (16,500×2MiB HugePages) = 59.646 GiB`（`experts_trunk.xcal` `31.875 GiB` 独占巨页池）。
+- **常驻匿名基线**：OS/systemd/桌面/网关 `~2.50 GiB` + `experts_mtp` `1.500 GiB` (THP) + `wsum` 当前双份 `3.750 GiB`（阶段 1 评估释放冗余 `1.875 GiB`）+ `tok_embd` `0.503 GiB` + 运行时/HTTP `~0.35 GiB` = **`~8.60 GiB`**（释放冗余 `wsum` 后 **`~6.73 GiB`**）。
+- **512K 主存 KV (`with_host_kv=true`, `host_kv_use_pinned=false`)**：11 层 QSA（10 主干 + `blk.40`）× `524,288 × 512 × 2 B × 2` = **`11.000 GiB`**（严禁 pinned）。
+- **PrefixCache 96 GB 策略**：`max_ram_slots = 8`、`max_ram_bytes = 6 GiB`、`store_host_kv_in_ram = false`（仅缓存 GDN/PLE/QSA 索引器与 32K 热窗，`>32K` 冷 miss 走 NVMe 水合），留出 **`~25–30+ GiB`** 给可回收页缓存 `ple_ngram.gguf`（`20.266 GiB`，96G 档**严禁 `mlock`**）。
+- **阶段 0 审计暴露的必修复红线项**：
+  1. `server_backend.cpp` `h_prefill_nextn_scratch_` 一次性分配 `[prompt_n, 8192]`（195K/330K/512K = `6.10/10.31/16.00 GiB`）→ 必须改为分块流式 `1024 tok`（`32 MiB`）。
+  2. `engine.cpp` 启动 `kUploadChunk = 64 MiB` pinned 会在桌面空闲 `GTT=34.21 MiB` 上瞬时冲至 **`~98.2 MiB`** → 降至 `4 MiB`；`PrefillPipeline::owned_pinned_` (`17.01 MiB`) 去 pin 化，`ExpertCache / PrefillMoeStreamer / PrefixCache` 共享单一 pinned DMA ring，确保全链路 **`GTT < 64 MiB`**。
+  3. `MtpDrafter` 重复上传 `128 MiB` `blk.40` 稠密权重 → 零复制绑定 `Engine::device_dense_base()`；`Engine::init()` 通过 `extra_vram_reserve_bytes` 自适应缩槽（废弃硬编码 `3,398`），实机 Tier-512K 含 `MtpDrafter + PrefillPipeline` 后热专家槽预计 `~3,111`（仍大幅领先 Strata `2,419`）。
+  4. `engine.cpp:3323` 当前 `with_host_kv=false` → 阶段 2/3 必须开启 `with_host_kv=true`（非 pinned）并打通 `qsa_prefill_fa2` 环形窗/host-KV 语义。
+  5. `deploy/excalibur.conf` 专家热表切换至 `M4.1` 真实语料表 `expert-profile-excalibur-40x256.bin`，`XCAL_VRAM_EXPERT_SLOTS="0"` 自适应，`XCAL_MAX_RAM_CACHE_GB="6"`、`XCAL_STORE_HOST_KV_IN_RAM="0"`。
 
 ---
 
@@ -51,4 +65,4 @@
 | `M6.1` | 微批 `chunk=1024` `iu8` 专家 WMMA、`BF16` 双轨择优与 PCIe 双缓冲 | `DONE` | `8619fe7` | 全量 `42/42` `gfx1101` 内核 **`ScratchSize = 0`**，`rocprofv3` 硬件计数 **`11,268,707` 条 LDS 指令 `SQ_LDS_BANK_CONFLICT = 0` (`0.00000`)**；稠密 `BF16` 双轨择优峰值 **`62.65–64.08 TFLOPS` (`BF16IO`, 达 `M0.2` 上限 `84.9%`)** / 含 `FP32` 转型端到端 **`50.69–54.28 TFLOPS` (`≥ 49.07 TFLOPS` PASS)**，`HC_Up` 绑定手写 `_bf16_w32` (`36.34T` vs `26.98T`)；`Q8_0S` `iu8` WMMA 7 轮 ABBA 锁定 `64x128x128_w8` 达 **`49.60 TOPS` (`≥ 47.8 TOPS` PASS)**；`72/72` 真值对拍全 PASS（`seq4` `ffn_moe_out` `2.78e-5..6.09e-5`、`ffn_out` `9.51e-5..1.62e-4 < 2.0e-4`）；40 层 `2×96 MiB` `stream_sdma` 双缓冲掩盖 `96.7%` DMA，**MoE 端到端 PCIe 等待占比 `3.10% < 5.0%`**；`GTT=54.42 MiB < 64 MiB`，`VmSwap=0 kB` | `include/xcal/prefill_ops.hpp`, `src/hip/prefill/{wmma_bf16_gemm,wmma_iu8_moe}.hip`, `tests/test_prefill_parity.cpp`, `logs/m6_1_*` |
 | `M6.2` | Prefill 分块循环层与 FlashAttention-2 Wave32 长文内核 | `IN_PROGRESS` | `2e1d788` / `49bb295` | `gdn_chunk64` / `qsa_prefill_fa2` 并行内核已验收（`53/53 ScratchSize=0`、`T=4096` 回滚槽 `1.62e-6`）；已落地解耦 `PrefillPipeline`、解决 `GdnPrefillStateGpu` ODR 并将 512K 索引器 `d_idx_scores` 分块降显存 **`512.25 -> 32.02 MiB`（`-480.23 MiB`）**；待第 2 波接入 `Engine` 实测 `T=4096/16384` KL 与 4K/12K/32K 吞吐 | `include/xcal/{prefill_attn_ops,prefill_pipeline}.hpp`, `src/hip/prefill/{gdn_chunk64,qsa_prefill_fa2}.hip`, `src/runtime/prefill_pipeline.cpp` |
 | `M7.1` | 512K 分层、内存前缀缓存 + NVMe 会话水合、OpenAI 服务与现网验收 | `IN_PROGRESS` | `2be55da` / `49bb295` | `PrefixCache`（135K NVMe 水合 `1.618 s` 零误差）、`HttpServer`、`deploy/excalibur.conf`、`ExcaliburBackend` 与 `main_server.cpp` 已全部编译通过；待第 2/3 波挂接 `xcal-server` 目标并跑通 `qwen4_ab_r2.py` 20/20 与 `stress_dilution_cache.py` 170K/290K 验收 | `include/xcal/{prefix_cache,http_server,server_backend}.hpp`, `src/runtime/prefix_cache.cpp`, `src/server/{http_protocol,server_backend,main_server}.cpp`, `deploy/excalibur.conf` |
-| `M8.1` | 128 GB 内存扩容档、可选 `rk4v4` 4-bit KV、视觉 `mmproj` 与新模型适配 | `TODO` | — | — | — |
+| `M8.1` | 128 GB 内存扩容档、可选 `rk4v4` 4-bit KV、视觉 `mmproj` 与新模型适配 | `DEFERRED` | — | 用户明确暂不考虑 128 GB 扩容档，先锁定 96 GB DDR4-2666 完成 M5.1/M6.2/M7.1 全量交付 | — |

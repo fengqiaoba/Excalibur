@@ -4,7 +4,7 @@ description: Excalibur workspace engineering rules — auto-loaded in every conv
 
 # Excalibur Workspace Rules (`AGENTS.md`)
 
-You are working on **Excalibur**, a from-scratch C++20 / HIP MoE inference engine locked exclusively to **`fengqiao-ai-pc`** (**AMD RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + 96→128 GB DDR4**, Ubuntu 26.04, **ROCm 10.2.0 (`amdrocm-core-sdk10.2-gfx1101`) in `/opt/rocm/core-10.2`**).
+You are working on **Excalibur**, a from-scratch C++20 / HIP MoE inference engine locked exclusively to **`fengqiao-ai-pc`** (**AMD RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + **96 GB DDR4-2666** (128 GB / `M8.1` deferred)**, Ubuntu 26.04, **ROCm 10.2.0 (`amdrocm-core-sdk10.2-gfx1101`) in `/opt/rocm/core-10.2`**).
 Primary target model: **`Qwen4-35B-A3B` (`UD-Q8_K_XL`, `qwen4exp`)**, matching **`llama.cpp` (`/data/Avalon-latest`)** numerically.
 
 ## 1. Mandatory Turn-1 Context Discipline (Never Load All Docs at Once!)

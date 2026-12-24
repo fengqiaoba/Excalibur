@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "xcal/config.hpp"
+#include "xcal/hip_ops.hpp"
 #include "xcal/memory_arena.hpp"
 #include "xcal/pack_format.hpp"
 #include "xcal/types.hpp"
@@ -149,7 +150,8 @@ hipError_t swiglu_shexp_bf16_prefill_gpu(PrefillBf16Context& ctx,
                                          float* d_out_gated_f32,
                                          float* d_out_unscaled_f32 = nullptr,
                                          Bf16OutRounding rounding = Bf16OutRounding::kMatchLlamaBf16Hpa,
-                                         hipStream_t stream = nullptr) noexcept;
+                                         hipStream_t stream = nullptr,
+                                         bool x_precast_in_ctx = false) noexcept;
 
 // ============================================================================
 // 2. Wave32 iu8 Block-Scaled Q8_0S WMMA GEMM & ABBA Multi-Tile Screening
@@ -238,6 +240,9 @@ struct PrefillMoeWorkspace {
     float* d_sorted_weights = nullptr;     // [max_tok * 8]
     MoeWorkTile* d_work_tiles = nullptr;   // [max_work_tiles]
     uint32_t* d_num_work_tiles = nullptr;  // [1]
+    uint32_t* d_expert_counts = nullptr;   // [256]
+    uint32_t* d_expert_offsets = nullptr;  // [256]
+    uint32_t* d_expert_cursors = nullptr;  // [256]
     DeviceExpertPtrs* d_slot_ptrs = nullptr;  // [256]
     float* d_shexp_gu = nullptr;           // [max_tok, 1024]
     float* d_shexp_h = nullptr;            // [max_tok, 512]
@@ -260,6 +265,7 @@ struct PrefillMoeWorkspace {
                align_up(pairs * sizeof(float), 128) +
                align_up(tiles * sizeof(MoeWorkTile), 128) +
                128U +
+               3U * align_up(kNumExperts * sizeof(uint32_t), 128) +
                align_up(kNumExperts * sizeof(DeviceExpertPtrs), 128) +
                align_up(t * (2U * kSharedExpertFfnDim) * sizeof(float), 128) +
                align_up(t * kSharedExpertFfnDim * sizeof(float), 128) +
@@ -272,6 +278,8 @@ struct PrefillMoeWorkspace {
 class PrefillMoeStreamer {
 public:
     static constexpr uint32_t kMaxRingSlots = 8;
+    static constexpr uint32_t kMaxVramBufs = 8;
+    static constexpr uint32_t kMaxExpertsPerVbufCap = 96;
 
     PrefillMoeStreamer() = default;
     ~PrefillMoeStreamer();
@@ -279,15 +287,29 @@ public:
     PrefillMoeStreamer(const PrefillMoeStreamer&) = delete;
     PrefillMoeStreamer& operator=(const PrefillMoeStreamer&) = delete;
 
-    // Allocates 2 x 96 MiB VRAM ping-pong buffers from `arena` (0 B GTT) + small `num_ring_slots`
-    // (default 4 x 3.19 MiB = 12.75 MiB, keeping GTT < 52 MiB << 64 MiB!) pinned DMA bounce ring
-    // and spawns an asynchronous host DMA staging thread feeding `stream_sdma`.
-    bool init(VramArena& arena, uint32_t num_ring_slots = 4);
+    // Allocates `num_vram_bufs` (2..8) x 96 MiB VRAM ring buffers from `arena` (0 B GTT).
+    // When `direct_hugetlb_dma == true`, issues direct coalesced hipMemcpyAsync from 2MiB-Hugetlb
+    // on `stream_sdma` (~24-27.6 GB/s PCIe 4.0 x16, 0 CPU copy, 0 pinned ring!).
+    bool init(VramArena& arena,
+              uint32_t num_ring_slots = 4,
+              uint8_t* external_pinned_base = nullptr,
+              std::size_t external_pinned_bytes = 0,
+              uint32_t num_vram_bufs = 2,
+              bool direct_hugetlb_dma = false,
+              uint32_t experts_per_vbuf = kMaxExpertsPerPingPongBuf);
     void release() noexcept;
     bool is_initialized() const noexcept { return stream_sdma_ != nullptr; }
 
     hipStream_t sdma_stream() const noexcept { return stream_sdma_; }
-    uint8_t* vram_buf(uint32_t buf_idx) const noexcept { return d_ping_pong_[buf_idx & 1U]; }
+    uint32_t num_vram_bufs() const noexcept { return num_vram_bufs_; }
+    uint32_t experts_per_vbuf() const noexcept { return experts_per_vbuf_; }
+    uint8_t* vram_buf(uint32_t buf_idx) const noexcept {
+        return (num_vram_bufs_ > 0U) ? d_ping_pong_[buf_idx % num_vram_bufs_] : nullptr;
+    }
+    uint32_t num_ring_slots() const noexcept { return num_ring_slots_; }
+    uint8_t* ring_slot_host_ptr(uint32_t slot) const noexcept {
+        return (slot < num_ring_slots_) ? h_ring_slots_[slot] : nullptr;
+    }
 
     static DeviceExpertPtrs make_expert_ptrs(const void* dev_slot_base) noexcept;
 
@@ -321,22 +343,25 @@ private:
         uint64_t seq = 0;
         uint32_t buf_idx = 0;
         uint32_t count = 0;
-        std::array<const void*, kMaxExpertsPerPingPongBuf> host_slots{};
+        std::array<const void*, kMaxExpertsPerVbufCap> host_slots{};
     };
 
-    static constexpr uint32_t kNumCopyHelpers = 3;
+    static constexpr uint32_t kNumCopyHelpers = 4;
     void worker_loop() noexcept;
     void helper_loop(uint32_t helper_idx) noexcept;
 
-    std::array<uint8_t*, 2> d_ping_pong_{nullptr, nullptr};
+    std::array<uint8_t*, kMaxVramBufs> d_ping_pong_{};
     PinnedHostArena pinned_ring_;
     std::array<uint8_t*, kMaxRingSlots> h_ring_slots_{};
     std::array<hipEvent_t, kMaxRingSlots> ev_ring_done_{};
-    std::array<hipEvent_t, 2> ev_buf_ready_{nullptr, nullptr};
-    std::array<hipEvent_t, 2> ev_buf_consumed_{nullptr, nullptr};
+    std::array<hipEvent_t, kMaxVramBufs> ev_buf_ready_{};
+    std::array<hipEvent_t, kMaxVramBufs> ev_buf_consumed_{};
     hipStream_t stream_sdma_ = nullptr;
+    uint32_t num_vram_bufs_ = 0;
+    uint32_t experts_per_vbuf_ = kMaxExpertsPerPingPongBuf;
     uint32_t num_ring_slots_ = 0;
     uint32_t ring_cursor_ = 0;
+    bool direct_hugetlb_dma_ = false;
 
     std::thread worker_;
     std::array<std::thread, kNumCopyHelpers> helpers_{};
@@ -352,8 +377,8 @@ private:
     std::condition_variable cv_hlp_;
     bool stop_worker_ = false;
     uint64_t next_job_seq_ = 0;
-    std::array<uint64_t, 2> buf_pending_seq_{0, 0};
-    std::array<uint64_t, 2> buf_enqueued_seq_{0, 0};
+    std::array<uint64_t, kMaxVramBufs> buf_pending_seq_{};
+    std::array<uint64_t, kMaxVramBufs> buf_enqueued_seq_{};
     std::vector<PrefetchJob> queue_;
     std::atomic<uint64_t> sdma_wait_ns_{0};
 };
@@ -378,7 +403,28 @@ hipError_t moe_grouped_iu8_on_ptrs_gpu(const int8_t* d_x_qs,
                                        bool zero_output_first = true,
                                        int moe_arm_override = -1,
                                        Q8ScaleMode scale_mode = Q8ScaleMode::kRoundScaleFp16,
-                                       hipStream_t stream = nullptr) noexcept;
+                                       hipStream_t stream = nullptr,
+                                       uint32_t max_active_experts = kNumExperts) noexcept;
+
+// Once-per-layer parallel presort of all 256 experts (32-WG hist + 1-WG prefix + 32-WG scatter)
+hipError_t moe_presort_layer_gpu(const int32_t* d_topk_ids,
+                                 const float* d_topk_weights,
+                                 uint32_t n_tokens,
+                                 PrefillMoeWorkspace& ws,
+                                 hipStream_t stream = nullptr) noexcept;
+
+// Grouped iu8 WMMA MoE reusing presorted (d_sorted_tok_ids, d_sorted_weights, d_expert_counts, d_expert_offsets)
+hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
+                                            const float* d_x_d,
+                                            uint32_t n_tokens,
+                                            const DeviceExpertPtrs* d_slot_ptrs_256,
+                                            PrefillMoeWorkspace& ws,
+                                            float* d_moe_out_f32,
+                                            bool zero_output_first = false,
+                                            int moe_arm_override = -1,
+                                            Q8ScaleMode scale_mode = Q8ScaleMode::kRoundScaleFp16,
+                                            hipStream_t stream = nullptr,
+                                            uint32_t max_active_experts = kNumExperts) noexcept;
 
 hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     const float* d_x_f32,
@@ -399,5 +445,35 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     Q8ScaleMode q8_scale_mode = Q8ScaleMode::kRoundScaleFp16,
                                     Bf16OutRounding bf16_rounding = Bf16OutRounding::kMatchLlamaBf16Hpa,
                                     hipStream_t stream_compute = nullptr) noexcept;
+
+// Fast WMMA Prefill Hyper-Connections (M > 8 -> replaces decode GEMV hc_mix_fused_gpu for 14x speedup!).
+// `d_gate_scratch` must hold at least `n_tokens * 8192` floats (32 MiB @ 1024; borrows dead overlay slab!).
+// BF16 GEMM reusing pre-cast `ctx.tmp_x_bf16()` across multiple projections sharing the same input X.
+hipError_t gemm_bf16_prefill_precast_x_gpu(PrefillBf16Context& ctx,
+                                           const bf16_t* d_w_bf16,
+                                           uint32_t N,
+                                           uint32_t K,
+                                           uint32_t M,
+                                           float* d_out_f32,
+                                           Bf16GemmBackend backend = Bf16GemmBackend::kAutoBest,
+                                           Bf16OutRounding rounding = Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                           hipStream_t stream = nullptr) noexcept;
+
+hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
+                              const float* d_res_hc,
+                              uint32_t n_tokens,
+                              const HcMixWeightsGpu& weights,
+                              HcMixWorkspaceGpu& hc_ws,
+                              float* d_gate_scratch,
+                              float* d_out_mixed,
+                              float* d_out_inject,
+                              float eps = kRmsNormEps,
+                              Bf16GemmBackend bf16_backend = Bf16GemmBackend::kAutoBest,
+                              Bf16OutRounding bf16_rounding = Bf16OutRounding::kMatchLlamaBf16Hpa,
+                              Q8ScaleMode q8_scale_mode = Q8ScaleMode::kRoundScaleFp16,
+                              hipStream_t stream = nullptr,
+                              const float* d_combine_block_out = nullptr,
+                              const float* d_combine_inject = nullptr,
+                              float* d_res_hc_inout = nullptr) noexcept;
 
 }  // namespace xcal

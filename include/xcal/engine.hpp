@@ -15,6 +15,7 @@
 #include "xcal/gdn_ple_ops.hpp"
 #include "xcal/hip_ops.hpp"
 #include "xcal/pack_format.hpp"
+#include "xcal/prefill_pipeline.hpp"
 #include "xcal/qsa_ops.hpp"
 #include "xcal/state_manager.hpp"
 #include "xcal/tokenizer.hpp"
@@ -69,6 +70,14 @@ struct EngineConfig {
     std::size_t vram_safety_margin_bytes = 320ULL * 1024 * 1024;
     // Extra VRAM headroom reserved before sizing ExpertCache (e.g. 64 MiB for lean MtpDrafter).
     std::size_t extra_vram_reserve_bytes = 0;
+
+    // M6.2 Chunked Prefill Pipeline (chunk=1024, WY Chunk-64 GDN + Wave32 FA-2 QSA + iu8 WMMA MoE).
+    // Shares Engine's single bounded pinned DMA ring (0 B extra GTT vs owned_pinned_).
+    bool enable_prefill_pipeline = true;
+    uint32_t prefill_chunk_tokens = kPrefillChunkTokens;
+    uint32_t prefill_streamer_ring_slots = 3;  // 3 x 3.19 MiB = 9.56 MiB shared across Engine/ExpertCache/Prefill/PrefixCache
+    bool prefill_enable_phase_timing = false;
+    bool prefill_run_bf16_bakeoff = false;
 };
 
 // ============================================================================
@@ -234,6 +243,13 @@ public:
     // Read-only active GDN/PLE state views (for bitwise rollback zero-residue verification).
     const GdnLayerStateGpu& gdn_state_by_slot(uint32_t gdn_slot) const noexcept;
     const PleConvStateGpu& ple_state_view() const noexcept;
+
+    // M6.2 PrefillPipeline & shared bounded DMA ring accessors (zero-copy hooks for M6.2 / M7.1).
+    bool prefill_pipeline_enabled() const noexcept;
+    const PrefillTimingBreakdown& last_prefill_timing() const noexcept;
+    const float* prefill_gdn_rollback_slot1_by_slot(uint32_t gdn_slot) const noexcept;
+    void* shared_dma_ring_host_base() noexcept;
+    std::size_t shared_dma_ring_bytes() const noexcept;
 
 private:
     struct Impl;

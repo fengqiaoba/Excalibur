@@ -74,16 +74,20 @@ bool ExpertCache::init(const ExpertCacheConfig& cfg, std::string* err_out) {
         h_rebar_expert_to_slot_ = nullptr;
     }
 
-    if (!dma_staging_.init(kTrunkExpertStrideBytes + 256U, PinnedMode::kCachedDma)) {
-        release();
-        return set_err(err_out, "Failed to allocate 3.25 MiB pinned SDMA staging buffer");
+    if (cfg.external_dma_staging_host != nullptr) {
+        h_dma_staging_buf_ = static_cast<uint8_t*>(cfg.external_dma_staging_host);
+    } else {
+        if (!dma_staging_.init(kTrunkExpertStrideBytes + 256U, PinnedMode::kCachedDma)) {
+            release();
+            return set_err(err_out, "Failed to allocate 3.25 MiB pinned SDMA staging buffer");
+        }
+        void* h_stage = nullptr;
+        if (!dma_staging_.suballoc(kTrunkExpertStrideBytes, &h_stage, nullptr, kGpuSectorAlignBytes)) {
+            release();
+            return set_err(err_out, "Failed to suballoc pinned SDMA staging buffer");
+        }
+        h_dma_staging_buf_ = static_cast<uint8_t*>(h_stage);
     }
-    void* h_stage = nullptr;
-    if (!dma_staging_.suballoc(kTrunkExpertStrideBytes, &h_stage, nullptr, kGpuSectorAlignBytes)) {
-        release();
-        return set_err(err_out, "Failed to suballoc pinned SDMA staging buffer");
-    }
-    h_dma_staging_buf_ = static_cast<uint8_t*>(h_stage);
 
     if (hipStreamCreateWithFlags(&stream_sdma_, hipStreamNonBlocking) != hipSuccess) {
         release();

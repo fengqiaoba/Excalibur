@@ -264,7 +264,7 @@ bool StateManager::init(const StateManagerConfig& raw_cfg, std::string* err_out)
         } else {
             if (!host_huge_kv_.init(budget_.host_kv_backing_bytes + 4096U,
                                     /*strict_hugetlb=*/false,
-                                    /*prefault_pages=*/true)) {
+                                    /*prefault_pages=*/false)) {
                 release();
                 return set_err(err_out, "Failed to allocate host hugepage/THP KV backing pool");
             }

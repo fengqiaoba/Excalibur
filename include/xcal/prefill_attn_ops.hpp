@@ -120,6 +120,10 @@ struct GdnPrefillStateGpu {
     //   slot 1 = S_{T-1} (n_rs_seq+1 rollback slot for immediate M5.1 MTP speculative draft/verify!)
     //   slot s = S_{T-s} (for s < n_state_slots, n_state_slots in [1, kGdnMaxRollbackSlots])
     float* d_ssm_state_slots = nullptr;
+    // Optional non-contiguous slot-1 rollback buffer [32, 128, 128] F32. When non-null and
+    // n_state_slots == 2, slot 0 aliases Engine StateManager::gdn_state_s_by_slot(s) zero-copy
+    // in-place while slot 1 (S_{T-1}) is written directly here.
+    float* d_ssm_rollback_slot1 = nullptr;
     uint32_t n_state_slots = 2;                // Default n_rs_seq = 1 -> 2 slots (S_T & S_{T-1})
 
     // Chronological 6-slot conv history [6, 8192] F32 of qkv_mixed:
@@ -208,7 +212,9 @@ hipError_t gdn_prefill_chunk64_gpu(uint32_t pos_start,
                                    float* d_out_sublayer = nullptr,
                                    const GdnPrefillDebugOutGpu* dbg = nullptr,
                                    float eps = kRmsNormEps,
-                                   hipStream_t stream = nullptr) noexcept;
+                                   hipStream_t stream = nullptr,
+                                   const bf16_t* d_qkv_gate_bf16 = nullptr,
+                                   bf16_t* d_out_bf16_direct = nullptr) noexcept;
 
 // Exact T=1 step-by-step reference recurrence kernel over n_tokens (for Gate 2 T=4096 equivalence verification)
 hipError_t gdn_step_by_step_ref_gpu(uint32_t n_tokens,
@@ -246,7 +252,17 @@ struct QsaKvCacheGpu {
     int32_t* d_cell_pos_4d = nullptr;          // [max_ctx, 4] I32 (4D M-RoPE position per cached cell)
     uint32_t max_ctx = 0;
 
-    // Optional Tier-512K host spill hook (async D2H mirror or custom M7.1 callback)
+    // Optional ring capacity for d_idx_k_raw_f16 / d_cell_pos_4d (0 = linear [0..max_ctx);
+    // >0 = ring wrap `abs_pos % idx_raw_ring_capacity`, matching Engine kQsaIdxRawRingCap=2048).
+    uint32_t idx_raw_ring_capacity = 0;
+
+    // Optional Tier-512K host spill & cold-block backing (non-pinned THP/HugePage host RAM, 0 B GTT!)
+    fp16_t* h_k_host_kv = nullptr;             // Non-pinned host KV mirror [max_ctx, 2, 256] FP16
+    fp16_t* h_v_host_kv = nullptr;             // Non-pinned host KV mirror [max_ctx, 2, 256] FP16
+    uint8_t* h_spill_bounce_pinned = nullptr;  // Borrowed shared pinned bounce buffer (0 B extra GTT)
+    std::size_t spill_bounce_bytes = 0;
+
+    // Legacy optional Tier-512K host spill hook (async D2H pinned mirror or custom M7.1 callback)
     fp16_t* h_k_spill_pinned = nullptr;        // Optional host pinned mirror [max_host_ctx, 2, 256]
     fp16_t* h_v_spill_pinned = nullptr;        // Optional host pinned mirror [max_host_ctx, 2, 256]
     uint32_t vram_ring_capacity = 0;           // 0 = linear [0..max_ctx); >0 = ring wrap + host spill
@@ -281,8 +297,9 @@ struct QsaPrefillWorkspaceGpu {
     fp16_t* d_q_scaled_f16 = nullptr;          // [max_chunk * 16 * 256] (pre-scaled by 1/16 = 0.0625f)
     float* d_gate_f32 = nullptr;               // [max_chunk * 4096]
     fp16_t* d_idx_q_f16 = nullptr;             // [max_chunk * 4 * 128]
-    float* d_idx_scores = nullptr;             // [max_chunk * max_pools_padded]
+    float* d_idx_scores = nullptr;             // [idx_score_tile_q * max_pools_padded]
     int32_t* d_top512_pools = nullptr;         // [max_chunk * 512] (sorted ascending pool indices per query)
+    int32_t* d_pool_to_cold_slot = nullptr;    // [max_pools_padded] Tier-512K >32K cold-block slot map
 
     uint32_t max_chunk_tokens = 0;
     uint32_t max_pools_padded = 0;
@@ -294,14 +311,16 @@ struct QsaPrefillWorkspaceGpu {
         return (p1 < 64U) ? 64U : static_cast<uint32_t>(align_up(p1, 64U));
     }
 
-    static constexpr uint32_t score_tile_q_for(uint32_t max_chunk) noexcept {
-        return (max_chunk < kQsaIdxScoreTileQ) ? max_chunk : kQsaIdxScoreTileQ;
+    static constexpr uint32_t score_tile_q_for(uint32_t max_chunk,
+                                               uint32_t max_ctx = 0U) noexcept {
+        const uint32_t cap = (max_ctx > 0U && max_ctx <= 65536U) ? 120U : kQsaIdxScoreTileQ;
+        return (max_chunk < cap) ? max_chunk : cap;
     }
 
     static constexpr std::size_t required_bytes(uint32_t max_chunk,
                                                 uint32_t max_ctx) noexcept {
         const std::size_t c = max_chunk;
-        const std::size_t qt = score_tile_q_for(max_chunk);
+        const std::size_t qt = score_tile_q_for(max_chunk, max_ctx);
         const std::size_t mp = pad_pools(max_ctx);
         return align_up(c * kAttnQGateWidth * sizeof(float), 128) +
                align_up(c * kAttnKVWidth * sizeof(float), 128) +
@@ -312,7 +331,8 @@ struct QsaPrefillWorkspaceGpu {
                align_up(c * kAttnOutWidth * sizeof(float), 128) +
                align_up(c * (kIndexerHeadsQ * kIndexerDim) * sizeof(fp16_t), 128) +
                align_up(qt * mp * sizeof(float), 128) +
-               align_up(c * kIndexerTopKBlocks * sizeof(int32_t), 128);
+               align_up(c * kIndexerTopKBlocks * sizeof(int32_t), 128) +
+               align_up(mp * sizeof(int32_t), 128);
     }
 
     bool bind(void* dev_buf,
@@ -359,6 +379,8 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                const QsaPrefillDebugOutGpu* dbg = nullptr,
                                QsaFa2AccumMode accum_mode = QsaFa2AccumMode::kLlamaCppF16Vkq,
                                float eps = kRmsNormEps,
-                               hipStream_t stream = nullptr) noexcept;
+                               hipStream_t stream = nullptr,
+                               bf16_t* d_out_bf16_direct = nullptr,
+                               const bf16_t* d_q_gate_bf16 = nullptr) noexcept;
 
 }  // namespace xcal

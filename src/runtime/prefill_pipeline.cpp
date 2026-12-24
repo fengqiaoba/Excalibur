@@ -35,6 +35,11 @@ const PackTensorDesc* require_tensor(const PackLoader& pack,
     const PackTensorDesc* td = pack.find_tensor(name);
     if (td == nullptr) {
         set_err(err_out, "Missing tensor in .xcal pack: " + name);
+        return nullptr;
+    }
+    if (static_cast<PackFileKind>(td->file_kind) != PackFileKind::kDenseGpu) {
+        set_err(err_out, "Tensor is not in dense_gpu.xcal: " + name);
+        return nullptr;
     }
     return td;
 }
@@ -258,11 +263,13 @@ uint32_t recommend_prefill_chunk_tokens(uint32_t max_ctx,
 bool PrefillScratchLayout::bind_vram(void* dev_buf,
                                      std::size_t buf_bytes,
                                      uint32_t max_chunk,
-                                     uint32_t max_ctx_len) noexcept {
+                                     uint32_t max_ctx_len,
+                                     uint32_t max_macro) noexcept {
     if (dev_buf == nullptr || max_chunk == 0U || max_ctx_len == 0U) {
         return false;
     }
-    const std::size_t need = required_vram_bytes(max_chunk, max_ctx_len);
+    const uint32_t eff_macro = (max_macro > max_chunk) ? max_macro : max_chunk;
+    const std::size_t need = required_vram_bytes(max_chunk, max_ctx_len, eff_macro);
     if (buf_bytes < need) {
         return false;
     }
@@ -297,8 +304,9 @@ bool PrefillScratchLayout::bind_vram(void* dev_buf,
     }
 
     // Mutually exclusive sublayer workspaces overlaid on one aligned slab
-    const std::size_t ov_bytes = overlay_bytes(max_chunk, max_ctx_len);
+    const std::size_t ov_bytes = overlay_bytes(max_chunk, max_ctx_len, eff_macro);
     void* ov_buf = take(ov_bytes);
+    d_hc_gate_scratch = static_cast<float*>(ov_buf);
     if (!ple_ws.bind(ov_buf, ov_bytes, max_chunk) ||
         !gdn_ws.bind(ov_buf, ov_bytes, max_chunk) ||
         !qsa_ws.bind(ov_buf, ov_bytes, max_chunk, max_ctx_len) ||
@@ -306,7 +314,53 @@ bool PrefillScratchLayout::bind_vram(void* dev_buf,
         return false;
     }
 
+    if (eff_macro > max_chunk) {
+        const std::size_t m = eff_macro;
+        d_res_hc_macro = static_cast<float*>(take(m * kHcTotalWidth * sizeof(float)));
+        d_ple_embd_macro = static_cast<float*>(take(m * kPleTotalDim * sizeof(float)));
+        d_hc_inject_macro = static_cast<float*>(take(m * kHcStreams * sizeof(float)));
+        d_ffn_out_macro = static_cast<float*>(take(m * kHiddenDim * sizeof(float)));
+        d_x_qs_macro = static_cast<int8_t*>(take(m * kHiddenDim * sizeof(int8_t)));
+        d_x_d_macro = static_cast<float*>(take(m * (kHiddenDim / kQ8BlockSize) * sizeof(float)));
+        d_topk_ids_macro = static_cast<int32_t*>(take(m * kNumExpertsUsed * sizeof(int32_t)));
+        d_topk_w_macro = static_cast<float*>(take(m * kNumExpertsUsed * sizeof(float)));
+        d_hot_layer_ptrs = static_cast<DeviceExpertPtrs*>(
+            take(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts * sizeof(DeviceExpertPtrs)));
+        d_cold_batch_ptrs = static_cast<DeviceExpertPtrs*>(
+            take(static_cast<std::size_t>(kMaxTotalColdBatches) * kNumExperts * sizeof(DeviceExpertPtrs)));
+
+        // Bind lightweight macro_moe_ws sort/tile buffers directly onto ov_buf (0 B extra VRAM!)
+        auto* mp = static_cast<uint8_t*>(ov_buf);
+        auto mtake = [&](std::size_t bytes) -> void* {
+            void* out = mp;
+            mp += align_up(bytes, 128);
+            return out;
+        };
+        const std::size_t pairs = m * kNumExpertsUsed;
+        const std::size_t tiles = kNumExperts + (pairs + 15U) / 16U;
+        macro_moe_ws = PrefillMoeWorkspace{};
+        macro_moe_ws.d_x_qs = d_x_qs_macro;
+        macro_moe_ws.d_x_d = d_x_d_macro;
+        macro_moe_ws.d_topk_ids = d_topk_ids_macro;
+        macro_moe_ws.d_topk_w = d_topk_w_macro;
+        macro_moe_ws.d_h_sorted_qs = static_cast<int8_t*>(mtake(pairs * kExpertFfnDim));
+        macro_moe_ws.d_h_sorted_d = static_cast<float*>(mtake(pairs * (kExpertFfnDim / kQ8BlockSize) * sizeof(float)));
+        macro_moe_ws.d_sorted_tok_ids = static_cast<uint32_t*>(mtake(pairs * sizeof(uint32_t)));
+        macro_moe_ws.d_sorted_weights = static_cast<float*>(mtake(pairs * sizeof(float)));
+        macro_moe_ws.d_work_tiles = static_cast<MoeWorkTile*>(mtake(tiles * sizeof(MoeWorkTile)));
+        macro_moe_ws.d_num_work_tiles = static_cast<uint32_t*>(mtake(128U));
+        macro_moe_ws.d_expert_counts = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
+        macro_moe_ws.d_expert_offsets = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
+        macro_moe_ws.d_expert_cursors = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
+        macro_moe_ws.max_tokens = eff_macro;
+        macro_moe_ws.max_work_tiles = static_cast<uint32_t>(tiles);
+    } else {
+        d_res_hc_macro = d_res_hc;
+        macro_moe_ws = moe_ws;
+    }
+
     max_chunk_tokens = max_chunk;
+    max_macro_tokens = eff_macro;
     max_ctx = max_ctx_len;
     return true;
 }
@@ -320,32 +374,54 @@ PrefillPipeline::~PrefillPipeline() {
 }
 
 bool PrefillPipeline::init_common(VramArena& vram_arena,
-                                  PinnedHostArena& pinned_arena,
+                                  PinnedHostArena* opt_pinned_arena,
                                   std::string* err_out) {
     if (cfg_.max_chunk_tokens == 0U || cfg_.max_ctx == 0U) {
         return set_err(err_out, "PrefillPipeline: max_chunk_tokens and max_ctx must be > 0");
     }
+    uint8_t* ext_ring_base = cfg_.external_streamer_pinned_base;
+    std::size_t ext_ring_bytes = cfg_.external_streamer_pinned_bytes;
+    if (ext_ring_base == nullptr && cfg_.external_streamer_pinned_arena != nullptr) {
+        ext_ring_base = static_cast<uint8_t*>(cfg_.external_streamer_pinned_arena->host_base());
+        ext_ring_bytes = cfg_.external_streamer_pinned_arena->capacity();
+    }
 
+    const uint32_t eff_macro =
+        (cfg_.max_macro_tokens > cfg_.max_chunk_tokens) ? cfg_.max_macro_tokens : cfg_.max_chunk_tokens;
     const std::size_t scratch_bytes =
-        PrefillScratchLayout::required_vram_bytes(cfg_.max_chunk_tokens, cfg_.max_ctx);
+        PrefillScratchLayout::required_vram_bytes(cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro);
     void* d_scratch = vram_arena.suballoc(scratch_bytes, 128);
     if (d_scratch == nullptr ||
-        !scratch_.bind_vram(d_scratch, scratch_bytes, cfg_.max_chunk_tokens, cfg_.max_ctx)) {
+        !scratch_.bind_vram(d_scratch, scratch_bytes, cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro)) {
         return set_err(err_out, "PrefillPipeline: failed to bind VRAM scratch layout");
     }
 
     const std::size_t c = cfg_.max_chunk_tokens;
-    void* p_tok = nullptr;
-    void* p_ple = nullptr;
-    void* p_logits = nullptr;
-    if (!pinned_arena.suballoc(c * kHiddenDim * sizeof(float), &p_tok, nullptr, 128) ||
-        !pinned_arena.suballoc(c * kPleTotalDim * sizeof(float), &p_ple, nullptr, 128) ||
-        !pinned_arena.suballoc(kVocabSize * sizeof(float), &p_logits, nullptr, 128)) {
-        return set_err(err_out, "PrefillPipeline: failed to suballoc pinned host buffers");
+    if (cfg_.use_pinned_io_staging) {
+        if (opt_pinned_arena == nullptr) {
+            return set_err(err_out,
+                           "PrefillPipeline: use_pinned_io_staging=true requires a PinnedHostArena");
+        }
+        void* p_tok = nullptr;
+        void* p_ple = nullptr;
+        void* p_logits = nullptr;
+        if (!opt_pinned_arena->suballoc(c * kHiddenDim * sizeof(float), &p_tok, nullptr, 128) ||
+            !opt_pinned_arena->suballoc(c * kPleTotalDim * sizeof(float), &p_ple, nullptr, 128) ||
+            !opt_pinned_arena->suballoc(kVocabSize * sizeof(float), &p_logits, nullptr, 128)) {
+            return set_err(err_out, "PrefillPipeline: failed to suballoc pinned host buffers");
+        }
+        h_tok_embd_ = static_cast<float*>(p_tok);
+        h_ple_embd_ = static_cast<float*>(p_ple);
+        h_last_logits_ = static_cast<float*>(p_logits);
+    } else {
+        // Pageable host RAM staging: 0.00 MiB GTT delta (eliminates 17.01 MiB owned_pinned_).
+        h_tok_embd_buf_.assign(c * kHiddenDim, 0.0f);
+        h_ple_embd_buf_.assign(c * kPleTotalDim, 0.0f);
+        h_last_logits_buf_.assign(kVocabSize, 0.0f);
+        h_tok_embd_ = h_tok_embd_buf_.data();
+        h_ple_embd_ = h_ple_embd_buf_.data();
+        h_last_logits_ = h_last_logits_buf_.data();
     }
-    h_tok_embd_ = static_cast<float*>(p_tok);
-    h_ple_embd_ = static_cast<float*>(p_ple);
-    h_last_logits_ = static_cast<float*>(p_logits);
 
     if (!bf16_ctx_.init(vram_arena, cfg_.max_chunk_tokens)) {
         return set_err(err_out, "PrefillPipeline: PrefillBf16Context::init failed");
@@ -353,7 +429,17 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
     if (cfg_.run_bf16_bakeoff_on_init && !bf16_ctx_.run_qwen4_bakeoff(vram_arena, nullptr)) {
         return set_err(err_out, "PrefillPipeline: PrefillBf16Context::run_qwen4_bakeoff failed");
     }
-    if (!moe_streamer_.init(vram_arena, cfg_.streamer_ring_slots)) {
+    const uint32_t n_vbufs =
+        (cfg_.streamer_vram_bufs >= 2U && cfg_.streamer_vram_bufs <= PrefillMoeStreamer::kMaxVramBufs)
+            ? cfg_.streamer_vram_bufs
+            : 2U;
+    const uint32_t exp_per_b =
+        (cfg_.streamer_experts_per_vbuf > 0U &&
+         cfg_.streamer_experts_per_vbuf <= PrefillMoeStreamer::kMaxExpertsPerVbufCap)
+            ? cfg_.streamer_experts_per_vbuf
+            : kMaxExpertsPerPingPongBuf;
+    if (!moe_streamer_.init(vram_arena, cfg_.streamer_ring_slots, ext_ring_base, ext_ring_bytes,
+                            n_vbufs, cfg_.use_direct_hugetlb_dma, exp_per_b)) {
         return set_err(err_out, "PrefillPipeline: PrefillMoeStreamer::init failed");
     }
 
@@ -378,7 +464,24 @@ bool PrefillPipeline::init_with_arenas(VramArena& vram_arena,
                                        std::string* err_out) {
     release();
     cfg_ = cfg;
-    if (!init_common(vram_arena, pinned_arena, err_out)) {
+    if (!init_common(vram_arena, cfg_.use_pinned_io_staging ? &pinned_arena : nullptr, err_out)) {
+        release();
+        return false;
+    }
+    return true;
+}
+
+bool PrefillPipeline::init_with_vram_arena(VramArena& vram_arena,
+                                           const PrefillPipelineConfig& cfg,
+                                           std::string* err_out) {
+    release();
+    if (cfg.use_pinned_io_staging) {
+        return set_err(err_out,
+                       "PrefillPipeline::init_with_vram_arena: use_pinned_io_staging=true "
+                       "requires init_with_arenas() or init()");
+    }
+    cfg_ = cfg;
+    if (!init_common(vram_arena, nullptr, err_out)) {
         release();
         return false;
     }
@@ -389,17 +492,21 @@ bool PrefillPipeline::init(const PrefillPipelineConfig& cfg, std::string* err_ou
     release();
     cfg_ = cfg;
     const std::size_t vram_bytes = total_required_vram_bytes(cfg_);
-    const std::size_t pinned_bytes =
-        PrefillScratchLayout::required_pinned_bytes(cfg_.max_chunk_tokens) + 65536ULL;
 
     if (!owned_vram_.init(vram_bytes, VramAllocMode::kDeviceFast, cfg_.vram_safety_margin_bytes)) {
         return set_err(err_out, "PrefillPipeline: VramArena::init failed");
     }
-    if (!owned_pinned_.init(pinned_bytes, PinnedMode::kCachedDma)) {
-        release();
-        return set_err(err_out, "PrefillPipeline: PinnedHostArena::init failed");
+    PinnedHostArena* opt_pinned = nullptr;
+    if (cfg_.use_pinned_io_staging) {
+        const std::size_t pinned_bytes =
+            PrefillScratchLayout::required_pinned_bytes(cfg_.max_chunk_tokens) + 65536ULL;
+        if (!owned_pinned_.init(pinned_bytes, PinnedMode::kCachedDma)) {
+            release();
+            return set_err(err_out, "PrefillPipeline: PinnedHostArena::init failed");
+        }
+        opt_pinned = &owned_pinned_;
     }
-    if (!init_common(owned_vram_, owned_pinned_, err_out)) {
+    if (!init_common(owned_vram_, opt_pinned, err_out)) {
         release();
         return false;
     }
@@ -424,6 +531,9 @@ void PrefillPipeline::release() noexcept {
     bf16_ctx_.release();
     owned_pinned_.release();
     owned_vram_.release();
+    std::vector<float>().swap(h_tok_embd_buf_);
+    std::vector<float>().swap(h_ple_embd_buf_);
+    std::vector<float>().swap(h_last_logits_buf_);
     scratch_ = PrefillScratchLayout{};
     h_tok_embd_ = nullptr;
     h_ple_embd_ = nullptr;
@@ -532,7 +642,7 @@ void PrefillPipeline::refresh_expert_ptr_cache(const PrefillEngineViews& views) 
 // Single-Chunk & Full-Sequence 40-Layer Execution
 // ============================================================================
 
-bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
+bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
                                            const int32_t* h_chunk_tokens,
                                            uint32_t pos_start,
                                            uint32_t n_tokens,
@@ -575,14 +685,61 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
     const auto embd_t1 = std::chrono::steady_clock::now();
     tm.embd_ple_ms += std::chrono::duration<double, std::milli>(embd_t1 - embd_t0).count();
 
+    uint8_t* h_bounce = (cfg_.external_io_bounce_base != nullptr && cfg_.external_io_bounce_bytes > 0U)
+                            ? cfg_.external_io_bounce_base
+                            : moe_streamer_.ring_slot_host_ptr(0U);
+    const std::size_t bounce_cap = (cfg_.external_io_bounce_base != nullptr && cfg_.external_io_bounce_bytes > 0U)
+                                       ? cfg_.external_io_bounce_bytes
+                                       : ((h_bounce != nullptr) ? kTrunkExpertStrideBytes : 0U);
+
+    auto bounced_h2d = [&](void* d_dst, const void* h_src, std::size_t nbytes, const char* label) -> bool {
+        if (nbytes == 0U) return true;
+        if (cfg_.use_pinned_io_staging || bounce_cap == 0U) {
+            return check_hip_err(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, stream),
+                                 label, err_out);
+        }
+        std::size_t off = 0U;
+        auto* dst_b = static_cast<uint8_t*>(d_dst);
+        const auto* src_b = static_cast<const uint8_t*>(h_src);
+        while (off < nbytes) {
+            const std::size_t step = std::min(bounce_cap, nbytes - off);
+            std::memcpy(h_bounce, src_b + off, step);
+            if (!check_hip_err(hipMemcpyAsync(dst_b + off, h_bounce, step, hipMemcpyHostToDevice, stream),
+                               label, err_out) ||
+                !check_hip_err(hipStreamSynchronize(stream), label, err_out)) {
+                return false;
+            }
+            off += step;
+        }
+        return true;
+    };
+
+    auto bounced_d2h = [&](void* h_dst, const void* d_src, std::size_t nbytes, const char* label) -> bool {
+        if (nbytes == 0U) return true;
+        if (cfg_.use_pinned_io_staging || bounce_cap == 0U) {
+            return check_hip_err(hipMemcpyAsync(h_dst, d_src, nbytes, hipMemcpyDeviceToHost, stream),
+                                 label, err_out);
+        }
+        std::size_t off = 0U;
+        auto* dst_b = static_cast<uint8_t*>(h_dst);
+        const auto* src_b = static_cast<const uint8_t*>(d_src);
+        while (off < nbytes) {
+            const std::size_t step = std::min(bounce_cap, nbytes - off);
+            if (!check_hip_err(hipMemcpyAsync(h_bounce, src_b + off, step, hipMemcpyDeviceToHost, stream),
+                               label, err_out) ||
+                !check_hip_err(hipStreamSynchronize(stream), label, err_out)) {
+                return false;
+            }
+            std::memcpy(dst_b + off, h_bounce, step);
+            off += step;
+        }
+        return true;
+    };
+
     const std::size_t tok_bytes = static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float);
     const std::size_t ple_bytes = static_cast<std::size_t>(n_tokens) * kPleTotalDim * sizeof(float);
-    if (!check_hip_err(hipMemcpyAsync(scratch_.d_tok_embd, h_tok_embd_, tok_bytes,
-                                      hipMemcpyHostToDevice, stream),
-                       "hipMemcpyAsync(tok_embd)", err_out) ||
-        !check_hip_err(hipMemcpyAsync(scratch_.d_ple_embd, h_ple_embd_, ple_bytes,
-                                      hipMemcpyHostToDevice, stream),
-                       "hipMemcpyAsync(ple_embd)", err_out)) {
+    if (!bounced_h2d(scratch_.d_tok_embd, h_tok_embd_, tok_bytes, "hipMemcpyAsync(tok_embd)") ||
+        !bounced_h2d(scratch_.d_ple_embd, h_ple_embd_, ple_bytes, "hipMemcpyAsync(ple_embd)")) {
         return false;
     }
 
@@ -655,18 +812,22 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
             }
         }
 
-        // 2b. Pre-attention Hyper-Connection mix
+        // 2b. Pre-attention Hyper-Connection mix (WMMA GEMM when n_tokens > 8 -> 14x faster!)
         if (!check_hip_err(run_phase_begin(1, stream), "hc_phase_begin", err_out) ||
-            !check_hip_err(hc_mix_fused_gpu(scratch_.d_res_hc,
-                                            n_tokens,
-                                            lw.hc_attn,
-                                            scratch_.hc_ws,
-                                            scratch_.d_hc_mixed,
-                                            scratch_.d_hc_inject,
-                                            eps,
-                                            cfg_.hc_precision,
-                                            stream),
-                           "hc_mix_fused(attn)", err_out) ||
+            !check_hip_err(hc_mix_prefill_gpu(bf16_ctx_,
+                                              scratch_.d_res_hc,
+                                              n_tokens,
+                                              lw.hc_attn,
+                                              scratch_.hc_ws,
+                                              scratch_.d_hc_gate_scratch,
+                                              scratch_.d_hc_mixed,
+                                              scratch_.d_hc_inject,
+                                              eps,
+                                              cfg_.bf16_backend,
+                                              cfg_.bf16_rounding,
+                                              cfg_.q8_scale_mode,
+                                              stream),
+                           "hc_mix_prefill(attn)", err_out) ||
             !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_phase_end", err_out)) {
             return false;
         }
@@ -726,7 +887,7 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
                                "gdn_prefill_chunk64_gpu", err_out)) {
                 return false;
             }
-            if (cfg_.use_m61_dual_track_bf16_proj) {
+                        if (cfg_.use_m61_dual_track_bf16_proj) {
                 if (!check_hip_err(gemm_bf16_prefill_gpu(bf16_ctx_,
                                                          lw.gdn.w_ssm_out_bf16,
                                                          kHiddenDim, kGdnInnerWidth,
@@ -743,6 +904,10 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
         } else {
             const int32_t slot = qsa_slot_index(il);
             QsaKvCacheGpu kv_local = views.qsa_kv[slot];
+            if (kv_local.h_spill_bounce_pinned == nullptr && h_bounce != nullptr) {
+                kv_local.h_spill_bounce_pinned = h_bounce;
+                kv_local.spill_bounce_bytes = bounce_cap;
+            }
             const bool need_sparse = (pos_end > kQsaDenseThresholdLen);
 
             if (!check_hip_err(run_phase_begin(3, stream), "qsa_phase_begin", err_out)) return false;
@@ -838,16 +1003,20 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
                                           scratch_.d_res_hc,
                                           stream),
                            "hc_combine(attn)", err_out) ||
-            !check_hip_err(hc_mix_fused_gpu(scratch_.d_res_hc,
-                                            n_tokens,
-                                            lw.hc_ffn,
-                                            scratch_.hc_ws,
-                                            scratch_.d_hc_mixed,
-                                            scratch_.d_hc_inject,
-                                            eps,
-                                            cfg_.hc_precision,
-                                            stream),
-                           "hc_mix_fused(ffn)", err_out) ||
+            !check_hip_err(hc_mix_prefill_gpu(bf16_ctx_,
+                                              scratch_.d_res_hc,
+                                              n_tokens,
+                                              lw.hc_ffn,
+                                              scratch_.hc_ws,
+                                              scratch_.d_hc_gate_scratch,
+                                              scratch_.d_hc_mixed,
+                                              scratch_.d_hc_inject,
+                                              eps,
+                                              cfg_.bf16_backend,
+                                              cfg_.bf16_rounding,
+                                              cfg_.q8_scale_mode,
+                                              stream),
+                           "hc_mix_prefill(ffn)", err_out) ||
             !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_ffn_end", err_out)) {
             return false;
         }
@@ -898,8 +1067,7 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
     }
 
     // Advance host-side PLE N-gram predecessor tokens for the next chunk / Decode handoff
-    ple_advance_token_history(const_cast<PlePrefillStateGpu&>(views.ple_state),
-                              h_chunk_tokens, n_tokens);
+    ple_advance_token_history(views.ple_state, h_chunk_tokens, n_tokens);
 
     // 3. Optional all-token h_nextn export for MtpDrafter::prefill_kv
     const std::size_t nextn_elems = static_cast<std::size_t>(n_tokens) * kHcTotalWidth;
@@ -914,12 +1082,10 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
         }
     }
     if (opts.h_all_nextn_out != nullptr) {
-        if (!check_hip_err(hipMemcpyAsync(opts.h_all_nextn_out,
-                                          scratch_.d_res_hc,
-                                          nextn_elems * sizeof(float),
-                                          hipMemcpyDeviceToHost,
-                                          stream),
-                           "hipMemcpyAsync(h_all_nextn_out)", err_out)) {
+        if (!bounced_d2h(opts.h_all_nextn_out,
+                         scratch_.d_res_hc,
+                         nextn_elems * sizeof(float),
+                         "hipMemcpyAsync(h_all_nextn_out)")) {
             return false;
         }
     }
@@ -927,6 +1093,8 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
     PrefillResult res{};
     res.end_pos = pos_end;
     res.d_last_res_hc = scratch_.d_res_hc + static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth;
+    res.ple_prev_tok_minus2 = views.ple_state.prev_tok_minus2;
+    res.ple_prev_tok_minus1 = views.ple_state.prev_tok_minus1;
 
     // 4. Final-chunk, final-token-only output_hc + output_lm_head [1, 248320] FP32
     if (is_final_chunk && (opts.compute_last_logits || opts.compute_last_argmax)) {
@@ -968,12 +1136,10 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
         }
         if (opts.h_last_logits_out != nullptr || opts.compute_last_argmax) {
             float* dst = opts.h_last_logits_out ? opts.h_last_logits_out : h_last_logits_;
-            if (!check_hip_err(hipMemcpyAsync(dst,
-                                              scratch_.d_last_logits,
-                                              kVocabSize * sizeof(float),
-                                              hipMemcpyDeviceToHost,
-                                              stream),
-                               "hipMemcpyAsync(h_last_logits)", err_out)) {
+            if (!bounced_d2h(dst,
+                             scratch_.d_last_logits,
+                             kVocabSize * sizeof(float),
+                             "hipMemcpyAsync(h_last_logits)")) {
                 return false;
             }
         }
@@ -982,6 +1148,7 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
         }
         res.has_last_logits = true;
         res.d_last_logits = scratch_.d_last_logits;
+        res.d_last_norm = scratch_.d_last_norm;
     }
 
     if (!check_hip_err(hipStreamSynchronize(stream), "hipStreamSynchronize(prefill_chunk)", err_out)) {
@@ -1006,7 +1173,665 @@ bool PrefillPipeline::prefill_single_chunk(const PrefillEngineViews& views,
     return true;
 }
 
-bool PrefillPipeline::prefill_sequence(const PrefillEngineViews& views,
+bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
+                                          const int32_t* h_macro_tokens,
+                                          uint32_t pos_start,
+                                          uint32_t n_tokens,
+                                          bool is_final_macro,
+                                          const PrefillRequestOptions& opts,
+                                          PrefillResult* out_result,
+                                          std::string* err_out) {
+    const uint32_t pos_end = pos_start + n_tokens;
+    if (!validate_views(views, pos_end, err_out)) {
+        return false;
+    }
+
+    const auto wall_t0 = std::chrono::steady_clock::now();
+    const hipStream_t stream = views.stream_compute;
+    const uint32_t cmax = cfg_.max_chunk_tokens;
+    const float eps = cfg_.rms_norm_eps;
+    PrefillTimingBreakdown tm{};
+    tm.total_tokens = n_tokens;
+    tm.num_chunks = (n_tokens + cmax - 1U) / cmax;
+
+    refresh_expert_ptr_cache(views);
+
+    uint8_t* h_bounce = (cfg_.external_io_bounce_base != nullptr && cfg_.external_io_bounce_bytes > 0U)
+                            ? cfg_.external_io_bounce_base
+                            : moe_streamer_.ring_slot_host_ptr(0U);
+    const std::size_t bounce_cap = (cfg_.external_io_bounce_base != nullptr && cfg_.external_io_bounce_bytes > 0U)
+                                       ? cfg_.external_io_bounce_bytes
+                                       : ((h_bounce != nullptr) ? kTrunkExpertStrideBytes : 0U);
+
+    auto bounced_h2d = [&](void* d_dst, const void* h_src, std::size_t nbytes, const char* label) -> bool {
+        if (nbytes == 0U) return true;
+        if (bounce_cap == 0U) {
+            return check_hip_err(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, stream),
+                                 label, err_out);
+        }
+        std::size_t off = 0U;
+        auto* dst_b = static_cast<uint8_t*>(d_dst);
+        const auto* src_b = static_cast<const uint8_t*>(h_src);
+        while (off < nbytes) {
+            const std::size_t step = std::min(bounce_cap, nbytes - off);
+            std::memcpy(h_bounce, src_b + off, step);
+            if (!check_hip_err(hipMemcpyAsync(dst_b + off, h_bounce, step, hipMemcpyHostToDevice, stream),
+                               label, err_out) ||
+                !check_hip_err(hipStreamSynchronize(stream), label, err_out)) {
+                return false;
+            }
+            off += step;
+        }
+        return true;
+    };
+
+    auto bounced_d2h = [&](void* h_dst, const void* d_src, std::size_t nbytes, const char* label) -> bool {
+        if (nbytes == 0U) return true;
+        if (bounce_cap == 0U) {
+            return check_hip_err(hipMemcpyAsync(h_dst, d_src, nbytes, hipMemcpyDeviceToHost, stream),
+                                 label, err_out);
+        }
+        std::size_t off = 0U;
+        auto* dst_b = static_cast<uint8_t*>(h_dst);
+        const auto* src_b = static_cast<const uint8_t*>(d_src);
+        while (off < nbytes) {
+            const std::size_t step = std::min(bounce_cap, nbytes - off);
+            if (!check_hip_err(hipMemcpyAsync(h_bounce, src_b + off, step, hipMemcpyDeviceToHost, stream),
+                               label, err_out) ||
+                !check_hip_err(hipStreamSynchronize(stream), label, err_out)) {
+                return false;
+            }
+            std::memcpy(dst_b + off, h_bounce, step);
+            off += step;
+        }
+        return true;
+    };
+
+    // 1. Host token embedding + blk.1 PLE N-gram lookup across all micro-chunks -> VRAM macro slabs
+    const auto embd_t0 = std::chrono::steady_clock::now();
+    PlePrefillStateGpu ple_hist_cursor = views.ple_state;
+    for (uint32_t off = 0U; off < n_tokens; off += cmax) {
+        const uint32_t cn = std::min<uint32_t>(cmax, n_tokens - off);
+        if (!views.host_embd->lookup_token_embd(h_macro_tokens + off, cn, h_tok_embd_, views.cpu_pool) ||
+            !views.host_embd->lookup_ple_sync(h_macro_tokens + off, cn,
+                                              ple_hist_cursor.prev_tok_minus2,
+                                              ple_hist_cursor.prev_tok_minus1,
+                                              h_ple_embd_, views.cpu_pool)) {
+            return set_err(err_out, "PrefillPipeline::prefill_macro_batch: host embd/PLE lookup failed");
+        }
+        ple_advance_token_history(ple_hist_cursor, h_macro_tokens + off, cn);
+
+        const std::size_t tb = static_cast<std::size_t>(cn) * kHiddenDim * sizeof(float);
+        const std::size_t pb = static_cast<std::size_t>(cn) * kPleTotalDim * sizeof(float);
+        if (!bounced_h2d(scratch_.d_tok_embd, h_tok_embd_, tb, "macro_h2d(tok_embd)") ||
+            !bounced_h2d(scratch_.d_ple_embd_macro + static_cast<std::size_t>(off) * kPleTotalDim,
+                         h_ple_embd_, pb, "macro_h2d(ple_embd)")) {
+            return false;
+        }
+        float* d_res_dst = scratch_.d_res_hc_macro + static_cast<std::size_t>(off) * kHcTotalWidth;
+        for (uint32_t s = 0; s < kHcStreams; ++s) {
+            if (!check_hip_err(hipMemcpy2DAsync(d_res_dst + static_cast<std::size_t>(s) * kHiddenDim,
+                                                kHcTotalWidth * sizeof(float),
+                                                scratch_.d_tok_embd,
+                                                kHiddenDim * sizeof(float),
+                                                kHiddenDim * sizeof(float),
+                                                cn,
+                                                hipMemcpyDeviceToDevice, stream),
+                               "macro_hc_init", err_out)) {
+                return false;
+            }
+        }
+    }
+    const auto embd_t1 = std::chrono::steady_clock::now();
+    tm.embd_ple_ms += std::chrono::duration<double, std::milli>(embd_t1 - embd_t0).count();
+
+    // 2. Pre-build deterministic 40-layer cold-expert streaming schedule & upload pointer tables ONCE
+    struct ColdBatchPlan {
+        uint32_t slot = 0;
+        uint32_t count = 0;
+        std::array<uint32_t, PrefillMoeStreamer::kMaxExpertsPerVbufCap> eids{};
+        std::array<const void*, PrefillMoeStreamer::kMaxExpertsPerVbufCap> h_slots{};
+    };
+    const uint32_t batch_cap = moe_streamer_.experts_per_vbuf();
+    std::vector<DeviceExpertPtrs> h_hot_all(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts);
+    std::vector<ColdBatchPlan> cold_plans;
+    cold_plans.reserve(kNumBackboneLayers * 6U);
+    std::vector<DeviceExpertPtrs> h_cold_all;
+    h_cold_all.reserve(kNumBackboneLayers * 6U * kNumExperts);
+    std::array<uint32_t, kNumBackboneLayers> layer_cold_beg{};
+    std::array<uint32_t, kNumBackboneLayers> layer_cold_cnt{};
+    std::array<bool, kNumBackboneLayers> layer_has_hot{};
+
+    for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
+        const PrefillLayerWeightsGpu& lw = views.layers[il];
+        const DeviceExpertPtrs* hot_ptrs =
+            lw.vram_hot_ptrs_256 ? lw.vram_hot_ptrs_256 : cached_hot_ptrs_[il].data();
+        const void* const* host_slots =
+            lw.host_raw_slots_256 ? lw.host_raw_slots_256 : cached_host_slots_[il].data();
+
+        DeviceExpertPtrs* dst_hot = h_hot_all.data() + static_cast<std::size_t>(il) * kNumExperts;
+        std::vector<uint32_t> cold_eids;
+        cold_eids.reserve(kNumExperts);
+        bool any_hot = false;
+        for (uint32_t e = 0; e < kNumExperts; ++e) {
+            dst_hot[e] = hot_ptrs[e];
+            if (hot_ptrs[e].gu_qs != nullptr) {
+                any_hot = true;
+            } else if (host_slots[e] != nullptr) {
+                cold_eids.push_back(e);
+            }
+        }
+        layer_has_hot[il] = any_hot;
+        layer_cold_beg[il] = static_cast<uint32_t>(cold_plans.size());
+        const uint32_t n_cold = static_cast<uint32_t>(cold_eids.size());
+        for (uint32_t b0 = 0; b0 < n_cold; b0 += batch_cap) {
+            const uint32_t cnt = std::min<uint32_t>(batch_cap, n_cold - b0);
+            const uint32_t gb = static_cast<uint32_t>(cold_plans.size());
+            const uint32_t n_vbufs = moe_streamer_.num_vram_bufs();
+            const uint32_t slot = gb % n_vbufs;
+            ColdBatchPlan plan{};
+            plan.slot = slot;
+            plan.count = cnt;
+            const std::size_t prev_sz = h_cold_all.size();
+            h_cold_all.resize(prev_sz + kNumExperts);
+            DeviceExpertPtrs* bptrs = h_cold_all.data() + prev_sz;
+            uint8_t* vbuf = moe_streamer_.vram_buf(slot);
+            for (uint32_t i = 0; i < cnt; ++i) {
+                const uint32_t e = cold_eids[b0 + i];
+                plan.eids[i] = e;
+                plan.h_slots[i] = host_slots[e];
+                bptrs[e] = PrefillMoeStreamer::make_expert_ptrs(
+                    vbuf + static_cast<std::size_t>(i) * kTrunkExpertStrideBytes);
+            }
+            cold_plans.push_back(plan);
+        }
+        layer_cold_cnt[il] = static_cast<uint32_t>(cold_plans.size()) - layer_cold_beg[il];
+    }
+
+    if (cold_plans.size() > PrefillScratchLayout::kMaxTotalColdBatches) {
+        return set_err(err_out, "PrefillPipeline: exceeded kMaxTotalColdBatches");
+    }
+    if (!bounced_h2d(scratch_.d_hot_layer_ptrs, h_hot_all.data(),
+                     h_hot_all.size() * sizeof(DeviceExpertPtrs), "macro_h2d(hot_ptrs)") ||
+        (!h_cold_all.empty() &&
+         !bounced_h2d(scratch_.d_cold_batch_ptrs, h_cold_all.data(),
+                      h_cold_all.size() * sizeof(DeviceExpertPtrs), "macro_h2d(cold_ptrs)"))) {
+        return false;
+    }
+
+    // Prime continuous cross-layer SDMA ring (all N VRAM buffers = entire Layer 0!) BEFORE Layer 0 compute begins!
+    moe_streamer_.reset_sdma_wait_ms();
+    const uint32_t n_vbufs = moe_streamer_.num_vram_bufs();
+    auto enqueue_global_batch = [&](uint32_t gb) -> bool {
+        const auto& pl = cold_plans[gb];
+        return moe_streamer_.enqueue_prefetch_async(
+            pl.slot, pl.h_slots.data(), pl.eids.data(), pl.count, nullptr);
+    };
+    const uint32_t prime_n = std::min<uint32_t>(n_vbufs, static_cast<uint32_t>(cold_plans.size()));
+    for (uint32_t gb = 0U; gb < prime_n; ++gb) {
+        if (!enqueue_global_batch(gb)) {
+            return set_err(err_out, "PrefillPipeline::prefill_macro_batch: initial SDMA enqueue failed");
+        }
+    }
+
+    PlePrefillStateGpu ple_state_local = views.ple_state;
+    const int moe_arm = (n_tokens >= 1024U) ? 4 : 1;  // v4 VGPR-pipelined 64x128x128 (49T class!)
+
+    // 3. Layer-major 40-layer loop: micro-chunked PLE/HC/GDN/QSA/Router/Shexp + full-macro MoE!
+    for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
+        const PrefillLayerWeightsGpu& lw = views.layers[il];
+
+        for (uint32_t off = 0U; off < n_tokens; off += cmax) {
+            const uint32_t cn = std::min<uint32_t>(cmax, n_tokens - off);
+            const uint32_t c_pos = pos_start + off;
+            const uint32_t c_end = c_pos + cn;
+            float* d_res_c = scratch_.d_res_hc_macro + static_cast<std::size_t>(off) * kHcTotalWidth;
+
+            // 3a. Layer-1 PLE injection
+            if (has_ple_inject(il)) {
+                if (!check_hip_err(run_phase_begin(0, stream), "ple_phase_begin", err_out)) return false;
+                const float* d_ple_c =
+                    scratch_.d_ple_embd_macro + static_cast<std::size_t>(off) * kPleTotalDim;
+                const float* d_ple_key = nullptr;
+                const float* d_ple_val = nullptr;
+                if (cfg_.use_m61_dual_track_bf16_proj) {
+                    if (!check_hip_err(gemm_bf16_prefill_gpu(bf16_ctx_, views.ple_weights.w_key_bf16,
+                                                             kHcTotalWidth, kHiddenDim,
+                                                             d_ple_c, cn, scratch_.ple_ws.d_key_f32,
+                                                             cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(ple_key)", err_out) ||
+                        !check_hip_err(gemm_bf16_prefill_gpu(bf16_ctx_, views.ple_weights.w_value_bf16,
+                                                             kHiddenDim, kHiddenDim,
+                                                             d_ple_c, cn, scratch_.ple_ws.d_val_f32,
+                                                             cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(ple_value)", err_out)) {
+                        return false;
+                    }
+                    d_ple_key = scratch_.ple_ws.d_key_f32;
+                    d_ple_val = scratch_.ple_ws.d_val_f32;
+                }
+                if (!check_hip_err(ple_prefill_chunk_gpu(d_res_c, d_ple_c, c_pos, cn,
+                                                         views.ple_weights, ple_state_local,
+                                                         scratch_.ple_ws, d_res_c,
+                                                         d_ple_key, d_ple_val, nullptr, eps, stream),
+                                   "ple_prefill_chunk_gpu", err_out) ||
+                    !check_hip_err(run_phase_end(0, stream, &tm.embd_ple_ms), "ple_phase_end", err_out)) {
+                    return false;
+                }
+            }
+
+            // 3b. Pre-attention HC mix (for il > 0 && !has_ple_inject(il), fuses prev-layer post-FFN hc_combine!)
+            const bool fuse_prev_ffn = (il > 0U && !has_ple_inject(il));
+            const float* prev_ffn_c = fuse_prev_ffn
+                ? (scratch_.d_ffn_out_macro + static_cast<std::size_t>(off) * kHiddenDim)
+                : nullptr;
+            const float* prev_inj_c = fuse_prev_ffn
+                ? (scratch_.d_hc_inject_macro + static_cast<std::size_t>(off) * kHcStreams)
+                : nullptr;
+            if (!check_hip_err(run_phase_begin(1, stream), "hc_attn_begin", err_out) ||
+                !check_hip_err(hc_mix_prefill_gpu(bf16_ctx_, d_res_c, cn, lw.hc_attn,
+                                                  scratch_.hc_ws, scratch_.d_hc_gate_scratch,
+                                                  scratch_.d_hc_mixed, scratch_.d_hc_inject,
+                                                  eps, cfg_.bf16_backend, cfg_.bf16_rounding,
+                                                  cfg_.q8_scale_mode, stream,
+                                                  prev_ffn_c, prev_inj_c, fuse_prev_ffn ? d_res_c : nullptr),
+                               "hc_mix_prefill(attn)", err_out) ||
+                !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_attn_end", err_out)) {
+                return false;
+            }
+
+            // 3c. Token mixer: 30 GDN layers vs 10 QSA layers
+            if (is_gdn_layer(il)) {
+                const int32_t slot = gdn_slot_index(il);
+                GdnPrefillStateGpu gdn_state_local = views.gdn_states[slot];
+                if (!check_hip_err(run_phase_begin(2, stream), "gdn_phase_begin", err_out)) return false;
+                const float* d_qkv_gate = nullptr;
+                const bf16_t* d_qkv_gate_bf16 = nullptr;
+                bf16_t* d_gdn_out_bf16 = nullptr;
+                const float* d_beta_alpha = nullptr;
+                const bool gdn_direct_bf16 =
+                    (cfg_.use_m61_dual_track_bf16_proj &&
+                     cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+                     cn >= 512U && cn <= bf16_ctx_.max_tokens());
+                if (cfg_.use_m61_dual_track_bf16_proj) {
+                    if (gdn_direct_bf16) {
+                        if (!check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                                static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                                           "cast_bf16(gdn_x)", err_out) ||
+                            !check_hip_err(gemm_bf16_prefill_bf16io_gpu(
+                                               bf16_ctx_, lw.gdn.w_qkv_gate_bf16,
+                                               kGdnQkvGateWidth, kHiddenDim,
+                                               bf16_ctx_.tmp_x_bf16(), cn, bf16_ctx_.tmp_y_bf16(),
+                                               cfg_.bf16_backend, stream),
+                                           "gemm_bf16io(attn_qkv_gate)", err_out)) {
+                            return false;
+                        }
+                        d_qkv_gate_bf16 = bf16_ctx_.tmp_y_bf16();
+                        d_gdn_out_bf16 = bf16_ctx_.tmp_x_bf16();
+                    } else {
+                        if (!check_hip_err(gemm_bf16_prefill_gpu(bf16_ctx_, lw.gdn.w_qkv_gate_bf16,
+                                                                 kGdnQkvGateWidth, kHiddenDim,
+                                                                 scratch_.d_hc_mixed, cn,
+                                                                 scratch_.gdn_ws.d_qkv_gate_proj,
+                                                                 cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16(attn_qkv_gate)", err_out)) {
+                            return false;
+                        }
+                        d_qkv_gate = scratch_.gdn_ws.d_qkv_gate_proj;
+                    }
+                }
+                if (cfg_.use_q8_wmma_beta_alpha && cn > 32U) {
+                    if (!check_hip_err(gemm_q8s_wmma_prefill_gpu(lw.gdn.w_beta_alpha_q8,
+                                                                 scratch_.d_hc_mixed,
+                                                                 scratch_.gdn_ws.d_act_q8,
+                                                                 scratch_.gdn_ws.d_act_d,
+                                                                 cn, scratch_.gdn_ws.d_beta_alpha_proj,
+                                                                 -1, cfg_.q8_scale_mode, stream),
+                                       "gemm_q8s_wmma(ssm_beta_alpha)", err_out)) {
+                        return false;
+                    }
+                    d_beta_alpha = scratch_.gdn_ws.d_beta_alpha_proj;
+                }
+                float* direct_ssm_out =
+                    cfg_.use_m61_dual_track_bf16_proj ? nullptr : scratch_.d_sublayer_out;
+                if (!check_hip_err(gdn_prefill_chunk64_gpu(c_pos, cn, lw.gdn, gdn_state_local,
+                                                           scratch_.gdn_ws, scratch_.d_attn_gated,
+                                                           scratch_.d_hc_mixed, d_qkv_gate, d_beta_alpha,
+                                                           nullptr, nullptr, nullptr, nullptr,
+                                                           direct_ssm_out, nullptr, eps, stream,
+                                                           d_qkv_gate_bf16, d_gdn_out_bf16),
+                                   "gdn_prefill_chunk64_gpu", err_out)) {
+                    return false;
+                }
+                if (cfg_.use_m61_dual_track_bf16_proj) {
+                    if (d_gdn_out_bf16 != nullptr) {
+                        if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.gdn.w_ssm_out_bf16,
+                                                                           kHiddenDim, kGdnInnerWidth, cn,
+                                                                           scratch_.d_sublayer_out,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16_precast(ssm_out)", err_out)) {
+                            return false;
+                        }
+                    } else if (!check_hip_err(gemm_bf16_prefill_gpu(bf16_ctx_, lw.gdn.w_ssm_out_bf16,
+                                                                    kHiddenDim, kGdnInnerWidth,
+                                                                    scratch_.d_attn_gated, cn,
+                                                                    scratch_.d_sublayer_out,
+                                                                    cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                              "gemm_bf16(ssm_out)", err_out)) {
+                        return false;
+                    }
+                }
+                if (!check_hip_err(run_phase_end(2, stream, &tm.gdn_ms), "gdn_phase_end", err_out)) {
+                    return false;
+                }
+            } else {
+                const int32_t slot = qsa_slot_index(il);
+                QsaKvCacheGpu kv_local = views.qsa_kv[slot];
+                if (kv_local.h_spill_bounce_pinned == nullptr && h_bounce != nullptr) {
+                    kv_local.h_spill_bounce_pinned = h_bounce;
+                    kv_local.spill_bounce_bytes = bounce_cap;
+                }
+                const bool need_sparse = (c_end > kQsaDenseThresholdLen);
+                if (!check_hip_err(run_phase_begin(3, stream), "qsa_phase_begin", err_out)) return false;
+                const float* d_qg = nullptr;
+                const bf16_t* d_qg_bf16 = nullptr;
+                const float* d_k = nullptr;
+                const float* d_v = nullptr;
+                const float* d_ik = nullptr;
+                const float* d_iq = nullptr;
+                if (cfg_.use_m61_dual_track_bf16_proj) {
+                    const bool qg_direct_bf16 =
+                        (cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+                         cn >= 512U && cn <= bf16_ctx_.max_tokens());
+                    // Pre-cast d_hc_mixed -> tmp_x_bf16 ONCE across all 4-5 QSA projections!
+                    if (!check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                            static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                                       "cast_bf16(qsa_x)", err_out) ||
+                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_k_bf16,
+                                                                       kAttnKVWidth, kHiddenDim, cn,
+                                                                       scratch_.qsa_ws.d_k_proj,
+                                                                       cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(attn_k)", err_out) ||
+                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_v_bf16,
+                                                                       kAttnKVWidth, kHiddenDim, cn,
+                                                                       scratch_.qsa_ws.d_v_proj,
+                                                                       cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(attn_v)", err_out) ||
+                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_k_bf16,
+                                                                       kIndexerDim, kHiddenDim, cn,
+                                                                       scratch_.qsa_ws.d_idx_k_proj,
+                                                                       cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(idx_k)", err_out)) {
+                        return false;
+                    }
+                    d_k = scratch_.qsa_ws.d_k_proj;
+                    d_v = scratch_.qsa_ws.d_v_proj;
+                    d_ik = scratch_.qsa_ws.d_idx_k_proj;
+                    if (need_sparse) {
+                        if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_q_bf16,
+                                                                           kIndexerHeadsQ * kIndexerDim, kHiddenDim, cn,
+                                                                           scratch_.qsa_ws.d_idx_q_proj,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16(idx_q)", err_out)) {
+                            return false;
+                        }
+                        d_iq = scratch_.qsa_ws.d_idx_q_proj;
+                    }
+                    if (qg_direct_bf16) {
+                        if (!check_hip_err(gemm_bf16_prefill_bf16io_gpu(
+                                               bf16_ctx_, lw.qsa.w_q_gate_bf16,
+                                               kAttnQGateWidth, kHiddenDim,
+                                               bf16_ctx_.tmp_x_bf16(), cn, bf16_ctx_.tmp_y_bf16(),
+                                               cfg_.bf16_backend, stream),
+                                           "gemm_bf16io(q_gate)", err_out)) {
+                            return false;
+                        }
+                        d_qg_bf16 = bf16_ctx_.tmp_y_bf16();
+                    } else {
+                        if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_q_gate_bf16,
+                                                                           kAttnQGateWidth, kHiddenDim, cn,
+                                                                           scratch_.qsa_ws.d_q_gate_proj,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16(q_gate)", err_out)) {
+                            return false;
+                        }
+                        d_qg = scratch_.qsa_ws.d_q_gate_proj;
+                    }
+                }
+                float* direct_attn_out =
+                    cfg_.use_m61_dual_track_bf16_proj ? nullptr : scratch_.d_sublayer_out;
+                const bool qsa_direct_out_bf16 =
+                    (cfg_.use_m61_dual_track_bf16_proj &&
+                     cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+                     cn >= 64U && cn <= bf16_ctx_.max_tokens() &&
+                     !(kv_local.vram_ring_capacity > 0U && c_end > kv_local.vram_ring_capacity));
+                bf16_t* d_qsa_out_bf16 = qsa_direct_out_bf16 ? bf16_ctx_.tmp_x_bf16() : nullptr;
+                if (!check_hip_err(qsa_prefill_fa2_gpu(c_pos, cn, lw.qsa, kv_local, scratch_.qsa_ws,
+                                                       scratch_.d_attn_gated, scratch_.d_hc_mixed,
+                                                       d_qg, d_k, d_v, d_ik, d_iq, nullptr,
+                                                       direct_attn_out, nullptr,
+                                                       cfg_.fa2_accum_mode, eps, stream, d_qsa_out_bf16, d_qg_bf16),
+                                   "qsa_prefill_fa2_gpu", err_out)) {
+                    return false;
+                }
+                if (cfg_.use_m61_dual_track_bf16_proj) {
+                    if (d_qsa_out_bf16 != nullptr) {
+                        if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_out_bf16,
+                                                                           kHiddenDim, kAttnOutWidth, cn,
+                                                                           scratch_.d_sublayer_out,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16_precast(attn_output)", err_out)) {
+                            return false;
+                        }
+                    } else if (!check_hip_err(gemm_bf16_prefill_gpu(bf16_ctx_, lw.qsa.w_out_bf16,
+                                                                    kHiddenDim, kAttnOutWidth,
+                                                                    scratch_.d_attn_gated, cn,
+                                                                    scratch_.d_sublayer_out,
+                                                                    cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                              "gemm_bf16(attn_output)", err_out)) {
+                        return false;
+                    }
+                }
+                if (!check_hip_err(run_phase_end(3, stream, &tm.qsa_ms), "qsa_phase_end", err_out)) {
+                    return false;
+                }
+            }
+
+            // 3d. Fused Post-attention HC combine + pre-FFN HC mix (0 extra 32 MiB read!)
+            float* d_inj_c = scratch_.d_hc_inject_macro + static_cast<std::size_t>(off) * kHcStreams;
+            if (!check_hip_err(run_phase_begin(1, stream), "hc_ffn_begin", err_out) ||
+                !check_hip_err(hc_mix_prefill_gpu(bf16_ctx_, d_res_c, cn, lw.hc_ffn,
+                                                  scratch_.hc_ws, scratch_.d_hc_gate_scratch,
+                                                  scratch_.d_hc_mixed, d_inj_c,
+                                                  eps, cfg_.bf16_backend, cfg_.bf16_rounding,
+                                                  cfg_.q8_scale_mode, stream,
+                                                  scratch_.d_sublayer_out, scratch_.d_hc_inject, d_res_c),
+                               "hc_mix_prefill(ffn_fused)", err_out) ||
+                !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_ffn_end", err_out)) {
+                return false;
+            }
+
+            // 3e. Quantize FFN input + Route Top-8 + BF16 Shared Expert into d_ffn_out_macro[off..+cn]
+            if (!check_hip_err(run_phase_begin(4, stream), "moe_prep_begin", err_out) ||
+                !check_hip_err(quantize_act_q8_prefill_gpu(
+                                   scratch_.d_hc_mixed, cn, kHiddenDim,
+                                   scratch_.d_x_qs_macro + static_cast<std::size_t>(off) * kHiddenDim,
+                                   scratch_.d_x_d_macro + static_cast<std::size_t>(off) * (kHiddenDim / kQ8BlockSize),
+                                   cfg_.q8_scale_mode, stream),
+                               "quantize_act_q8(macro)", err_out) ||
+                !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                    static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                               "cast_bf16(ffn_x)", err_out) ||
+                !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.w_ffn_gate_inp_bf16,
+                                                               kNumExperts, kHiddenDim, cn,
+                                                               scratch_.moe_ws.d_logits_256,
+                                                               cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                               "gemm_bf16(moe_router)", err_out) ||
+                !check_hip_err(moe_route_topk_prefill_gpu(
+                                   scratch_.moe_ws.d_logits_256, cn,
+                                   scratch_.d_topk_ids_macro + static_cast<std::size_t>(off) * kNumExpertsUsed,
+                                   scratch_.d_topk_w_macro + static_cast<std::size_t>(off) * kNumExpertsUsed,
+                                   stream),
+                               "moe_route_topk(macro)", err_out) ||
+                !check_hip_err(swiglu_shexp_bf16_prefill_gpu(
+                                   bf16_ctx_, lw.w_shexp_gate_up_bf16, lw.w_shexp_down_bf16,
+                                   lw.w_shexp_gate_inp_f32, scratch_.d_hc_mixed, cn,
+                                   kHiddenDim, kSharedExpertFfnDim,
+                                   scratch_.moe_ws.d_shexp_gu, scratch_.moe_ws.d_shexp_h,
+                                   scratch_.d_ffn_out_macro + static_cast<std::size_t>(off) * kHiddenDim,
+                                   nullptr, cfg_.bf16_rounding, stream, /*x_precast_in_ctx=*/true),
+                               "swiglu_shexp(macro)", err_out) ||
+                !check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_prep_end", err_out)) {
+                return false;
+            }
+        }  // end micro-chunk loop
+
+        // 3f. Full-Macro MoE (presort all 256 experts ONCE per layer -> ~2 us tile emit per batch!)
+        if (!check_hip_err(run_phase_begin(4, stream), "moe_macro_begin", err_out) ||
+            !check_hip_err(moe_presort_layer_gpu(scratch_.d_topk_ids_macro, scratch_.d_topk_w_macro,
+                                                 n_tokens, scratch_.macro_moe_ws, stream),
+                           "moe_presort_layer", err_out)) {
+            return false;
+        }
+        if (layer_has_hot[il]) {
+            const DeviceExpertPtrs* d_hot_l =
+                scratch_.d_hot_layer_ptrs + static_cast<std::size_t>(il) * kNumExperts;
+            if (!check_hip_err(moe_grouped_iu8_on_presorted_gpu(
+                                   scratch_.d_x_qs_macro, scratch_.d_x_d_macro,
+                                   n_tokens, d_hot_l, scratch_.macro_moe_ws,
+                                   scratch_.d_ffn_out_macro, /*zero_output_first=*/false,
+                                   moe_arm, cfg_.q8_scale_mode, stream),
+                               "moe_grouped_iu8(hot_macro)", err_out)) {
+                return false;
+            }
+        }
+        const uint32_t gb_beg = layer_cold_beg[il];
+        const uint32_t gb_end = gb_beg + layer_cold_cnt[il];
+        for (uint32_t gb = gb_beg; gb < gb_end; ++gb) {
+            const uint32_t slot = cold_plans[gb].slot;
+            const DeviceExpertPtrs* d_cold_b =
+                scratch_.d_cold_batch_ptrs + static_cast<std::size_t>(gb) * kNumExperts;
+            if (!check_hip_err(moe_streamer_.wait_ready_on_compute(slot, stream),
+                               "sdma_wait_ready", err_out) ||
+                !check_hip_err(moe_grouped_iu8_on_presorted_gpu(
+                                   scratch_.d_x_qs_macro, scratch_.d_x_d_macro,
+                                   n_tokens, d_cold_b, scratch_.macro_moe_ws,
+                                   scratch_.d_ffn_out_macro, /*zero_output_first=*/false,
+                                   moe_arm, cfg_.q8_scale_mode, stream, cold_plans[gb].count),
+                               "moe_grouped_iu8(cold_macro)", err_out) ||
+                !check_hip_err(moe_streamer_.mark_consumed_on_compute(slot, stream),
+                               "sdma_mark_consumed", err_out)) {
+                return false;
+            }
+            if (gb + n_vbufs < static_cast<uint32_t>(cold_plans.size())) {
+                if (!enqueue_global_batch(gb + n_vbufs)) {
+                    return set_err(err_out, "PrefillPipeline: SDMA cross-layer enqueue failed");
+                }
+            }
+        }
+        if (!check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_macro_end", err_out)) {
+            return false;
+        }
+
+        // 3g. Post-FFN HC combine: standalone before PLE inject (il==0) and final layer (il==39); 38 layers fuse into 3b!
+        if (il + 1U == kNumBackboneLayers || has_ple_inject(il + 1U)) {
+            if (!check_hip_err(run_phase_begin(1, stream), "hc_post_ffn_begin", err_out) ||
+                !check_hip_err(hc_combine_gpu(scratch_.d_res_hc_macro, scratch_.d_ffn_out_macro,
+                                              scratch_.d_hc_inject_macro, n_tokens,
+                                              scratch_.d_res_hc_macro, stream),
+                               "hc_combine(ffn_macro)", err_out) ||
+                !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_post_ffn_end", err_out)) {
+                return false;
+            }
+        }
+    }  // end 40-layer loop
+
+    // Advance host-side PLE N-gram predecessor tokens for next macro-batch / Decode handoff
+    ple_advance_token_history(views.ple_state, h_macro_tokens, n_tokens);
+
+    // 4. Optional all-token h_nextn export
+    const std::size_t nextn_elems = static_cast<std::size_t>(n_tokens) * kHcTotalWidth;
+    if (opts.d_all_nextn_out != nullptr) {
+        if (!check_hip_err(hipMemcpyAsync(opts.d_all_nextn_out, scratch_.d_res_hc_macro,
+                                          nextn_elems * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                           "macro_d2d(d_all_nextn_out)", err_out)) {
+            return false;
+        }
+    }
+    if (opts.h_all_nextn_out != nullptr) {
+        if (!bounced_d2h(opts.h_all_nextn_out, scratch_.d_res_hc_macro,
+                         nextn_elems * sizeof(float), "macro_d2h(h_all_nextn_out)")) {
+            return false;
+        }
+    }
+
+    PrefillResult res{};
+    res.end_pos = pos_end;
+    res.d_last_res_hc = scratch_.d_res_hc_macro + static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth;
+    res.ple_prev_tok_minus2 = views.ple_state.prev_tok_minus2;
+    res.ple_prev_tok_minus1 = views.ple_state.prev_tok_minus1;
+
+    // 5. Final-macro, final-token-only output_hc + output_lm_head [1, 248320] FP32
+    if (is_final_macro && (opts.compute_last_logits || opts.compute_last_argmax)) {
+        if (views.output_lm_head_q8.qs_plane == nullptr || views.output_hc.w_norm_f32 == nullptr) {
+            return set_err(err_out, "PrefillPipeline: output_hc or output_lm_head_q8 is null");
+        }
+        if (!check_hip_err(run_phase_begin(5, stream), "head_phase_begin", err_out) ||
+            !check_hip_err(hc_mix_fused_gpu(res.d_last_res_hc, 1U, views.output_hc,
+                                            scratch_.hc_ws, scratch_.d_last_norm, nullptr,
+                                            eps, cfg_.hc_precision, stream),
+                           "hc_mix_fused(output_hc)", err_out) ||
+            !check_hip_err(gemv_q8s_decode_gpu(views.output_lm_head_q8, scratch_.d_last_norm,
+                                               scratch_.d_head_q8, scratch_.d_head_d, 1U,
+                                               scratch_.d_last_logits, nullptr, 0U, stream),
+                           "gemv_q8s_decode(output_lm_head)", err_out)) {
+            return false;
+        }
+        if (opts.d_last_logits_out != nullptr) {
+            if (!check_hip_err(hipMemcpyAsync(opts.d_last_logits_out, scratch_.d_last_logits,
+                                              kVocabSize * sizeof(float), hipMemcpyDeviceToDevice, stream),
+                               "macro_d2d(d_last_logits_out)", err_out)) {
+                return false;
+            }
+        }
+        if (opts.h_last_logits_out != nullptr || opts.compute_last_argmax) {
+            float* dst = opts.h_last_logits_out ? opts.h_last_logits_out : h_last_logits_;
+            if (!bounced_d2h(dst, scratch_.d_last_logits, kVocabSize * sizeof(float),
+                             "macro_d2h(h_last_logits)")) {
+                return false;
+            }
+        }
+        if (!check_hip_err(run_phase_end(5, stream, &tm.head_ms), "head_phase_end", err_out)) {
+            return false;
+        }
+        res.has_last_logits = true;
+        res.d_last_logits = scratch_.d_last_logits;
+        res.d_last_norm = scratch_.d_last_norm;
+    }
+
+    if (!check_hip_err(hipStreamSynchronize(stream), "hipStreamSynchronize(macro_batch)", err_out)) {
+        return false;
+    }
+
+    if (res.has_last_logits && opts.compute_last_argmax) {
+        const float* src = opts.h_last_logits_out ? opts.h_last_logits_out : h_last_logits_;
+        res.last_argmax_token = argmax_f32_min_id(src, kVocabSize);
+        res.has_last_argmax = true;
+    }
+
+    const auto wall_t1 = std::chrono::steady_clock::now();
+    tm.total_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
+    tm.sdma_wait_est_ms = moe_streamer_.sdma_wait_ms();
+    res.timings = tm;
+    res.ok = true;
+
+    if (out_result != nullptr) {
+        *out_result = std::move(res);
+    }
+    return true;
+}
+
+bool PrefillPipeline::prefill_sequence(PrefillEngineViews& views,
                                        const int32_t* h_tokens,
                                        uint32_t pos_start,
                                        uint32_t n_tokens,
@@ -1026,6 +1851,62 @@ bool PrefillPipeline::prefill_sequence(const PrefillEngineViews& views,
 
     PrefillTimingBreakdown total_tm{};
     PrefillResult last_res{};
+
+    // Layer-major macro-batch fast path for long prompts (> max_chunk_tokens, text M-RoPE):
+    // amortizes 23.4 GB cold-expert PCIe streaming across M <= max_macro_tokens (8192) with
+    // balanced macro splits (e.g. 4K -> 4096, 12K -> 6144+6144, 32K -> 4x8192).
+    const bool use_macro =
+        (opts.d_inp_pos_4d == nullptr) &&
+        (n_tokens > cfg_.max_chunk_tokens) &&
+        (scratch_.max_macro_tokens > cfg_.max_chunk_tokens);
+
+    if (use_macro) {
+        const uint32_t n_macros =
+            (n_tokens + scratch_.max_macro_tokens - 1U) / scratch_.max_macro_tokens;
+        const uint32_t base_m = n_tokens / n_macros;
+        const uint32_t rem_m = n_tokens % n_macros;
+        uint32_t off = 0U;
+        for (uint32_t mi = 0U; mi < n_macros; ++mi) {
+            const uint32_t macro_n = base_m + ((mi < rem_m) ? 1U : 0U);
+            const bool is_final = (mi + 1U == n_macros);
+            PrefillRequestOptions m_opts{};
+            m_opts.compute_last_logits = is_final && opts.compute_last_logits;
+            m_opts.compute_last_argmax = is_final && opts.compute_last_argmax;
+            m_opts.h_last_logits_out = is_final ? opts.h_last_logits_out : nullptr;
+            m_opts.d_last_logits_out = is_final ? opts.d_last_logits_out : nullptr;
+            m_opts.h_all_nextn_out = opts.h_all_nextn_out
+                                         ? (opts.h_all_nextn_out +
+                                            static_cast<std::size_t>(off) * kHcTotalWidth)
+                                         : nullptr;
+            m_opts.d_all_nextn_out = opts.d_all_nextn_out
+                                         ? (opts.d_all_nextn_out +
+                                            static_cast<std::size_t>(off) * kHcTotalWidth)
+                                         : nullptr;
+            if (!prefill_macro_batch(views, h_tokens + off, pos_start + off, macro_n,
+                                     is_final, m_opts, &last_res, err_out)) {
+                return false;
+            }
+            total_tm.total_tokens += last_res.timings.total_tokens;
+            total_tm.num_chunks += last_res.timings.num_chunks;
+            total_tm.total_ms += last_res.timings.total_ms;
+            total_tm.embd_ple_ms += last_res.timings.embd_ple_ms;
+            total_tm.hc_ms += last_res.timings.hc_ms;
+            total_tm.gdn_ms += last_res.timings.gdn_ms;
+            total_tm.qsa_ms += last_res.timings.qsa_ms;
+            total_tm.moe_ms += last_res.timings.moe_ms;
+            total_tm.sdma_wait_est_ms += last_res.timings.sdma_wait_est_ms;
+            total_tm.head_ms += last_res.timings.head_ms;
+            if (on_chunk_done && !on_chunk_done(pos_start + off, macro_n, last_res.end_pos)) {
+                return set_err(err_out, "PrefillPipeline::prefill_sequence: cancelled by callback");
+            }
+            off += macro_n;
+        }
+        last_res.timings = total_tm;
+        if (out_result != nullptr) {
+            *out_result = std::move(last_res);
+        }
+        return true;
+    }
 
     for (uint32_t off = 0; off < n_tokens; off += cfg_.max_chunk_tokens) {
         const uint32_t chunk_n = std::min<uint32_t>(cfg_.max_chunk_tokens, n_tokens - off);

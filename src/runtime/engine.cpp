@@ -18,6 +18,7 @@
 #include "src/hip/hip_utils.hpp"
 #include "xcal/mtp_drafter.hpp"
 #include "xcal/prefill_ops.hpp"
+#include "xcal/prefill_pipeline.hpp"
 #include "xcal/telemetry.hpp"
 
 namespace xcal {
@@ -2648,6 +2649,19 @@ struct Engine::Impl {
     PinnedHostArena io_pinned_fb_;
     bool use_rebar_io_ = false;
     PinnedHostArena pinned_io_;
+    // Single bounded pinned DMA ring shared by dense upload, ExpertCache, PrefillMoeStreamer,
+    // PrefillPipeline IO bounce, QSA host-KV bounce, and M7.1 PrefixCache (GTT < 64 MiB!).
+    PinnedHostArena shared_dma_ring_;
+
+    // M6.2 Chunked PrefillPipeline & compact GDN/PLE state bridge VRAM (66.1 MiB)
+    VramArena prefill_state_vram_;
+    PrefillPipeline prefill_pipeline_;
+    PrefillEngineViews prefill_views_{};
+    PrefillTimingBreakdown last_prefill_timing_{};
+    std::array<float*, kNumGdnLayers> prefill_gdn_s_rb1_{};
+    std::array<float*, kNumGdnLayers> prefill_gdn_conv_ring6_{};
+    float* prefill_ple_conv_ring16_ = nullptr;
+    bool prefill_rb1_valid_ = false;
 
     uint8_t* d_dense_base_ = nullptr;
 
@@ -2768,11 +2782,21 @@ struct Engine::Impl {
             stream_compute_ = nullptr;
         }
 
+        prefill_pipeline_.release();
+        prefill_state_vram_.release();
+        prefill_gdn_s_rb1_.fill(nullptr);
+        prefill_gdn_conv_ring6_.fill(nullptr);
+        prefill_ple_conv_ring16_ = nullptr;
+        prefill_rb1_valid_ = false;
+        prefill_views_ = PrefillEngineViews{};
+        last_prefill_timing_ = PrefillTimingBreakdown{};
+
         doorbells_.release();
         expert_cache_.release();
         state_mgr_.release();
         pinned_io_.release();
         io_pinned_fb_.release();
+        shared_dma_ring_.release();
         rebar_io_vram_.release();
         use_rebar_io_ = false;
         workspace_vram_.release();
@@ -3320,15 +3344,17 @@ struct Engine::Impl {
             release();
             return set_err(err_out, "Failed to suballoc dense_gpu.xcal VRAM");
         }
+        // Allocate ONE bounded 4 MiB pinned DMA bounce buffer shared across dense upload,
+        // ExpertCache LFU staging, PrefillPipeline IO bounce, QSA host-KV bounce, and PrefixCache
+        // (PrefillMoeStreamer uses direct coalesced ROCm 10.2 Hugetlb DMA at 24-27 GB/s!).
         {
-            constexpr std::size_t kUploadChunk = 4ULL * 1024 * 1024;
-            PinnedHostArena tmp_pin;
-            if (!tmp_pin.init(kUploadChunk + 4096U, PinnedMode::kCachedDma)) {
+            constexpr std::size_t kSharedBounceBytes = 4ULL * 1024 * 1024;
+            if (!shared_dma_ring_.init(kSharedBounceBytes + 4096U, PinnedMode::kCachedDma)) {
                 release();
-                return set_err(err_out, "Failed to allocate temporary 4 MiB pinned upload buffer");
+                return set_err(err_out, "Failed to allocate shared bounded pinned DMA ring");
             }
-            void* h_chunk = nullptr;
-            (void)tmp_pin.suballoc(kUploadChunk, &h_chunk, nullptr, kGpuSectorAlignBytes);
+            constexpr std::size_t kUploadChunk = 4ULL * 1024 * 1024;
+            void* h_chunk = shared_dma_ring_.host_base();
             std::size_t off = 0;
             while (off < dense_rec.payload_bytes) {
                 const std::size_t step = std::min(kUploadChunk, dense_rec.payload_bytes - off);
@@ -3354,8 +3380,9 @@ struct Engine::Impl {
         if (cfg.context_tier == ContextTier::kTier32K) {
             sm_cfg = StateManagerConfig::preset_tier_32k(/*with_s_checkpoint=*/false);
         } else if (cfg.context_tier == ContextTier::kTier512K) {
-            sm_cfg = StateManagerConfig::preset_tier_512k(/*with_host_kv=*/false,
+            sm_cfg = StateManagerConfig::preset_tier_512k(/*with_host_kv=*/true,
                                                           /*with_s_checkpoint=*/false);
+            sm_cfg.host_kv_use_pinned = false;
         } else {
             sm_cfg.tier = ContextTier::kCustom;
             sm_cfg.max_seq_len = cfg.custom_max_seq_len;
@@ -3560,6 +3587,98 @@ struct Engine::Impl {
         (void)pinned_io_.suballoc(emb_b,
                                   reinterpret_cast<void**>(&h_pinned_ple_staging_), nullptr, 64U);
 
+        // 4b. Initialize M6.2 Chunked PrefillPipeline + GDN/PLE state bridge BEFORE ExpertCache
+        //     so ExpertCache auto-sizes hot slots into remaining VRAM with HIP_free >= 256 MiB!
+        if (cfg.enable_prefill_pipeline) {
+            constexpr std::size_t kOneSsmBytes =
+                static_cast<std::size_t>(kGdnHeadsV) * kGdnStateDim * kGdnStateDim * sizeof(float);
+            constexpr std::size_t kGdnConv6Bytes =
+                static_cast<std::size_t>(kGdnConvHistoryRingSlots) * kGdnConvChannels * sizeof(float);
+            constexpr std::size_t kPleConv16Bytes =
+                static_cast<std::size_t>(kPleConvHistoryRingSlots) * kHcTotalWidth * sizeof(float);
+            const std::size_t pf_state_bytes =
+                kNumGdnLayers * (align_up(kOneSsmBytes, 128U) + align_up(kGdnConv6Bytes, 128U)) +
+                align_up(kPleConv16Bytes, 128U) + 4096U;
+            if (!prefill_state_vram_.init(pf_state_bytes, VramAllocMode::kDeviceFast,
+                                          cfg.vram_safety_margin_bytes)) {
+                release();
+                return set_err(err_out, "Failed to allocate M6.2 prefill state bridge VRAM");
+            }
+            for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
+                prefill_gdn_s_rb1_[s] =
+                    static_cast<float*>(prefill_state_vram_.suballoc(kOneSsmBytes, 128U));
+                prefill_gdn_conv_ring6_[s] =
+                    static_cast<float*>(prefill_state_vram_.suballoc(kGdnConv6Bytes, 128U));
+                if (!prefill_gdn_s_rb1_[s] || !prefill_gdn_conv_ring6_[s]) {
+                    release();
+                    return set_err(err_out, "Failed to suballoc M6.2 GDN prefill state bridge");
+                }
+            }
+            prefill_ple_conv_ring16_ =
+                static_cast<float*>(prefill_state_vram_.suballoc(kPleConv16Bytes, 128U));
+            if (!prefill_ple_conv_ring16_) {
+                release();
+                return set_err(err_out, "Failed to suballoc M6.2 PLE prefill state bridge");
+            }
+
+            PrefillPipelineConfig pf_cfg{};
+            pf_cfg.max_chunk_tokens =
+                (cfg.prefill_chunk_tokens > 0U) ? cfg.prefill_chunk_tokens : kPrefillChunkTokens;
+            pf_cfg.max_ctx = state_mgr_.max_seq_len();
+            pf_cfg.streamer_vram_bufs = 3U;
+            pf_cfg.streamer_experts_per_vbuf = 62U;
+            pf_cfg.use_direct_hugetlb_dma = true;
+            pf_cfg.external_io_bounce_base =
+                static_cast<uint8_t*>(shared_dma_ring_.host_base());
+            pf_cfg.external_io_bounce_bytes = 4ULL * 1024 * 1024;
+            pf_cfg.max_macro_tokens = std::min<uint32_t>(8192U, state_mgr_.max_seq_len());
+            pf_cfg.use_pinned_io_staging = false;  // 0.00 MiB IO GTT (bounces via shared_dma_ring_)
+            pf_cfg.enable_phase_timing = cfg.prefill_enable_phase_timing;
+            pf_cfg.run_bf16_bakeoff_on_init = cfg.prefill_run_bf16_bakeoff;
+            pf_cfg.vram_safety_margin_bytes = cfg.vram_safety_margin_bytes;
+            if (!prefill_pipeline_.init(pf_cfg, err_out)) {
+                release();
+                return false;
+            }
+            if (!populate_prefill_weights_from_pack(pack_, d_dense_base_, &prefill_views_, err_out)) {
+                release();
+                return false;
+            }
+            prefill_views_.device_dense_base = d_dense_base_;
+            prefill_views_.stream_compute = stream_compute_;
+            prefill_views_.stream_sdma = prefill_pipeline_.moe_streamer().sdma_stream();
+            prefill_views_.trunk_arena = &trunk_arena_;
+            prefill_views_.pack = &pack_;
+            prefill_views_.host_embd = &host_embd_;
+            prefill_views_.expert_cache = &expert_cache_;
+            prefill_views_.cpu_pool = &cpu_pool_;
+            for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
+                auto& gs = prefill_views_.gdn_states[s];
+                gs.d_ssm_state_slots = state_mgr_.gdn_state_s_by_slot(s);
+                gs.d_ssm_rollback_slot1 = prefill_gdn_s_rb1_[s];
+                gs.n_state_slots = 2U;
+                gs.d_conv_ring6 = prefill_gdn_conv_ring6_[s];
+                gs.d_conv_rollback_slots = nullptr;
+            }
+            prefill_views_.ple_state.d_conv_ring16 = prefill_ple_conv_ring16_;
+            for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
+                auto& pkv = prefill_views_.qsa_kv[q];
+                const auto& ekv = qsa_kv_views_[q];
+                pkv.d_k_f16 = ekv.d_k_cache;
+                pkv.d_v_f16 = ekv.d_v_cache;
+                pkv.d_idx_k_raw_f16 = ekv.d_idx_k_raw;
+                pkv.d_idx_k_pool_f16 = ekv.d_idx_k_pool;
+                pkv.d_cell_pos_4d = ekv.d_idx_pos_4d;
+                pkv.max_ctx = ekv.max_seq;
+                pkv.idx_raw_ring_capacity = ekv.idx_raw_cap;
+                pkv.vram_ring_capacity = (ekv.vram_kv_cap < ekv.max_seq) ? ekv.vram_kv_cap : 0U;
+                pkv.h_k_host_kv = state_mgr_.host_kv_k_by_slot(q);
+                pkv.h_v_host_kv = state_mgr_.host_kv_v_by_slot(q);
+                pkv.h_spill_bounce_pinned = pf_cfg.external_io_bounce_base;
+                pkv.spill_bounce_bytes = pf_cfg.external_io_bounce_bytes;
+            }
+        }
+
         // 5. Initialize ExpertCache (3,502 active @ Tier-32K / 3,398 active @ Tier-512K + 1 spare)
         uint32_t target_active = cfg.active_hot_expert_slots;
         if (target_active == 0U) {
@@ -3596,6 +3715,7 @@ struct Engine::Impl {
         ec_cfg.lfu_cooldown_steps = cfg.lfu_cooldown_steps;
         ec_cfg.preserve_layer_quotas_online = cfg.preserve_layer_quotas_online;
         ec_cfg.vram_safety_margin_bytes = ec_margin;
+        ec_cfg.external_dma_staging_host = shared_dma_ring_.host_base();
         if (!expert_cache_.init(ec_cfg, err_out)) {
             release();
             return false;
@@ -3653,6 +3773,15 @@ struct Engine::Impl {
         if (ple_state_.reset(stream_compute_) != hipSuccess) {
             return false;
         }
+        prefill_rb1_valid_ = false;
+        if (prefill_state_vram_.device_base() != nullptr && prefill_state_vram_.used() > 0U) {
+            if (hipMemsetAsync(prefill_state_vram_.device_base(), 0,
+                               prefill_state_vram_.used(), stream_compute_) != hipSuccess) {
+                return false;
+            }
+        }
+        prefill_views_.ple_state.prev_tok_minus2 = -1;
+        prefill_views_.ple_state.prev_tok_minus1 = -1;
         for (uint32_t q = 0; q < state_mgr_.num_qsa_layers(); ++q) {
             auto& kv = qsa_kv_views_[q];
             if (hipMemsetAsync(kv.d_idx_k_raw, 0,
@@ -4425,25 +4554,52 @@ struct Engine::Impl {
         out->d_logits = compute_lm_head ? d_logits_ : nullptr;
         out->d_greedy_tokens = compute_lm_head ? d_pinned_greedy_toks_ : nullptr;
 
+        auto d2h_bounced = [&](void* h_dst, const void* d_src, std::size_t nbytes,
+                               const char* msg) -> bool {
+            if (nbytes == 0U) return true;
+            if (shared_dma_ring_.host_base() == nullptr) {
+                if (hipMemcpy(h_dst, d_src, nbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                    return set_err(err_out, msg);
+                }
+                return true;
+            }
+            uint8_t* bounce = static_cast<uint8_t*>(shared_dma_ring_.host_base());
+            const std::size_t bcap = kTrunkExpertStrideBytes;
+            auto* dst_b = static_cast<uint8_t*>(h_dst);
+            const auto* src_b = static_cast<const uint8_t*>(d_src);
+            std::size_t off = 0U;
+            while (off < nbytes) {
+                const std::size_t step = std::min(bcap, nbytes - off);
+                if (hipMemcpyAsync(bounce, src_b + off, step, hipMemcpyDeviceToHost,
+                                   stream_compute_) != hipSuccess ||
+                    hipStreamSynchronize(stream_compute_) != hipSuccess) {
+                    return set_err(err_out, msg);
+                }
+                std::memcpy(dst_b + off, bounce, step);
+                off += step;
+            }
+            return true;
+        };
+
         if (out->h_nextn != nullptr) {
-            if (hipMemcpy(out->h_nextn, d_nextn_src,
-                          static_cast<std::size_t>(head_toks) * kHcTotalWidth * sizeof(float),
-                          hipMemcpyDeviceToHost) != hipSuccess) {
-                return set_err(err_out, "Failed D2H copy of h_nextn");
+            if (!d2h_bounced(out->h_nextn, d_nextn_src,
+                             static_cast<std::size_t>(head_toks) * kHcTotalWidth * sizeof(float),
+                             "Failed D2H copy of h_nextn")) {
+                return false;
             }
         }
         if (compute_lm_head && out->h_result_norm != nullptr) {
-            if (hipMemcpy(out->h_result_norm, d_result_norm_,
-                          static_cast<std::size_t>(head_toks) * kHiddenDim * sizeof(float),
-                          hipMemcpyDeviceToHost) != hipSuccess) {
-                return set_err(err_out, "Failed D2H copy of result_norm");
+            if (!d2h_bounced(out->h_result_norm, d_result_norm_,
+                             static_cast<std::size_t>(head_toks) * kHiddenDim * sizeof(float),
+                             "Failed D2H copy of result_norm")) {
+                return false;
             }
         }
         if (compute_lm_head && out->h_logits != nullptr) {
-            if (hipMemcpy(out->h_logits, d_logits_,
-                          static_cast<std::size_t>(head_toks) * kVocabSize * sizeof(float),
-                          hipMemcpyDeviceToHost) != hipSuccess) {
-                return set_err(err_out, "Failed D2H copy of logits");
+            if (!d2h_bounced(out->h_logits, d_logits_,
+                             static_cast<std::size_t>(head_toks) * kVocabSize * sizeof(float),
+                             "Failed D2H copy of logits")) {
+                return false;
             }
         }
         if (compute_lm_head && out->h_greedy_tokens != nullptr) {
@@ -4529,6 +4685,175 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         return set_err(err_out, "prefill_tokens requires n_tokens >= 1");
     }
 
+    // M6.2 Fast Chunked Prefill Path (chunk = 1024, WY Chunk-64 GDN + Wave32 FA-2 QSA + iu8 WMMA MoE)
+    if (impl_->prefill_pipeline_.is_initialized() && n_tokens >= 64U) {
+        const uint32_t pos_start = impl_->state_mgr_.seq_len();
+        if (pos_start + n_tokens > impl_->state_mgr_.max_seq_len()) {
+            return set_err(err_out, "prefill_tokens: sequence exceeds configured max_seq_len");
+        }
+        // Flush any pending decode LFU swap & deferred GDN replay before borrowing shared_dma_ring_
+        (void)impl_->expert_cache_.flush_async_replacement();
+        if (impl_->state_mgr_.gdn_replay_pending() > 0U) {
+            if (!commit_pending_state()) {
+                return set_err(err_out, "prefill_tokens: commit_pending_state failed");
+            }
+        }
+
+        const hipStream_t stream = impl_->stream_compute_;
+
+        // Sync Engine decode conv states -> Prefill conv rings (for pos_start > 0 continuations)
+        if (pos_start == 0U) {
+            if (hipMemsetAsync(impl_->prefill_state_vram_.device_base(), 0,
+                               impl_->prefill_state_vram_.used(), stream) != hipSuccess) {
+                return set_err(err_out, "prefill_tokens: failed zeroing prefill state rings");
+            }
+            impl_->prefill_views_.ple_state.prev_tok_minus2 = -1;
+            impl_->prefill_views_.ple_state.prev_tok_minus1 = -1;
+        } else {
+            for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
+                const auto& gs = impl_->gdn_states_[s];
+                float* ring6 = impl_->prefill_gdn_conv_ring6_[s];
+                if (hipMemsetAsync(ring6, 0,
+                                   3ULL * kGdnConvChannels * sizeof(float), stream) != hipSuccess ||
+                    hipMemcpyAsync(ring6 + 3ULL * kGdnConvChannels,
+                                   gs.current_conv_slot_dev_ptr(),
+                                   static_cast<std::size_t>(kGdnConvHistory) * kGdnConvChannels * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    return set_err(err_out, "prefill_tokens: failed syncing GDN decode conv -> prefill ring");
+                }
+            }
+            if (hipMemsetAsync(impl_->prefill_ple_conv_ring16_, 0,
+                               7ULL * kHcTotalWidth * sizeof(float), stream) != hipSuccess ||
+                hipMemcpyAsync(impl_->prefill_ple_conv_ring16_ + 7ULL * kHcTotalWidth,
+                               impl_->ple_state_.current_slot_dev_ptr(),
+                               static_cast<std::size_t>(kPleConvHistory) * kHcTotalWidth * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                return set_err(err_out, "prefill_tokens: failed syncing PLE decode conv -> prefill ring");
+            }
+            impl_->prefill_views_.ple_state.prev_tok_minus2 = impl_->state_mgr_.prev_token_minus2();
+            impl_->prefill_views_.ple_state.prev_tok_minus1 = impl_->state_mgr_.prev_token_minus1();
+        }
+
+        // Refresh QSA KV views (host_kv / ring pointers are invariant, re-verify for safety)
+        for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
+            auto& pkv = impl_->prefill_views_.qsa_kv[q];
+            const auto& ekv = impl_->qsa_kv_views_[q];
+            pkv.d_k_f16 = ekv.d_k_cache;
+            pkv.d_v_f16 = ekv.d_v_cache;
+            pkv.d_idx_k_raw_f16 = ekv.d_idx_k_raw;
+            pkv.d_idx_k_pool_f16 = ekv.d_idx_k_pool;
+            pkv.d_cell_pos_4d = ekv.d_idx_pos_4d;
+            pkv.max_ctx = ekv.max_seq;
+            pkv.idx_raw_ring_capacity = ekv.idx_raw_cap;
+            pkv.vram_ring_capacity = (ekv.vram_kv_cap < ekv.max_seq) ? ekv.vram_kv_cap : 0U;
+            pkv.h_k_host_kv = impl_->state_mgr_.host_kv_k_by_slot(q);
+            pkv.h_v_host_kv = impl_->state_mgr_.host_kv_v_by_slot(q);
+            pkv.h_spill_bounce_pinned = impl_->prefill_pipeline_.config().external_io_bounce_base;
+            pkv.spill_bounce_bytes = impl_->prefill_pipeline_.config().external_io_bounce_bytes;
+        }
+
+        PrefillRequestOptions req{};
+        req.compute_last_logits = (last_token_out != nullptr);
+        req.compute_last_argmax = (last_token_out != nullptr);
+        req.h_all_nextn_out = h_all_nextn_out;
+        req.d_last_logits_out = (last_token_out != nullptr) ? impl_->d_logits_ : nullptr;
+        req.h_last_logits_out = (last_token_out != nullptr) ? last_token_out->h_logits : nullptr;
+
+        PrefillResult pf_res{};
+        if (!impl_->prefill_pipeline_.prefill_sequence(impl_->prefill_views_,
+                                                       tokens,
+                                                       pos_start,
+                                                       n_tokens,
+                                                       req,
+                                                       &pf_res,
+                                                       nullptr,
+                                                       err_out)) {
+            return false;
+        }
+        impl_->last_prefill_timing_ = pf_res.timings;
+
+        // Sync Prefill conv rings -> Engine decode conv banks (bank 0, slots 0..3 / 0..4)
+        // preserving exact n_rs_seq+1 rollback slots across both GDN (30L) and PLE (blk.1)!
+        for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
+            auto& gs = impl_->gdn_states_[s];
+            const float* ring6 = impl_->prefill_gdn_conv_ring6_[s];
+            float* bank0 = gs.d_conv_banks[0];
+            const uint32_t copy_slots = std::min<uint32_t>(gs.num_slots(), 4U);
+            for (uint32_t slot = 0; slot < copy_slots; ++slot) {
+                const uint32_t src_row = 3U - slot;  // slot 0 -> rows[3..5], slot 1 -> rows[2..4], ...
+                if (hipMemcpyAsync(bank0 + static_cast<std::size_t>(slot) * kGdnConvHistory * kGdnConvChannels,
+                                   ring6 + static_cast<std::size_t>(src_row) * kGdnConvChannels,
+                                   static_cast<std::size_t>(kGdnConvHistory) * kGdnConvChannels * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    return set_err(err_out, "prefill_tokens: failed syncing GDN prefill ring -> decode bank");
+                }
+            }
+            gs.conv_bank = 0U;
+            gs.conv_read_slot = 0U;
+            gs.replay_pending = 0U;
+        }
+        {
+            const float* ring16 = impl_->prefill_ple_conv_ring16_;
+            float* bank0 = impl_->ple_state_.d_conv_banks[0];
+            const uint32_t copy_slots = std::min<uint32_t>(impl_->ple_state_.num_slots(), 8U);
+            for (uint32_t slot = 0; slot < copy_slots; ++slot) {
+                const uint32_t src_row = 7U - slot;  // slot 0 -> rows[7..15], slot 1 -> rows[6..14], ...
+                if (hipMemcpyAsync(bank0 + static_cast<std::size_t>(slot) * kPleConvHistory * kHcTotalWidth,
+                                   ring16 + static_cast<std::size_t>(src_row) * kHcTotalWidth,
+                                   static_cast<std::size_t>(kPleConvHistory) * kHcTotalWidth * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    return set_err(err_out, "prefill_tokens: failed syncing PLE prefill ring -> decode bank");
+                }
+            }
+            impl_->ple_state_.conv_bank = 0U;
+            impl_->ple_state_.conv_read_slot = 0U;
+        }
+
+        // Copy final-token h_nextn & result_norm into Engine's canonical device output slots
+        if (pf_res.d_last_res_hc != nullptr) {
+            if (hipMemcpyAsync(impl_->d_res_ping_[0],
+                               pf_res.d_last_res_hc,
+                               kHcTotalWidth * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                return set_err(err_out, "prefill_tokens: failed copying d_last_res_hc");
+            }
+        }
+        if (last_token_out != nullptr && pf_res.d_last_norm != nullptr) {
+            if (hipMemcpyAsync(impl_->d_result_norm_,
+                               pf_res.d_last_norm,
+                               kHiddenDim * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                return set_err(err_out, "prefill_tokens: failed copying d_last_norm");
+            }
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            return set_err(err_out, "prefill_tokens: hipStreamSynchronize failed");
+        }
+
+        if (!impl_->state_mgr_.advance(n_tokens, tokens, /*gdn_replay_added=*/0U)) {
+            return set_err(err_out, "prefill_tokens: StateManager::advance failed");
+        }
+        impl_->prefill_rb1_valid_ = (pos_start + n_tokens >= 2U);
+
+        if (last_token_out != nullptr) {
+            if (pf_res.has_last_argmax) {
+                impl_->h_pinned_greedy_toks_[0] = pf_res.last_argmax_token;
+            }
+            // Note: h_logits was already copied by PrefillPipeline if last_token_out->h_logits != nullptr.
+            float* saved_h_logits = last_token_out->h_logits;
+            last_token_out->h_logits = nullptr;
+            const bool ok = impl_->populate_outputs(
+                /*n_tokens=*/1U, /*compute_lm_head=*/true, /*head_last_token_only=*/true,
+                last_token_out, err_out);
+            last_token_out->h_logits = saved_h_logits;
+            if (!ok) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Short-prompt / fallback path (n_tokens <= 5 or prefill_pipeline disabled):
     // Match llama.cpp qwen4exp.cpp + ROCm RDNA3 prompt batch precision rules:
     const HcPrecisionMode trunk_prec =
         (n_tokens <= 8U)
@@ -4586,6 +4911,7 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
     if (tokens == nullptr || n_tokens == 0U || n_tokens > kMaxVerifyTokens) {
         return set_err(err_out, "forward_decode_tokens requires n_tokens in [1..5]");
     }
+    impl_->prefill_rb1_valid_ = false;
     const bool use_defer = defer_gdn_commit || (n_tokens > 1U);
     if (impl_->active_mode_ == SchedMode::kSync) {
         (void)allow_lfu_update;
@@ -4636,13 +4962,33 @@ bool Engine::rollback_to(uint32_t target_pos) noexcept {
             }
         }
     }
-    for (auto& gs : impl_->gdn_states_) {
-        if (!gs.rollback(rejected)) {
+    if (impl_->prefill_rb1_valid_ && rejected == 1U && impl_->gdn_states_[0].replay_pending == 0U) {
+        // Immediate 1-token rollback right after chunked prefill using preserved S_{T-1} rollback slot!
+        constexpr std::size_t kOneSsmBytes =
+            static_cast<std::size_t>(kGdnHeadsV) * kGdnStateDim * kGdnStateDim * sizeof(float);
+        for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
+            auto& gs = impl_->gdn_states_[s];
+            if (impl_->prefill_gdn_s_rb1_[s] == nullptr ||
+                (gs.conv_read_slot + 1U) > gs.max_rollback ||
+                hipMemcpyAsync(gs.d_state_s, impl_->prefill_gdn_s_rb1_[s], kOneSsmBytes,
+                               hipMemcpyDeviceToDevice, impl_->stream_compute_) != hipSuccess) {
+                return false;
+            }
+            gs.conv_read_slot += 1U;
+        }
+        if (!impl_->ple_state_.rollback(1U)) {
             return false;
         }
-    }
-    if (!impl_->ple_state_.rollback(rejected)) {
-        return false;
+        impl_->prefill_rb1_valid_ = false;
+    } else {
+        for (auto& gs : impl_->gdn_states_) {
+            if (!gs.rollback(rejected)) {
+                return false;
+            }
+        }
+        if (!impl_->ple_state_.rollback(rejected)) {
+            return false;
+        }
     }
     return hipStreamSynchronize(impl_->stream_compute_) == hipSuccess;
 }
@@ -4985,6 +5331,26 @@ const GdnLayerStateGpu& Engine::gdn_state_by_slot(uint32_t gdn_slot) const noexc
 
 const PleConvStateGpu& Engine::ple_state_view() const noexcept {
     return impl_->ple_state_;
+}
+
+bool Engine::prefill_pipeline_enabled() const noexcept {
+    return impl_->prefill_pipeline_.is_initialized();
+}
+
+const PrefillTimingBreakdown& Engine::last_prefill_timing() const noexcept {
+    return impl_->last_prefill_timing_;
+}
+
+const float* Engine::prefill_gdn_rollback_slot1_by_slot(uint32_t gdn_slot) const noexcept {
+    return (gdn_slot < kNumGdnLayers) ? impl_->prefill_gdn_s_rb1_[gdn_slot] : nullptr;
+}
+
+void* Engine::shared_dma_ring_host_base() noexcept {
+    return impl_->shared_dma_ring_.host_base();
+}
+
+std::size_t Engine::shared_dma_ring_bytes() const noexcept {
+    return impl_->shared_dma_ring_.capacity();
 }
 
 }  // namespace xcal

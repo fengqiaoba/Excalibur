@@ -273,6 +273,7 @@ int main(int argc, char** argv) {
     cfg.pin_master_to_cpu0 = true;
     cfg.pre_capture_hip_graphs = true;
     cfg.include_mtp_kv_layer = false;  // 40-layer trunk test (10 QSA layers = 808.73 MiB State)
+    cfg.enable_prefill_pipeline = false;  // M3.1/M4.1 decode-only regression (M6.2 tested by test_e2e_prefill)
 
     Engine engine;
     std::string err;

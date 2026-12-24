@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 #include "src/hip/hip_utils.hpp"
 #include "xcal/hip_ops.hpp"
@@ -247,8 +249,9 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE uint32_t kv_cache_slot(uint32_t abs_pos,
 // 3. Stage 1 & 2: Q/K Norm + IMRoPE + FP16 KV Cache + 4-Token Mean-Pool Indexer
 // ============================================================================
 
+template <bool QGateIsBf16 = false>
 __global__ __launch_bounds__(256, 2) void k_qsa_qkv_norm_imrope_cache(
-    const float* XCAL_RESTRICT d_q_gate_full,   // [C, 8192]
+    const void* XCAL_RESTRICT d_q_gate_full,    // [C, 8192] F32 or BF16
     const float* XCAL_RESTRICT d_k_raw,         // [C, 512]
     const float* XCAL_RESTRICT d_v_raw,         // [C, 512]
     const float* XCAL_RESTRICT w_q_norm,        // [256]
@@ -282,7 +285,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_qkv_norm_imrope_cache(
 
     if (sub < kAttnHeadsQ) {
         const uint32_t h = sub;
-        const float* qg_head = d_q_gate_full + static_cast<std::size_t>(tok) * kAttnQGateWidth + h * 512U;
+        const std::size_t qg_off = static_cast<std::size_t>(tok) * kAttnQGateWidth + h * 512U;
         float* gate_dst = d_gate_f32 + static_cast<std::size_t>(tok) * kAttnOutWidth + h * 256U;
 
         float qv[8];
@@ -290,10 +293,19 @@ __global__ __launch_bounds__(256, 2) void k_qsa_qkv_norm_imrope_cache(
         #pragma unroll
         for (uint32_t i = 0; i < 8U; ++i) {
             const uint32_t d = lane + i * 32U;
-            const float x = qg_head[d];
+            float x, g_val;
+            if constexpr (QGateIsBf16) {
+                const bf16_t* qg_b = static_cast<const bf16_t*>(d_q_gate_full) + qg_off;
+                x = hip_detail::dev_bf16_bits_to_f32(qg_b[d].bits);
+                g_val = hip_detail::dev_bf16_bits_to_f32(qg_b[256U + d].bits);
+            } else {
+                const float* qg_f = static_cast<const float*>(d_q_gate_full) + qg_off;
+                x = qg_f[d];
+                g_val = qg_f[256U + d];
+            }
             qv[i] = x;
             sq += x * x;
-            gate_dst[d] = qg_head[256U + d];
+            gate_dst[d] = g_val;
         }
         sq = hip_detail::wave32_sum_f32(sq);
         const float inv_rms = rsqrtf(sq * (1.0f / 256.0f) + eps);
@@ -366,8 +378,9 @@ __global__ __launch_bounds__(256, 2) void k_qsa_write_idx_k_raw(
     const int32_t* XCAL_RESTRICT d_inp_pos_4d,   // optional [4, C]
     uint32_t pos_start,
     uint32_t n_tokens,
-    fp16_t* XCAL_RESTRICT d_idx_k_raw_f16,       // [max_ctx, 128]
-    int32_t* XCAL_RESTRICT d_cell_pos_4d) {      // optional [max_ctx, 4]
+    uint32_t idx_raw_ring_cap,                   // 0 = linear, >0 = ring wrap
+    fp16_t* XCAL_RESTRICT d_idx_k_raw_f16,       // [cap, 128]
+    int32_t* XCAL_RESTRICT d_cell_pos_4d) {      // optional [cap, 4]
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t total = n_tokens * kIndexerDim;
@@ -375,13 +388,14 @@ __global__ __launch_bounds__(256, 2) void k_qsa_write_idx_k_raw(
         const uint32_t tok = idx >> 7U;
         const uint32_t d = idx & 127U;
         const uint32_t abs_pos = pos_start + tok;
-        d_idx_k_raw_f16[static_cast<std::size_t>(abs_pos) * kIndexerDim + d] =
+        const uint32_t slot = kv_cache_slot(abs_pos, idx_raw_ring_cap);
+        d_idx_k_raw_f16[static_cast<std::size_t>(slot) * kIndexerDim + d] =
             fp16_t{hip_detail::dev_f32_to_f16_bits(d_idx_k_raw[idx])};
 
         if (d == 0U && d_cell_pos_4d != nullptr) {
             int32_t p_t = 0, p_h = 0, p_w = 0, p_e = 0;
             load_tok_pos_4d(d_inp_pos_4d, pos_start, tok, n_tokens, p_t, p_h, p_w, p_e);
-            int32_t* dst_p = d_cell_pos_4d + static_cast<std::size_t>(abs_pos) * 4U;
+            int32_t* dst_p = d_cell_pos_4d + static_cast<std::size_t>(slot) * 4U;
             dst_p[0] = p_t;
             dst_p[1] = p_h;
             dst_p[2] = p_w;
@@ -390,16 +404,17 @@ __global__ __launch_bounds__(256, 2) void k_qsa_write_idx_k_raw(
     }
 #else
     (void)d_idx_k_raw; (void)d_inp_pos_4d; (void)pos_start; (void)n_tokens;
-    (void)d_idx_k_raw_f16; (void)d_cell_pos_4d;
+    (void)idx_raw_ring_cap; (void)d_idx_k_raw_f16; (void)d_cell_pos_4d;
 #endif
 }
 
 __global__ __launch_bounds__(256, 2) void k_qsa_pool4_norm_imrope(
-    const fp16_t* XCAL_RESTRICT d_idx_k_raw_f16,  // [max_ctx, 128]
-    const int32_t* XCAL_RESTRICT d_cell_pos_4d,   // optional [max_ctx, 4]
+    const fp16_t* XCAL_RESTRICT d_idx_k_raw_f16,  // [cap, 128]
+    const int32_t* XCAL_RESTRICT d_cell_pos_4d,   // optional [cap, 4]
     const float* XCAL_RESTRICT w_idx_k_norm,      // [128]
     uint32_t first_new_pool,
     uint32_t n_new_pools,
+    uint32_t idx_raw_ring_cap,                    // 0 = linear, >0 = ring wrap
     fp16_t* XCAL_RESTRICT d_idx_k_pool_f16,       // [max_ctx / 4, 128]
     float* XCAL_RESTRICT d_dbg_pool_k_new,        // optional [n_new_pools, 128]
     float eps) {
@@ -417,7 +432,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_pool4_norm_imrope(
     float mv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
     for (uint32_t r = 0; r < 4U; ++r) {
-        const fp16_t* row = d_idx_k_raw_f16 + static_cast<std::size_t>(first_cell + r) * kIndexerDim;
+        const uint32_t r_slot = kv_cache_slot(first_cell + r, idx_raw_ring_cap);
+        const fp16_t* row = d_idx_k_raw_f16 + static_cast<std::size_t>(r_slot) * kIndexerDim;
         #pragma unroll
         for (uint32_t i = 0; i < 4U; ++i) {
             mv[i] += hip_detail::dev_f16_bits_to_f32(row[lane + i * 32U].bits);
@@ -442,7 +458,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_pool4_norm_imrope(
     int32_t p_h = p_t;
     int32_t p_w = p_t;
     if (d_cell_pos_4d != nullptr) {
-        const int32_t* cp = d_cell_pos_4d + static_cast<std::size_t>(first_cell) * 4U;
+        const uint32_t fc_slot = kv_cache_slot(first_cell, idx_raw_ring_cap);
+        const int32_t* cp = d_cell_pos_4d + static_cast<std::size_t>(fc_slot) * 4U;
         p_t = cp[0];
         p_h = cp[1];
         p_w = cp[2];
@@ -460,8 +477,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_pool4_norm_imrope(
     }
 #else
     (void)d_idx_k_raw_f16; (void)d_cell_pos_4d; (void)w_idx_k_norm;
-    (void)first_new_pool; (void)n_new_pools; (void)d_idx_k_pool_f16;
-    (void)d_dbg_pool_k_new; (void)eps;
+    (void)first_new_pool; (void)n_new_pools; (void)idx_raw_ring_cap;
+    (void)d_idx_k_pool_f16; (void)d_dbg_pool_k_new; (void)eps;
 #endif
 }
 
@@ -729,7 +746,10 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
     }
     __syncthreads();
 
-    // Ascending deterministic sweep -> outputs strictly ascending pool IDs with exact tie-break
+    // Ascending deterministic O(1) Wave32 ballot prefix-sum sweep (100% bit-exact, 20x faster!)
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t lane_mask = (1U << lane) - 1U;
     for (uint32_t p_base = 0; p_base < n_vis_pools; p_base += 256U) {
         const uint32_t p = p_base + tid;
         bool is_gt = false;
@@ -739,26 +759,30 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
             is_gt = (u > thresh_u);
             is_eq = (u == thresh_u);
         }
-        s_eq_flag[tid] = is_eq ? 1U : 0U;
-        __syncthreads();
-
-        // Prefix count of is_eq within this 256-thread block
-        uint32_t eq_before = 0U;
-        if (is_eq) {
-            for (uint32_t j = 0; j < tid; ++j) {
-                eq_before += s_eq_flag[j];
-            }
+        const uint32_t eq_ballot = static_cast<uint32_t>(__ballot(is_eq));
+        if (lane == 0U) {
+            s_eq_flag[wave_id] = static_cast<uint16_t>(__popc(eq_ballot));
         }
-        const bool take = is_gt || (is_eq && (s_ctrl[2] + eq_before < need_eq));
-        s_take_flag[tid] = take ? 1U : 0U;
         __syncthreads();
-
+        uint32_t eq_wave_pref = 0U;
+        #pragma unroll
+        for (uint32_t w = 0; w < 8U; ++w) {
+            if (w < wave_id) eq_wave_pref += s_eq_flag[w];
+        }
+        const uint32_t eq_before = eq_wave_pref + __popc(eq_ballot & lane_mask);
+        const bool take = is_gt || (is_eq && (s_ctrl[2] + eq_before < need_eq));
+        const uint32_t tk_ballot = static_cast<uint32_t>(__ballot(take));
+        if (lane == 0U) {
+            s_take_flag[wave_id] = static_cast<uint16_t>(__popc(tk_ballot));
+        }
+        __syncthreads();
+        uint32_t tk_wave_pref = 0U;
+        #pragma unroll
+        for (uint32_t w = 0; w < 8U; ++w) {
+            if (w < wave_id) tk_wave_pref += s_take_flag[w];
+        }
         if (take) {
-            uint32_t take_before = 0U;
-            for (uint32_t j = 0; j < tid; ++j) {
-                take_before += s_take_flag[j];
-            }
-            const uint32_t out_idx = s_ctrl[3] + take_before;
+            const uint32_t out_idx = s_ctrl[3] + tk_wave_pref + __popc(tk_ballot & lane_mask);
             if (out_idx < kIndexerTopKBlocks) {
                 const int32_t pid = static_cast<int32_t>(p);
                 dst[out_idx] = pid;
@@ -768,13 +792,12 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
             }
         }
         __syncthreads();
-
         if (tid == 0U) {
-            uint32_t blk_eq = 0U;
-            uint32_t blk_take = 0U;
-            for (uint32_t j = 0; j < 256U; ++j) {
-                blk_eq += s_eq_flag[j];
-                blk_take += s_take_flag[j];
+            uint32_t blk_eq = 0U, blk_take = 0U;
+            #pragma unroll
+            for (uint32_t w = 0; w < 8U; ++w) {
+                blk_eq += s_eq_flag[w];
+                blk_take += s_take_flag[w];
             }
             s_ctrl[2] += blk_eq;
             s_ctrl[3] += blk_take;
@@ -790,16 +813,20 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
 // 5. Stage 4: Wave32 WMMA FlashAttention-2 (head_dim = 256, GQA 16:2, 2Q x 8H = 16 rows)
 // ============================================================================
 
-template <bool UseLlamaF16Vkq>
+template <bool UseLlamaF16Vkq, bool HasColdKv = false>
 __global__ __launch_bounds__(128, 2) void k_qsa_prefill_fa2_w32(
     const fp16_t* XCAL_RESTRICT d_q_scaled_f16,   // [C, 16, 256] (pre-scaled by 0.0625f)
     const float* XCAL_RESTRICT d_gate_f32,        // [C, 4096]
-    const fp16_t* XCAL_RESTRICT d_k_cache_f16,    // [max_ctx, 2, 256]
-    const fp16_t* XCAL_RESTRICT d_v_cache_f16,    // [max_ctx, 2, 256]
+    const fp16_t* XCAL_RESTRICT d_k_cache_f16,    // [ring_cap, 2, 256]
+    const fp16_t* XCAL_RESTRICT d_v_cache_f16,    // [ring_cap, 2, 256]
     const int32_t* XCAL_RESTRICT d_top512_pools,  // [C, 512] (sorted ascending when pos > 2050)
     uint32_t pos_start,
     uint32_t n_tokens,
     uint32_t ring_cap,
+    const fp16_t* XCAL_RESTRICT d_cold_k_f16,     // optional staged evicted K blocks
+    const fp16_t* XCAL_RESTRICT d_cold_v_f16,     // optional staged evicted V blocks
+    const int32_t* XCAL_RESTRICT d_pool_to_cold,  // optional [max_pools] -> cold block slot
+    uint32_t evict_cutoff,                        // cells < evict_cutoff fetched from cold slab
     float* XCAL_RESTRICT d_out_gated,             // [C, 4096]
     float* XCAL_RESTRICT d_dbg_pregate) {         // optional [C, 4096]
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1006,7 +1033,20 @@ __global__ __launch_bounds__(128, 2) void k_qsa_prefill_fa2_w32(
                     v1 = (has_q1 && (cell <= pos1)) ? 1U : 0U;
                 }
             }
-            s_cells[tid] = ((v0 | v1) != 0U) ? static_cast<int32_t>(kv_cache_slot(cell, ring_cap)) : 0;
+            int32_t encoded_slot = 0;
+            if ((v0 | v1) != 0U) {
+                if constexpr (HasColdKv) {
+                    if (cell < evict_cutoff) {
+                        const int32_t cb = d_pool_to_cold[cell >> 2U];
+                        encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                    } else {
+                        encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
+                    }
+                } else {
+                    encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
+                }
+            }
+            s_cells[tid] = encoded_slot;
             s_vis0[tid] = v0;
             s_vis1[tid] = v1;
         }
@@ -1019,10 +1059,20 @@ __global__ __launch_bounds__(128, 2) void k_qsa_prefill_fa2_w32(
             const uint32_t kr = lin >> 5U;
             const uint32_t c8 = (lin & 31U) * 8U;
             if ((s_vis0[kr] | s_vis1[kr]) != 0U) {
-                const std::size_t k_off =
-                    (static_cast<std::size_t>(s_cells[kr]) * kAttnHeadsKV + h_kv) * 256U + c8;
-                *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
-                    *reinterpret_cast<const uint4*>(&d_k_cache_f16[k_off]);
+                if constexpr (HasColdKv) {
+                    const int32_t sc = s_cells[kr];
+                    const fp16_t* k_base = (sc >= 0) ? d_k_cache_f16 : d_cold_k_f16;
+                    const uint32_t slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
+                    const std::size_t k_off =
+                        (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
+                        *reinterpret_cast<const uint4*>(&k_base[k_off]);
+                } else {
+                    const std::size_t k_off =
+                        (static_cast<std::size_t>(s_cells[kr]) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
+                        *reinterpret_cast<const uint4*>(&d_k_cache_f16[k_off]);
+                }
             } else {
                 *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) = uint4{0, 0, 0, 0};
             }
@@ -1138,9 +1188,18 @@ __global__ __launch_bounds__(128, 2) void k_qsa_prefill_fa2_w32(
             const uint32_t c8 = (lin & 31U) * 8U;      // 0..248 (dv)
             uint4 pack = uint4{0, 0, 0, 0};
             if ((s_vis0[vr] | s_vis1[vr]) != 0U) {
-                const std::size_t v_off =
-                    (static_cast<std::size_t>(s_cells[vr]) * kAttnHeadsKV + h_kv) * 256U + c8;
-                pack = *reinterpret_cast<const uint4*>(&d_v_cache_f16[v_off]);
+                if constexpr (HasColdKv) {
+                    const int32_t sc = s_cells[vr];
+                    const fp16_t* v_base = (sc >= 0) ? d_v_cache_f16 : d_cold_v_f16;
+                    const uint32_t slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
+                    const std::size_t v_off =
+                        (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    pack = *reinterpret_cast<const uint4*>(&v_base[v_off]);
+                } else {
+                    const std::size_t v_off =
+                        (static_cast<std::size_t>(s_cells[vr]) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    pack = *reinterpret_cast<const uint4*>(&d_v_cache_f16[v_off]);
+                }
             }
             sh.vt_full[c8 + 0U][vr] = static_cast<uint16_t>(pack.x & 0xffffU);
             sh.vt_full[c8 + 1U][vr] = static_cast<uint16_t>(pack.x >> 16U);
@@ -1239,7 +1298,543 @@ __global__ __launch_bounds__(128, 2) void k_qsa_prefill_fa2_w32(
 #else
     (void)d_q_scaled_f16; (void)d_gate_f32; (void)d_k_cache_f16; (void)d_v_cache_f16;
     (void)d_top512_pools; (void)pos_start; (void)n_tokens; (void)ring_cap;
+    (void)d_cold_k_f16; (void)d_cold_v_f16; (void)d_pool_to_cold; (void)evict_cutoff;
     (void)d_out_gated; (void)d_dbg_pregate;
+#endif
+}
+
+// 4-Query Cooperative Wave32 WMMA FlashAttention-2 (4Q x 8H = 32 rows, Block=256 = 8 waves, 1 WG/CU = 8 waves/CU)
+// Halves global K/V bandwidth and V-transpose LDS writes per query with identical CU occupancy and 0 scratch!
+template <bool UseLlamaF16Vkq, bool HasColdKv = false>
+__global__ __launch_bounds__(256, 1) void k_qsa_prefill_fa2_w32_q4(
+    const fp16_t* XCAL_RESTRICT d_q_scaled_f16,
+    const float* XCAL_RESTRICT d_gate_f32,
+    const fp16_t* XCAL_RESTRICT d_k_cache_f16,
+    const fp16_t* XCAL_RESTRICT d_v_cache_f16,
+    const int32_t* XCAL_RESTRICT d_top512_pools,
+    uint32_t pos_start,
+    uint32_t n_tokens,
+    uint32_t ring_cap,
+    const fp16_t* XCAL_RESTRICT d_cold_k_f16,
+    const fp16_t* XCAL_RESTRICT d_cold_v_f16,
+    const int32_t* XCAL_RESTRICT d_pool_to_cold,
+    uint32_t evict_cutoff,
+    float* XCAL_RESTRICT d_out_gated,
+    float* XCAL_RESTRICT d_dbg_pregate,
+    bf16_t* XCAL_RESTRICT d_out_bf16 = nullptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ uint16_t s_Q[32][264];             // 16,896 B
+    __shared__ uint16_t s_P[32][40];              //  2,560 B
+    __shared__ uint32_t s_merged[2052];           //  8,208 B (blk_id[27:0] | vis_mask[31:28])
+    __shared__ uint32_t s_n_merged;               //      4 B
+    __shared__ uint32_t s_n_pair[2];              //      8 B
+    __shared__ int32_t s_cells[32];               //    128 B
+    __shared__ uint8_t s_vis[32];                 //     32 B
+    __shared__ float s_m_prev[2][32];             //    256 B
+    __shared__ float s_l_sum[2][32];              //    256 B
+    __shared__ float s_scale_prev[2][32];         //    256 B
+
+    union SharedKvQ4 {
+        struct {
+            uint32_t pair0[1028];
+            uint32_t pair1[1028];
+            uint32_t topA[516];
+            uint32_t topB[516];
+            uint32_t new_mask[36];
+            uint32_t word_pref[38];
+            uint16_t lb_a[1028];
+        } mg;                                     // 14,704 B
+        uint16_t k_full[32][264];                 // 16,896 B
+        uint16_t vt_full[256U * 34U + 32U * 2U];  // 17,536 B (row*34 + (row>>3)*2 + col -> gcd(137,32)=1 0-BC!)
+        float kq_logits[2][32][36];               //  9,216 B (split d_half planes -> -2 barriers/step!)
+        float vkq_part1[16][260];                 // 16,640 B
+    };
+    __shared__ SharedKvQ4 sh;                     // Total LDS = 46,140 B < 48 KiB
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t idx = lane & 15U;
+    const uint32_t half = lane >> 4U;
+
+    const uint32_t q0 = blockIdx.x * 4U;
+    if (q0 >= n_tokens) return;
+    const uint32_t h_kv = blockIdx.y;
+    const uint32_t h_base = h_kv * kAttnGqaRatio;
+
+    const bool has_q1 = (q0 + 1U < n_tokens);
+    const bool has_q2 = (q0 + 2U < n_tokens);
+    const bool has_q3 = (q0 + 3U < n_tokens);
+    const uint32_t pos0 = pos_start + q0;
+    const uint32_t pos1 = has_q1 ? (pos_start + q0 + 1U) : pos0;
+    const uint32_t pos2 = has_q2 ? (pos_start + q0 + 2U) : pos1;
+    const uint32_t pos3 = has_q3 ? (pos_start + q0 + 3U) : pos2;
+
+    const uint32_t q_pair = wave_id >> 2U;
+    const uint32_t q_row_base = q_pair * 16U;
+    const uint32_t d_half = ((wave_id >> 1U) & 1U) * 128U;
+    const uint32_t kv_sub = wave_id & 1U;
+
+    #pragma unroll
+    for (uint32_t ld = 0; ld < 4U; ++ld) {
+        const uint32_t lin = tid + ld * 256U;
+        const uint32_t qr = lin >> 5U;
+        const uint32_t c8 = (lin & 31U) * 8U;
+        const uint32_t qi = qr >> 3U;
+        if (q0 + qi < n_tokens) {
+            const uint32_t hq = h_base + (qr & 7U);
+            *reinterpret_cast<uint4*>(&s_Q[qr][c8]) =
+                *reinterpret_cast<const uint4*>(
+                    &d_q_scaled_f16[(static_cast<std::size_t>(q0 + qi) * kAttnHeadsQ + hq) * 256U + c8]);
+        } else {
+            *reinterpret_cast<uint4*>(&s_Q[qr][c8]) = uint4{0, 0, 0, 0};
+        }
+    }
+    #pragma unroll
+    for (uint32_t u = 0; u < 4U; ++u) {
+        const uint32_t lin = tid + u * 256U;
+        s_P[lin >> 5U][lin & 31U] = 0U;
+    }
+    if (tid < 64U) {
+        const uint32_t ks = tid >> 5U;
+        const uint32_t qr = tid & 31U;
+        s_m_prev[ks][qr] = -0x1.fffffep+126f;
+        s_l_sum[ks][qr] = 0.0f;
+        s_scale_prev[ks][qr] = 0.0f;
+    }
+    __syncthreads();
+
+    v16h vkq_h16[4];
+    v8f vkq_f32[8];
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        #pragma unroll
+        for (int l = 0; l < 16; ++l) {
+            vkq_h16[g][l] = static_cast<_Float16>(0.0f);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        vkq_f32[t] = v8f{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    }
+
+    const uint32_t np0 = (pos0 + 1U) >> 2U; const bool tl0 = (((pos0 + 1U) & 3U) != 0U); const bool sp0 = (np0 > 512U);
+    const uint32_t np1 = (pos1 + 1U) >> 2U; const bool tl1 = (((pos1 + 1U) & 3U) != 0U); const bool sp1 = has_q1 && (np1 > 512U);
+    const uint32_t np2 = (pos2 + 1U) >> 2U; const bool tl2 = (((pos2 + 1U) & 3U) != 0U); const bool sp2 = has_q2 && (np2 > 512U);
+    const uint32_t np3 = (pos3 + 1U) >> 2U; const bool tl3 = (((pos3 + 1U) & 3U) != 0U); const bool sp3 = has_q3 && (np3 > 512U);
+    const bool any_sparse = sp0 || sp1 || sp2 || sp3;
+
+    uint32_t n_merged = (pos3 >> 2U) + 1U;
+    if (any_sparse) {
+        auto load_q_u32 = [&](uint32_t qi, bool has_qi, uint32_t posi, uint32_t npi, bool tli, bool spi,
+                              uint32_t bit_mask, uint32_t* dst) -> uint32_t {
+            if (!has_qi) return 0U;
+            const uint32_t cnt = spi ? 512U : npi;
+            const int32_t* p_src = spi ? (d_top512_pools + static_cast<std::size_t>(q0 + qi) * 512U) : nullptr;
+            for (uint32_t i = tid; i < cnt; i += 256U) {
+                const uint32_t bid = spi ? static_cast<uint32_t>(p_src[i]) : i;
+                dst[i] = bid | bit_mask;
+            }
+            if (tid == 0U && tli) {
+                dst[cnt] = (posi >> 2U) | bit_mask;
+            }
+            return cnt + (tli ? 1U : 0U);
+        };
+
+        auto merge_u32 = [&](const uint32_t* src_a, uint32_t na,
+                             const uint32_t* src_b, uint32_t nb,
+                             uint32_t* dst, uint32_t* n_out_ptr) {
+            if (tid < 36U) sh.mg.new_mask[tid] = 0U;
+            __syncthreads();
+            for (uint32_t j = tid; j < nb; j += 256U) {
+                const uint32_t key = src_b[j] & 0x0fffffffU;
+                uint32_t lo = 0U, hi = na;
+                while (lo < hi) {
+                    const uint32_t mid = (lo + hi) >> 1U;
+                    if ((src_a[mid] & 0x0fffffffU) < key) lo = mid + 1U;
+                    else hi = mid;
+                }
+                sh.mg.lb_a[j] = static_cast<uint16_t>(lo);
+                if (!(lo < na && (src_a[lo] & 0x0fffffffU) == key)) {
+                    atomicOr(&sh.mg.new_mask[j >> 5U], 1U << (j & 31U));
+                }
+            }
+            __syncthreads();
+            if (tid == 0U) {
+                uint32_t acc = 0U;
+                #pragma unroll
+                for (uint32_t w = 0U; w < 36U; ++w) {
+                    sh.mg.word_pref[w] = acc;
+                    acc += static_cast<uint32_t>(__popc(sh.mg.new_mask[w]));
+                }
+                sh.mg.word_pref[36] = acc;
+                *n_out_ptr = na + acc;
+            }
+            __syncthreads();
+            auto pref_new_b = [&](uint32_t idx_b) -> uint32_t {
+                const uint32_t w = idx_b >> 5U;
+                const uint32_t b = idx_b & 31U;
+                return sh.mg.word_pref[w] +
+                       static_cast<uint32_t>(__popc(sh.mg.new_mask[w] & ((1U << b) - 1U)));
+            };
+            for (uint32_t i = tid; i < na; i += 256U) {
+                const uint32_t va = src_a[i];
+                const uint32_t key = va & 0x0fffffffU;
+                uint32_t lo = 0U, hi = nb;
+                while (lo < hi) {
+                    const uint32_t mid = (lo + hi) >> 1U;
+                    if ((src_b[mid] & 0x0fffffffU) < key) lo = mid + 1U;
+                    else hi = mid;
+                }
+                const uint32_t extra = (lo < nb && (src_b[lo] & 0x0fffffffU) == key) ? (src_b[lo] & 0xf0000000U) : 0U;
+                dst[i + pref_new_b(lo)] = va | extra;
+            }
+            for (uint32_t j = tid; j < nb; j += 256U) {
+                if (((sh.mg.new_mask[j >> 5U] >> (j & 31U)) & 1U) != 0U) {
+                    dst[static_cast<uint32_t>(sh.mg.lb_a[j]) + pref_new_b(j)] = src_b[j];
+                }
+            }
+            __syncthreads();
+        };
+
+        const uint32_t n0 = load_q_u32(0U, true, pos0, np0, tl0, sp0, 0x10000000U, sh.mg.topA);
+        const uint32_t n1 = load_q_u32(1U, has_q1, pos1, np1, tl1, sp1, 0x20000000U, sh.mg.topB);
+        merge_u32(sh.mg.topA, n0, sh.mg.topB, n1, sh.mg.pair0, &s_n_pair[0]);
+
+        const uint32_t n2 = load_q_u32(2U, has_q2, pos2, np2, tl2, sp2, 0x40000000U, sh.mg.topA);
+        const uint32_t n3 = load_q_u32(3U, has_q3, pos3, np3, tl3, sp3, 0x80000000U, sh.mg.topB);
+        merge_u32(sh.mg.topA, n2, sh.mg.topB, n3, sh.mg.pair1, &s_n_pair[1]);
+
+        merge_u32(sh.mg.pair0, s_n_pair[0], sh.mg.pair1, s_n_pair[1], s_merged, &s_n_merged);
+        n_merged = s_n_merged;
+    }
+
+    const uint32_t n_steps = (n_merged + 7U) >> 3U;
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        if (tid < 32U) {
+            const uint32_t blk_i = step * 8U + (tid >> 2U);
+            const uint32_t r = tid & 3U;
+            uint8_t vm = 0U;
+            uint32_t cell = 0U;
+            if (blk_i < n_merged) {
+                if (any_sparse) {
+                    const uint32_t pk = s_merged[blk_i];
+                    cell = (pk & 0x0fffffffU) * 4U + r;
+                    if (((pk & 0x10000000U) != 0U) && (cell <= pos0)) vm |= 1U;
+                    if (((pk & 0x20000000U) != 0U) && has_q1 && (cell <= pos1)) vm |= 2U;
+                    if (((pk & 0x40000000U) != 0U) && has_q2 && (cell <= pos2)) vm |= 4U;
+                    if (((pk & 0x80000000U) != 0U) && has_q3 && (cell <= pos3)) vm |= 8U;
+                } else {
+                    cell = blk_i * 4U + r;
+                    if (cell <= pos0) vm |= 1U;
+                    if (has_q1 && (cell <= pos1)) vm |= 2U;
+                    if (has_q2 && (cell <= pos2)) vm |= 4U;
+                    if (has_q3 && (cell <= pos3)) vm |= 8U;
+                }
+            }
+            int32_t encoded_slot = 0;
+            if (vm != 0U) {
+                if constexpr (HasColdKv) {
+                    if (cell < evict_cutoff) {
+                        const int32_t cb = d_pool_to_cold[cell >> 2U];
+                        encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                    } else {
+                        encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
+                    }
+                } else {
+                    encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
+                }
+            }
+            s_cells[tid] = encoded_slot;
+            s_vis[tid] = vm;
+        }
+        __syncthreads();
+
+        // 1. Coalesced load of K[32, 256] (only 4 uint4 loads/thread)
+        #pragma unroll
+        for (uint32_t ld = 0; ld < 4U; ++ld) {
+            const uint32_t lin = tid + ld * 256U;
+            const uint32_t kr = lin >> 5U;
+            const uint32_t c8 = (lin & 31U) * 8U;
+            if (s_vis[kr] != 0U) {
+                if constexpr (HasColdKv) {
+                    const int32_t sc = s_cells[kr];
+                    const fp16_t* k_base = (sc >= 0) ? d_k_cache_f16 : d_cold_k_f16;
+                    const uint32_t slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
+                    const std::size_t k_off =
+                        (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
+                        *reinterpret_cast<const uint4*>(&k_base[k_off]);
+                } else {
+                    const std::size_t k_off =
+                        (static_cast<std::size_t>(s_cells[kr]) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
+                        *reinterpret_cast<const uint4*>(&d_k_cache_f16[k_off]);
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) = uint4{0, 0, 0, 0};
+            }
+        }
+        __syncthreads();
+
+        v8f kq_acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const uint32_t kv_w = kv_sub * 16U;
+        #pragma unroll
+        for (uint32_t ks = 0; ks < 128U; ks += 16U) {
+            v16h qa{}, kb{};
+            __builtin_memcpy(&qa, &s_Q[q_row_base + idx][d_half + ks], 32);
+            __builtin_memcpy(&kb, &sh.k_full[kv_w + idx][d_half + ks], 32);
+            kq_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, kq_acc);
+        }
+        __syncthreads();
+
+        // Issue V[32, 256] global loads before Softmax for F16 VKQ (0 scratch; F32 VKQ loads after to keep 0 scratch!)
+        uint4 v_reg[4];
+        if constexpr (UseLlamaF16Vkq) {
+            #pragma unroll
+            for (uint32_t ld = 0; ld < 4U; ++ld) {
+                const uint32_t lin = tid + ld * 256U;
+                const uint32_t vr = lin >> 5U;
+                const uint32_t c8 = (lin & 31U) * 8U;
+                if (s_vis[vr] != 0U) {
+                    if constexpr (HasColdKv) {
+                        const int32_t sc = s_cells[vr];
+                        const fp16_t* v_base = (sc >= 0) ? d_v_cache_f16 : d_cold_v_f16;
+                        const uint32_t slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
+                        const std::size_t v_off =
+                            (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
+                        v_reg[ld] = *reinterpret_cast<const uint4*>(&v_base[v_off]);
+                    } else {
+                        const std::size_t v_off =
+                            (static_cast<std::size_t>(s_cells[vr]) * kAttnHeadsKV + h_kv) * 256U + c8;
+                        v_reg[ld] = *reinterpret_cast<const uint4*>(&d_v_cache_f16[v_off]);
+                    }
+                } else {
+                    v_reg[ld] = uint4{0, 0, 0, 0};
+                }
+            }
+        }
+
+        // Write both d_half planes simultaneously -> ONLY 1 barrier instead of 3!
+        const uint32_t kv_col = kv_w + idx;
+        const uint32_t d_plane = d_half >> 7U;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t qr = q_row_base + static_cast<uint32_t>(i * 2) + half;
+            sh.kq_logits[d_plane][qr][kv_col] = kq_acc[i];
+        }
+        __syncthreads();
+
+        // 2. Online Softmax (16 half-warps x 4 passes = 64 pairs, reading both d_half planes)
+        const uint32_t hw_id = wave_id * 2U + half;
+        const uint32_t kv_s = hw_id & 1U;
+        const uint32_t q_grp = hw_id >> 1U;
+        const uint32_t kv_c = kv_s * 16U + idx;
+        const uint8_t vm_c = s_vis[kv_c];
+        #pragma unroll
+        for (uint32_t p = 0; p < 4U; ++p) {
+            const uint32_t qr = q_grp + p * 8U;
+            const uint8_t vis = (vm_c >> (qr >> 3U)) & 1U;
+            const float v = (vis != 0U)
+                                ? (sh.kq_logits[0][qr][kv_c] + sh.kq_logits[1][qr][kv_c])
+                                : -INFINITY;
+            float rmax = v;
+            #pragma unroll
+            for (int off = 8; off >= 1; off >>= 1) {
+                rmax = fmaxf(rmax, __shfl_xor(rmax, off, 32));
+            }
+
+            const float m_old = s_m_prev[kv_s][qr];
+            float m_new = m_old;
+            float sc_prev = 1.0f;
+            float p_sum = 0.0f;
+
+            if (rmax > -INFINITY) {
+                const float cand = UseLlamaF16Vkq ? (rmax + kLlamaCppFattnMaxOffset) : rmax;
+                m_new = fmaxf(m_old, cand);
+                constexpr float kLog2E = 1.4426950408889634f;
+                const float md = m_old - m_new;
+                sc_prev = (UseLlamaF16Vkq && md < -20.0f) ? 0.0f : exp2f(md * kLog2E);
+
+                const float pf = (v > -INFINITY) ? exp2f((v - m_new) * kLog2E) : 0.0f;
+                const uint16_t ph_bits = hip_detail::dev_f32_to_f16_bits(pf);
+                s_P[qr][kv_c] = ph_bits;
+                p_sum = UseLlamaF16Vkq ? pf : hip_detail::dev_f16_bits_to_f32(ph_bits);
+                #pragma unroll
+                for (int off = 8; off >= 1; off >>= 1) {
+                    p_sum += __shfl_xor(p_sum, off, 32);
+                }
+            } else {
+                s_P[qr][kv_c] = 0U;
+            }
+
+            if (idx == 0U) {
+                s_m_prev[kv_s][qr] = m_new;
+                s_l_sum[kv_s][qr] = sc_prev * s_l_sum[kv_s][qr] + p_sum;
+                s_scale_prev[kv_s][qr] = sc_prev;
+            }
+        }
+        __syncthreads();
+
+        // 3. Rescale VKQ for this lane query row and kv_sub
+        const float my_sc = s_scale_prev[kv_sub][q_row_base + idx];
+        if constexpr (UseLlamaF16Vkq) {
+            const _Float16 sc_h = static_cast<_Float16>(my_sc);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                #pragma unroll
+                for (int l = 0; l < 16; ++l) {
+                    vkq_h16[g][l] *= sc_h;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    vkq_f32[t][l] *= my_sc;
+                }
+            }
+        }
+
+        // Bank-conflict-free transpose V[32, 256] -> sh.vt_full (stride 34 + 2 every 8 rows -> gcd(137,32)=1!)
+        #pragma unroll
+        for (uint32_t ld = 0; ld < 4U; ++ld) {
+            const uint32_t lin = tid + ld * 256U;
+            const uint32_t vr = lin >> 5U;
+            const uint32_t lane32 = lin & 31U;
+            const uint32_t base_v = lane32 * (8U * 34U + 2U) + vr;
+            uint4 pack = uint4{0, 0, 0, 0};
+            if constexpr (UseLlamaF16Vkq) {
+                pack = v_reg[ld];
+            } else if (s_vis[vr] != 0U) {
+                const uint32_t c8 = lane32 * 8U;
+                if constexpr (HasColdKv) {
+                    const int32_t sc = s_cells[vr];
+                    const fp16_t* v_base = (sc >= 0) ? d_v_cache_f16 : d_cold_v_f16;
+                    const uint32_t slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
+                    const std::size_t v_off =
+                        (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    pack = *reinterpret_cast<const uint4*>(&v_base[v_off]);
+                } else {
+                    const std::size_t v_off =
+                        (static_cast<std::size_t>(s_cells[vr]) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    pack = *reinterpret_cast<const uint4*>(&d_v_cache_f16[v_off]);
+                }
+            }
+            sh.vt_full[base_v + 0U * 34U] = static_cast<uint16_t>(pack.x & 0xffffU);
+            sh.vt_full[base_v + 1U * 34U] = static_cast<uint16_t>(pack.x >> 16U);
+            sh.vt_full[base_v + 2U * 34U] = static_cast<uint16_t>(pack.y & 0xffffU);
+            sh.vt_full[base_v + 3U * 34U] = static_cast<uint16_t>(pack.y >> 16U);
+            sh.vt_full[base_v + 4U * 34U] = static_cast<uint16_t>(pack.z & 0xffffU);
+            sh.vt_full[base_v + 5U * 34U] = static_cast<uint16_t>(pack.z >> 16U);
+            sh.vt_full[base_v + 6U * 34U] = static_cast<uint16_t>(pack.w & 0xffffU);
+            sh.vt_full[base_v + 7U * 34U] = static_cast<uint16_t>(pack.w >> 16U);
+        }
+        __syncthreads();
+
+        v16h pb{};
+        __builtin_memcpy(&pb, &s_P[q_row_base + idx][kv_w], 32);
+
+        #pragma unroll
+        for (uint32_t g = 0; g < 4U; ++g) {
+            const uint32_t r0 = d_half + g * 32U + idx;
+            const uint32_t r1 = r0 + 16U;
+            v16h va0{}, va1{};
+            __builtin_memcpy(&va0, &sh.vt_full[r0 * 34U + (r0 >> 3U) * 2U + kv_w], 32);
+            __builtin_memcpy(&va1, &sh.vt_full[r1 * 34U + (r1 >> 3U) * 2U + kv_w], 32);
+
+            if constexpr (UseLlamaF16Vkq) {
+                vkq_h16[g] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(va0, pb, vkq_h16[g], false);
+                vkq_h16[g] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32(va1, pb, vkq_h16[g], true);
+            } else {
+                vkq_f32[g * 2U + 0U] =
+                    __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va0, pb, vkq_f32[g * 2U + 0U]);
+                vkq_f32[g * 2U + 1U] =
+                    __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va1, pb, vkq_f32[g * 2U + 1U]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 4. Epilogue: reuse sh.vkq_part1[16][260] sequentially for q_pair = 0 then q_pair = 1
+    #pragma clang loop unroll(disable)
+    for (uint32_t qp = 0; qp < 2U; ++qp) {
+        const uint32_t qi = qp * 2U + ((idx >= 8U) ? 1U : 0U);
+        const bool active_q = (q0 + qi < n_tokens);
+        if (q_pair == qp && kv_sub == 1U && active_q) {
+            #pragma unroll
+            for (uint32_t g = 0; g < 4U; ++g) {
+                const uint32_t dv_base = d_half + g * 32U;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t dv0 = dv_base + static_cast<uint32_t>(i * 2) + half;
+                    const uint32_t dv1 = dv0 + 16U;
+                    if constexpr (UseLlamaF16Vkq) {
+                        sh.vkq_part1[idx][dv0] = static_cast<float>(vkq_h16[g][i * 2 + 0]);
+                        sh.vkq_part1[idx][dv1] = static_cast<float>(vkq_h16[g][i * 2 + 1]);
+                    } else {
+                        sh.vkq_part1[idx][dv0] = vkq_f32[g * 2U + 0U][i];
+                        sh.vkq_part1[idx][dv1] = vkq_f32[g * 2U + 1U][i];
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (q_pair == qp && kv_sub == 0U && active_q) {
+            const uint32_t qt = q0 + qi;
+            const uint32_t hq = h_base + (idx & 7U);
+            const uint32_t qr_glob = qp * 16U + idx;
+            const float m0 = s_m_prev[0][qr_glob];
+            const float m1 = s_m_prev[1][qr_glob];
+            const float m_comb = fmaxf(m0, m1);
+            const float cms0 = expf(m0 - m_comb);
+            const float cms1 = expf(m1 - m_comb);
+            const float lsum = cms0 * s_l_sum[0][qr_glob] + cms1 * s_l_sum[1][qr_glob];
+            const float inv_l = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+            const std::size_t out_base = static_cast<std::size_t>(qt) * kAttnOutWidth + hq * 256U;
+
+            auto write_elem = [&](uint32_t dv, float part0) {
+                const float raw_vkq = part0 * cms0 + sh.vkq_part1[idx][dv] * cms1;
+                const float pre = raw_vkq * inv_l;
+                if (d_dbg_pregate != nullptr) {
+                    d_dbg_pregate[out_base + dv] = pre;
+                }
+                const float gv = d_gate_f32[out_base + dv];
+                const float gated = pre * hip_detail::dev_sigmoid(gv);
+                if (d_out_bf16 != nullptr) {
+                    d_out_bf16[out_base + dv] = bf16_t::from_f32(gated);
+                } else {
+                    d_out_gated[out_base + dv] = gated;
+                }
+            };
+
+            #pragma unroll
+            for (uint32_t g = 0; g < 4U; ++g) {
+                const uint32_t dv_base = d_half + g * 32U;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t dv0 = dv_base + static_cast<uint32_t>(i * 2) + half;
+                    const uint32_t dv1 = dv0 + 16U;
+                    if constexpr (UseLlamaF16Vkq) {
+                        write_elem(dv0, static_cast<float>(vkq_h16[g][i * 2 + 0]));
+                        write_elem(dv1, static_cast<float>(vkq_h16[g][i * 2 + 1]));
+                    } else {
+                        write_elem(dv0, vkq_f32[g * 2U + 0U][i]);
+                        write_elem(dv1, vkq_f32[g * 2U + 1U][i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)d_q_scaled_f16; (void)d_gate_f32; (void)d_k_cache_f16; (void)d_v_cache_f16;
+    (void)d_top512_pools; (void)pos_start; (void)n_tokens; (void)ring_cap;
+    (void)d_cold_k_f16; (void)d_cold_v_f16; (void)d_pool_to_cold; (void)evict_cutoff;
+    (void)d_out_gated; (void)d_dbg_pregate; (void)d_out_bf16;
 #endif
 }
 
@@ -1258,7 +1853,7 @@ bool QsaPrefillWorkspaceGpu::bind(void* dev_buf,
         return false;
     }
     const std::size_t c = max_chunk;
-    const std::size_t qt = score_tile_q_for(max_chunk);
+    const std::size_t qt = score_tile_q_for(max_chunk, max_ctx);
     const uint32_t mp = pad_pools(max_ctx);
     auto* p = static_cast<uint8_t*>(dev_buf);
 
@@ -1278,6 +1873,7 @@ bool QsaPrefillWorkspaceGpu::bind(void* dev_buf,
     d_idx_q_f16 = static_cast<fp16_t*>(take(c * (kIndexerHeadsQ * kIndexerDim) * sizeof(fp16_t)));
     d_idx_scores = static_cast<float*>(take(qt * static_cast<std::size_t>(mp) * sizeof(float)));
     d_top512_pools = static_cast<int32_t*>(take(c * kIndexerTopKBlocks * sizeof(int32_t)));
+    d_pool_to_cold_slot = static_cast<int32_t*>(take(static_cast<std::size_t>(mp) * sizeof(int32_t)));
 
     max_chunk_tokens = max_chunk;
     max_pools_padded = mp;
@@ -1302,7 +1898,9 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                const QsaPrefillDebugOutGpu* dbg,
                                QsaFa2AccumMode accum_mode,
                                float eps,
-                               hipStream_t stream) noexcept {
+                               hipStream_t stream,
+                               bf16_t* d_out_bf16_direct,
+                               const bf16_t* d_q_gate_bf16) noexcept {
     if (n_tokens == 0U) {
         return hipSuccess;
     }
@@ -1332,7 +1930,8 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
 
     const bool use_dense_f16 = (pos_end >= 512U);
 
-    if (qg_ptr == nullptr) {
+    const bool qg_is_bf16 = (d_q_gate_bf16 != nullptr && qg_ptr == nullptr);
+    if (!qg_is_bf16 && qg_ptr == nullptr) {
         if (d_hc_mixed == nullptr || weights.w_q_gate_bf16 == nullptr) return hipErrorInvalidValue;
         XCAL_HIP_RETURN_IF_ERR(launch_qsa_bf16_proj(
             weights.w_q_gate_bf16, kAttnQGateWidth, kHiddenDim, d_hc_mixed, n_tokens, use_dense_f16, ws.d_q_gate_proj, stream));
@@ -1367,15 +1966,85 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
     // 2. Q/K RMSNorm + Partial IMRoPE + Append FP16 KV Cache
     const uint32_t qkv_items = n_tokens * (kAttnHeadsQ + kAttnHeadsKV);
     const bool llama_f16_q = (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq);
-    k_qsa_qkv_norm_imrope_cache<<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
-        qg_ptr, k_ptr, v_ptr, weights.w_q_norm_f32, weights.w_k_norm_f32,
-        d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
-        ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
-        dbg ? dbg->d_q_rot : nullptr, dbg ? dbg->d_k_rot : nullptr,
-        llama_f16_q, eps);
+    if (qg_is_bf16) {
+        k_qsa_qkv_norm_imrope_cache<true><<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
+            d_q_gate_bf16, k_ptr, v_ptr, weights.w_q_norm_f32, weights.w_k_norm_f32,
+            d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+            ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+            dbg ? dbg->d_q_rot : nullptr, dbg ? dbg->d_k_rot : nullptr,
+            llama_f16_q, eps);
+    } else {
+        k_qsa_qkv_norm_imrope_cache<false><<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
+            qg_ptr, k_ptr, v_ptr, weights.w_q_norm_f32, weights.w_k_norm_f32,
+            d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+            ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+            dbg ? dbg->d_q_rot : nullptr, dbg ? dbg->d_k_rot : nullptr,
+            llama_f16_q, eps);
+    }
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
-    // Optional Tier-512K host spill hook (async D2H pinned mirror or custom M7.1 callback)
+    // Helper: bounce D2H/H2D through borrowed pinned buffer when available (0 B hidden ROCm GTT!)
+    auto copy_d2h_bounced = [&](void* h_dst, const void* d_src, std::size_t nbytes, hipStream_t st) -> hipError_t {
+        if (nbytes == 0U) return hipSuccess;
+        if (kv_cache.h_spill_bounce_pinned == nullptr || kv_cache.spill_bounce_bytes == 0U) {
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_dst, d_src, nbytes, hipMemcpyDeviceToHost, st));
+            return hipStreamSynchronize(st);
+        }
+        std::size_t off = 0U;
+        auto* dst_b = static_cast<uint8_t*>(h_dst);
+        const auto* src_b = static_cast<const uint8_t*>(d_src);
+        while (off < nbytes) {
+            const std::size_t step = std::min(kv_cache.spill_bounce_bytes, nbytes - off);
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(kv_cache.h_spill_bounce_pinned, src_b + off,
+                                                  step, hipMemcpyDeviceToHost, st));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(st));
+            std::memcpy(dst_b + off, kv_cache.h_spill_bounce_pinned, step);
+            off += step;
+        }
+        return hipSuccess;
+    };
+    auto copy_h2d_bounced = [&](void* d_dst, const void* h_src, std::size_t nbytes, hipStream_t st) -> hipError_t {
+        if (nbytes == 0U) return hipSuccess;
+        if (kv_cache.h_spill_bounce_pinned == nullptr || kv_cache.spill_bounce_bytes == 0U) {
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, st));
+            return hipStreamSynchronize(st);
+        }
+        std::size_t off = 0U;
+        auto* dst_b = static_cast<uint8_t*>(d_dst);
+        const auto* src_b = static_cast<const uint8_t*>(h_src);
+        while (off < nbytes) {
+            const std::size_t step = std::min(kv_cache.spill_bounce_bytes, nbytes - off);
+            std::memcpy(kv_cache.h_spill_bounce_pinned, src_b + off, step);
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(dst_b + off, kv_cache.h_spill_bounce_pinned,
+                                                  step, hipMemcpyHostToDevice, st));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(st));
+            off += step;
+        }
+        return hipSuccess;
+    };
+
+    // Tier-512K non-pinned host KV mirror (handles VRAM ring wrap cleanly with 0 B extra GTT!)
+    if (kv_cache.h_k_host_kv != nullptr && kv_cache.h_v_host_kv != nullptr) {
+        const uint32_t ring = kv_cache.vram_ring_capacity;
+        uint32_t done = 0U;
+        while (done < n_tokens) {
+            const uint32_t cur_pos = pos_start + done;
+            const uint32_t c_slot = (ring > 0U) ? (cur_pos % ring) : cur_pos;
+            const uint32_t span = (ring > 0U)
+                                      ? std::min<uint32_t>(n_tokens - done, ring - c_slot)
+                                      : (n_tokens - done);
+            const std::size_t d_off = static_cast<std::size_t>(c_slot) * kAttnKVWidth;
+            const std::size_t h_off = static_cast<std::size_t>(cur_pos) * kAttnKVWidth;
+            const std::size_t bytes = static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+            XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced(kv_cache.h_k_host_kv + h_off,
+                                                    kv_cache.d_k_f16 + d_off, bytes, stream));
+            XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced(kv_cache.h_v_host_kv + h_off,
+                                                    kv_cache.d_v_f16 + d_off, bytes, stream));
+            done += span;
+        }
+    }
+
+    // Legacy optional Tier-512K host spill hook (async D2H pinned mirror or custom M7.1 callback)
     if (kv_cache.h_k_spill_pinned != nullptr && kv_cache.h_v_spill_pinned != nullptr &&
         kv_cache.vram_ring_capacity == 0U) {
         const hipStream_t sp_stream = kv_cache.spill_stream ? kv_cache.spill_stream : stream;
@@ -1402,7 +2071,7 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
     // 3. Raw Indexer Key Cache Write + 4-Token Mean-Pool + First-Token-Position IMRoPE
     const uint32_t raw_elems = n_tokens * kIndexerDim;
     k_qsa_write_idx_k_raw<<<(raw_elems + 255U) / 256U, 256, 0, stream>>>(
-        idx_k_ptr, d_inp_pos_4d, pos_start, n_tokens,
+        idx_k_ptr, d_inp_pos_4d, pos_start, n_tokens, kv_cache.idx_raw_ring_capacity,
         kv_cache.d_idx_k_raw_f16, kv_cache.d_cell_pos_4d);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
@@ -1415,8 +2084,8 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
     if (n_new_pools > 0U) {
         k_qsa_pool4_norm_imrope<<<(n_new_pools + 7U) / 8U, 256, 0, stream>>>(
             kv_cache.d_idx_k_raw_f16, kv_cache.d_cell_pos_4d, weights.w_idx_k_norm_f32,
-            first_new_pool, n_new_pools, kv_cache.d_idx_k_pool_f16,
-            dbg ? dbg->d_pool_k_new : nullptr, eps);
+            first_new_pool, n_new_pools, kv_cache.idx_raw_ring_capacity,
+            kv_cache.d_idx_k_pool_f16, dbg ? dbg->d_pool_k_new : nullptr, eps);
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
 
@@ -1470,19 +2139,155 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
     }
 
     // 5. Wave32 WMMA FlashAttention-2 (head_dim=256, GQA 16:2, 2Q/WG, nbatch_fa=32, np=2) + Sigmoid Gate
-    const dim3 fa2_grid((n_tokens + 1U) / 2U, kAttnHeadsKV);
-    if (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq) {
-        k_qsa_prefill_fa2_w32<true><<<fa2_grid, 128, 0, stream>>>(
-            ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
-            ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
-            d_out_attn_gated, dbg ? dbg->d_attn_pregate : nullptr);
+    const bool need_cold_host_kv =
+        (kv_cache.vram_ring_capacity > 0U && pos_end > kv_cache.vram_ring_capacity);
+    if (!need_cold_host_kv) {
+        if (n_tokens >= 64U) {
+            const dim3 fa2_grid((n_tokens + 3U) / 4U, kAttnHeadsKV);
+            if (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq) {
+                k_qsa_prefill_fa2_w32_q4<true, false><<<fa2_grid, 256, 0, stream>>>(
+                    ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                    ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                    nullptr, nullptr, nullptr, 0U,
+                    d_out_attn_gated, dbg ? dbg->d_attn_pregate : nullptr, d_out_bf16_direct);
+            } else {
+                k_qsa_prefill_fa2_w32_q4<false, false><<<fa2_grid, 256, 0, stream>>>(
+                    ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                    ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                    nullptr, nullptr, nullptr, 0U,
+                    d_out_attn_gated, dbg ? dbg->d_attn_pregate : nullptr, d_out_bf16_direct);
+            }
+        } else {
+            const dim3 fa2_grid((n_tokens + 1U) / 2U, kAttnHeadsKV);
+            if (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq) {
+                k_qsa_prefill_fa2_w32<true, false><<<fa2_grid, 128, 0, stream>>>(
+                    ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                    ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                    nullptr, nullptr, nullptr, 0U,
+                    d_out_attn_gated, dbg ? dbg->d_attn_pregate : nullptr);
+            } else {
+                k_qsa_prefill_fa2_w32<false, false><<<fa2_grid, 128, 0, stream>>>(
+                    ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                    ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                    nullptr, nullptr, nullptr, 0U,
+                    d_out_attn_gated, dbg ? dbg->d_attn_pregate : nullptr);
+            }
+        }
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     } else {
-        k_qsa_prefill_fa2_w32<false><<<fa2_grid, 128, 0, stream>>>(
-            ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
-            ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
-            d_out_attn_gated, dbg ? dbg->d_attn_pregate : nullptr);
+        // Tier-512K > 32K VRAM ring wrap: gather evicted Top-512 blocks from non-pinned host KV
+        // into the dead d_idx_scores / d_q_gate_proj workspace slab (0 B extra VRAM, 0 B GTT!).
+        if (kv_cache.h_k_host_kv == nullptr || kv_cache.h_v_host_kv == nullptr ||
+            ws.d_pool_to_cold_slot == nullptr) {
+            return hipErrorInvalidValue;
+        }
+        const uint32_t evict_cutoff = pos_end - kv_cache.vram_ring_capacity;
+        const uint32_t evict_pool_end = (evict_cutoff + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+
+        const std::size_t qg_bytes =
+            static_cast<std::size_t>(ws.max_chunk_tokens) * kAttnQGateWidth * sizeof(float);
+        const std::size_t sc_bytes =
+            static_cast<std::size_t>(ws.idx_score_tile_q) * ws.max_pools_padded * sizeof(float);
+        uint8_t* d_cold_slab = (sc_bytes >= qg_bytes)
+                                   ? reinterpret_cast<uint8_t*>(ws.d_idx_scores)
+                                   : reinterpret_cast<uint8_t*>(ws.d_q_gate_proj);
+        const std::size_t cold_slab_bytes = std::max(sc_bytes, qg_bytes);
+        constexpr std::size_t kBlockKvBytes =
+            static_cast<std::size_t>(kIndexerPoolStride) * kAttnKVWidth * sizeof(fp16_t);  // 4096 B
+        const uint32_t cold_cap_blocks =
+            static_cast<uint32_t>(cold_slab_bytes / (2ULL * kBlockKvBytes));
+        if (cold_cap_blocks < kIndexerTopKBlocks) {
+            return hipErrorOutOfMemory;
+        }
+        fp16_t* d_cold_k = reinterpret_cast<fp16_t*>(d_cold_slab);
+        fp16_t* d_cold_v = reinterpret_cast<fp16_t*>(
+            d_cold_slab + static_cast<std::size_t>(cold_cap_blocks) * kBlockKvBytes);
+
+        // Pull Top-512 indices to host via borrowed pinned bounce buffer
+        std::vector<int32_t> h_top512(static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks);
+        XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced(
+            h_top512.data(), ws.d_top512_pools, h_top512.size() * sizeof(int32_t), stream));
+
+        std::vector<int32_t> pool_to_slot(evict_pool_end, -1);
+        std::vector<uint32_t> staged_pools;
+        staged_pools.reserve(cold_cap_blocks);
+        std::vector<fp16_t> h_stage_k;
+        std::vector<fp16_t> h_stage_v;
+
+        uint32_t q_beg = 0U;
+        while (q_beg < n_tokens) {
+            std::fill(pool_to_slot.begin(), pool_to_slot.end(), -1);
+            staged_pools.clear();
+
+            uint32_t q_end = q_beg;
+            while (q_end < n_tokens) {
+                const int32_t* row = h_top512.data() + static_cast<std::size_t>(q_end) * kIndexerTopKBlocks;
+                uint32_t add_cnt = 0U;
+                for (uint32_t k = 0; k < kIndexerTopKBlocks; ++k) {
+                    const int32_t b = row[k];
+                    if (b >= 0 && static_cast<uint32_t>(b) < evict_pool_end && pool_to_slot[b] < 0) {
+                        ++add_cnt;
+                    }
+                }
+                if (q_end > q_beg && staged_pools.size() + add_cnt > cold_cap_blocks) {
+                    break;
+                }
+                for (uint32_t k = 0; k < kIndexerTopKBlocks; ++k) {
+                    const int32_t b = row[k];
+                    if (b >= 0 && static_cast<uint32_t>(b) < evict_pool_end && pool_to_slot[b] < 0) {
+                        pool_to_slot[b] = static_cast<int32_t>(staged_pools.size());
+                        staged_pools.push_back(static_cast<uint32_t>(b));
+                    }
+                }
+                ++q_end;
+            }
+
+            const uint32_t n_staged = static_cast<uint32_t>(staged_pools.size());
+            if (n_staged > 0U) {
+                const std::size_t block_el = static_cast<std::size_t>(kIndexerPoolStride) * kAttnKVWidth;
+                h_stage_k.resize(static_cast<std::size_t>(n_staged) * block_el);
+                h_stage_v.resize(static_cast<std::size_t>(n_staged) * block_el);
+                for (uint32_t s = 0; s < n_staged; ++s) {
+                    const std::size_t src_off = static_cast<std::size_t>(staged_pools[s]) * block_el;
+                    const std::size_t dst_off = static_cast<std::size_t>(s) * block_el;
+                    std::memcpy(h_stage_k.data() + dst_off, kv_cache.h_k_host_kv + src_off, kBlockKvBytes);
+                    std::memcpy(h_stage_v.data() + dst_off, kv_cache.h_v_host_kv + src_off, kBlockKvBytes);
+                }
+                XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced(
+                    d_cold_k, h_stage_k.data(), static_cast<std::size_t>(n_staged) * kBlockKvBytes, stream));
+                XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced(
+                    d_cold_v, h_stage_v.data(), static_cast<std::size_t>(n_staged) * kBlockKvBytes, stream));
+                XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced(
+                    ws.d_pool_to_cold_slot, pool_to_slot.data(),
+                    static_cast<std::size_t>(evict_pool_end) * sizeof(int32_t), stream));
+            }
+
+            const uint32_t sub_n = q_end - q_beg;
+            const dim3 fa2_grid((sub_n + 1U) / 2U, kAttnHeadsKV);
+            const fp16_t* q_sub = ws.d_q_scaled_f16 + static_cast<std::size_t>(q_beg) * kAttnOutWidth;
+            const float* g_sub = ws.d_gate_f32 + static_cast<std::size_t>(q_beg) * kAttnOutWidth;
+            const int32_t* tk_sub = ws.d_top512_pools + static_cast<std::size_t>(q_beg) * kIndexerTopKBlocks;
+            float* out_sub = d_out_attn_gated + static_cast<std::size_t>(q_beg) * kAttnOutWidth;
+            float* dbg_sub = (dbg && dbg->d_attn_pregate)
+                                 ? (dbg->d_attn_pregate + static_cast<std::size_t>(q_beg) * kAttnOutWidth)
+                                 : nullptr;
+            if (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq) {
+                k_qsa_prefill_fa2_w32<true, true><<<fa2_grid, 128, 0, stream>>>(
+                    q_sub, g_sub, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                    tk_sub, pos_start + q_beg, sub_n, kv_cache.vram_ring_capacity,
+                    d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                    out_sub, dbg_sub);
+            } else {
+                k_qsa_prefill_fa2_w32<false, true><<<fa2_grid, 128, 0, stream>>>(
+                    q_sub, g_sub, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                    tk_sub, pos_start + q_beg, sub_n, kv_cache.vram_ring_capacity,
+                    d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                    out_sub, dbg_sub);
+            }
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            q_beg = q_end;
+        }
     }
-    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     // 6. Optional output projection W_o [4096 -> 2048]
     if (d_out_attn_output != nullptr) {

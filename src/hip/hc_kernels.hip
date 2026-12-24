@@ -468,24 +468,31 @@ __global__ __launch_bounds__(256, 4) void k_hc_combine(
     __shared__ float s_w[kHcStreams];
     const uint32_t t = blockIdx.y;
     const uint32_t tid = threadIdx.x;
-    const uint32_t e = blockIdx.x * 256U + tid;
+    const uint32_t e4 = (blockIdx.x * 256U + tid) * 4U;
 
     if (tid < kHcStreams) {
         s_w[tid] = 2.0f * dev_sigmoid(0.25f * inject[t * kHcStreams + tid]);
     }
     __syncthreads();
 
-    const float b_val = block_out[static_cast<std::size_t>(t) * kHiddenDim + e];
-    const std::size_t base = static_cast<std::size_t>(t) * kHcTotalWidth + e;
-    const float r0 = res_hc[base + 0U * kHiddenDim];
-    const float r1 = res_hc[base + 1U * kHiddenDim];
-    const float r2 = res_hc[base + 2U * kHiddenDim];
-    const float r3 = res_hc[base + 3U * kHiddenDim];
+    const float4 b = *reinterpret_cast<const float4*>(
+        block_out + static_cast<std::size_t>(t) * kHiddenDim + e4);
+    const std::size_t base = static_cast<std::size_t>(t) * kHcTotalWidth + e4;
+    const float w0 = s_w[0], w1 = s_w[1], w2 = s_w[2], w3 = s_w[3];
 
-    out_res_hc[base + 0U * kHiddenDim] = r0 + b_val * s_w[0];
-    out_res_hc[base + 1U * kHiddenDim] = r1 + b_val * s_w[1];
-    out_res_hc[base + 2U * kHiddenDim] = r2 + b_val * s_w[2];
-    out_res_hc[base + 3U * kHiddenDim] = r3 + b_val * s_w[3];
+    const float4 r0 = *reinterpret_cast<const float4*>(res_hc + base + 0U * kHiddenDim);
+    const float4 r1 = *reinterpret_cast<const float4*>(res_hc + base + 1U * kHiddenDim);
+    const float4 r2 = *reinterpret_cast<const float4*>(res_hc + base + 2U * kHiddenDim);
+    const float4 r3 = *reinterpret_cast<const float4*>(res_hc + base + 3U * kHiddenDim);
+
+    *reinterpret_cast<float4*>(out_res_hc + base + 0U * kHiddenDim) =
+        make_float4(r0.x + b.x * w0, r0.y + b.y * w0, r0.z + b.z * w0, r0.w + b.w * w0);
+    *reinterpret_cast<float4*>(out_res_hc + base + 1U * kHiddenDim) =
+        make_float4(r1.x + b.x * w1, r1.y + b.y * w1, r1.z + b.z * w1, r1.w + b.w * w1);
+    *reinterpret_cast<float4*>(out_res_hc + base + 2U * kHiddenDim) =
+        make_float4(r2.x + b.x * w2, r2.y + b.y * w2, r2.z + b.z * w2, r2.w + b.w * w2);
+    *reinterpret_cast<float4*>(out_res_hc + base + 3U * kHiddenDim) =
+        make_float4(r3.x + b.x * w3, r3.y + b.y * w3, r3.z + b.z * w3, r3.w + b.w * w3);
 #else
     (void)res_hc; (void)block_out; (void)inject; (void)out_res_hc;
 #endif
@@ -613,7 +620,7 @@ hipError_t hc_combine_gpu(const float* d_res_hc,
         d_inject == nullptr || d_out_res_hc == nullptr) {
         return hipErrorInvalidValue;
     }
-    const dim3 grid(kHiddenDim / 256U, n_tokens);
+    const dim3 grid(kHiddenDim / 1024U, n_tokens);
     k_hc_combine<<<grid, dim3(256), 0, stream>>>(
         d_res_hc, d_block_out, d_inject, d_out_res_hc);
     return hipGetLastError();

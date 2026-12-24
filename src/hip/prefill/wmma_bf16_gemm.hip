@@ -420,6 +420,74 @@ __global__ __launch_bounds__(256, 4) void k_shexp_gate_scale_prefill(
 #endif
 }
 
+
+__global__ __launch_bounds__(256, 4) void k_swiglu_tile16_bf16io_prefill(
+    const bf16_t* __restrict__ gate_up_bf16,
+    uint32_t ffn_dim,
+    uint32_t total_elems,
+    bf16_t* __restrict__ out_h_bf16) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t idx = blockIdx.x * 256U + threadIdx.x;
+    if (idx >= total_elems) return;
+    const uint32_t t = idx / ffn_dim;
+    const uint32_t sub = idx % ffn_dim;
+    const uint32_t g_col = gate_up_fused_row(false, sub);
+    const uint32_t u_col = g_col + kGateUpTileRows;
+    const std::size_t base = static_cast<std::size_t>(t) * (2U * ffn_dim);
+    const float gv = dev_bf16_bits_to_f32(gate_up_bf16[base + g_col].bits);
+    const float uv = dev_bf16_bits_to_f32(gate_up_bf16[base + u_col].bits);
+    out_h_bf16[idx].bits = dev_f32_to_bf16_rne(dev_silu(gv) * uv);
+#else
+    (void)gate_up_bf16; (void)ffn_dim; (void)total_elems; (void)out_h_bf16;
+#endif
+}
+
+__global__ __launch_bounds__(256, 4) void k_shexp_gate_scale_bf16_prefill(
+    const float* __restrict__ w_gate_f32,
+    const float* __restrict__ x_f32,
+    const bf16_t* __restrict__ shexp_in_bf16,
+    uint32_t hidden_dim,
+    float* __restrict__ shexp_out) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ float s_wave_dot[8];
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+
+    const float* xt = x_f32 + static_cast<std::size_t>(t) * hidden_dim;
+    float dot = 0.0f;
+    for (uint32_t i = tid * 4U; i < hidden_dim; i += 256U * 4U) {
+        const float4 wv = *reinterpret_cast<const float4*>(w_gate_f32 + i);
+        const float4 xv = *reinterpret_cast<const float4*>(xt + i);
+        dot += (wv.x * xv.x + wv.y * xv.y) + (wv.z * xv.z + wv.w * xv.w);
+    }
+    dot = wave32_sum_f32(dot);
+    if (lane == 0U) s_wave_dot[wave_id] = dot;
+    __syncthreads();
+
+    float total = (tid < 8U) ? s_wave_dot[tid] : 0.0f;
+    if (wave_id == 0U) {
+        total = subwave_sum_f32<8>(total);
+        if (lane == 0U) s_wave_dot[0] = dev_sigmoid(total);
+    }
+    __syncthreads();
+    const float g_sh = s_wave_dot[0];
+
+    const bf16_t* src = shexp_in_bf16 + static_cast<std::size_t>(t) * hidden_dim;
+    float* dst = shexp_out + static_cast<std::size_t>(t) * hidden_dim;
+    for (uint32_t i = tid * 4U; i < hidden_dim; i += 256U * 4U) {
+        const uint2 p = *reinterpret_cast<const uint2*>(src + i);
+        float f0 = 0.f, f1 = 0.f, f2 = 0.f, f3 = 0.f;
+        unpack_bf16x2(p.x, f0, f1);
+        unpack_bf16x2(p.y, f2, f3);
+        *reinterpret_cast<float4*>(dst + i) = make_float4(f0 * g_sh, f1 * g_sh, f2 * g_sh, f3 * g_sh);
+    }
+#else
+    (void)w_gate_f32; (void)x_f32; (void)shexp_in_bf16; (void)hidden_dim; (void)shexp_out;
+#endif
+}
+
 template <bool InputF32, bool OutputBf16, bool RoundOutBf16, bool AccumulateC = false>
 hipError_t launch_custom_wmma_bf16(Bf16GemmBackend variant,
                                    const void* d_a,
@@ -775,11 +843,42 @@ hipError_t swiglu_shexp_bf16_prefill_gpu(PrefillBf16Context& ctx,
                                          float* d_out_gated_f32,
                                          float* d_out_unscaled_f32,
                                          Bf16OutRounding rounding,
-                                         hipStream_t stream) noexcept {
+                                         hipStream_t stream,
+                                         bool x_precast_in_ctx) noexcept {
     if (n_tokens == 0) return hipSuccess;
     if (d_gate_up_bf16 == nullptr || d_down_bf16 == nullptr || d_x_f32 == nullptr ||
         d_tmp_gu_f32 == nullptr || d_tmp_h_f32 == nullptr || d_out_gated_f32 == nullptr) {
         return hipErrorInvalidValue;
+    }
+
+    // Fast zero-cast BF16-IO path (eliminates 4 casts/layer -> 100% bit-exact with hipBLASLt HPA!)
+    if (n_tokens >= 512U && rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+        d_out_unscaled_f32 == nullptr && d_gate_inp_shexp_f32 != nullptr &&
+        ctx.is_initialized() && n_tokens <= ctx.max_tokens() &&
+        hidden_dim <= PrefillBf16Context::kMaxScratchK &&
+        2U * ffn_dim <= PrefillBf16Context::kMaxScratchN &&
+        hidden_dim <= PrefillBf16Context::kMaxScratchN) {
+        if (!x_precast_in_ctx) {
+            XCAL_HIP_RETURN_IF_ERR(cast_f32_to_bf16_gpu(
+                d_x_f32, ctx.tmp_x_bf16(), static_cast<std::size_t>(n_tokens) * hidden_dim, stream));
+        }
+        const hipError_t e1 = gemm_bf16_prefill_bf16io_gpu(
+            ctx, d_gate_up_bf16, 2U * ffn_dim, hidden_dim, ctx.tmp_x_bf16(), n_tokens,
+            ctx.tmp_y_bf16(), Bf16GemmBackend::kAutoBest, stream);
+        if (e1 == hipSuccess) {
+            const uint32_t total_h = n_tokens * ffn_dim;
+            k_swiglu_tile16_bf16io_prefill<<<dim3((total_h + 255U) / 256U), dim3(256), 0, stream>>>(
+                ctx.tmp_y_bf16(), ffn_dim, total_h, ctx.tmp_x_bf16());
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            const hipError_t e2 = gemm_bf16_prefill_bf16io_gpu(
+                ctx, d_down_bf16, hidden_dim, ffn_dim, ctx.tmp_x_bf16(), n_tokens,
+                ctx.tmp_y_bf16(), Bf16GemmBackend::kAutoBest, stream);
+            if (e2 == hipSuccess) {
+                k_shexp_gate_scale_bf16_prefill<<<dim3(n_tokens), dim3(256), 0, stream>>>(
+                    d_gate_inp_shexp_f32, d_x_f32, ctx.tmp_y_bf16(), hidden_dim, d_out_gated_f32);
+                return hipGetLastError();
+            }
+        }
     }
 
     const Bf16GemmBackend sh_be =
@@ -1002,6 +1101,453 @@ bool PrefillBf16Context::run_qwen4_bakeoff(VramArena& arena,
     // so only rewind if saved_cursor == 0; otherwise caller manages arena sizing cleanly.
     (void)saved_cursor;
     return true;
+}
+
+namespace {
+
+template <bool EmitQ8, bool RoundScaleFp16 = true, bool WriteXnF32 = true, bool FusedCombine = false>
+__global__ __launch_bounds__(256, 4) void k_hc_prefill_norm_f32(
+    const float* __restrict__ res_hc,
+    const float* __restrict__ w_norm,
+    float eps,
+    float* __restrict__ out_xn_f32,
+    int8_t* __restrict__ out_xn_q8,
+    float* __restrict__ out_xn_d,
+    float* __restrict__ out_inv_rms = nullptr,
+    const float* __restrict__ combine_block_out = nullptr,
+    const float* __restrict__ combine_inject = nullptr,
+    float* __restrict__ res_hc_inout = nullptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ float s_wave_sq[8];
+    const uint32_t c = blockIdx.x;
+    const uint32_t t = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+
+    const std::size_t base = static_cast<std::size_t>(t) * kHcTotalWidth + c * kHiddenDim;
+    const uint32_t e0 = tid * 8U;
+    float4 x0 = *reinterpret_cast<const float4*>(res_hc + base + e0);
+    float4 x1 = *reinterpret_cast<const float4*>(res_hc + base + e0 + 4U);
+    (void)combine_block_out; (void)combine_inject; (void)res_hc_inout;
+    if constexpr (FusedCombine) {
+        const float w_inj = 2.0f * hip_detail::dev_sigmoid(
+            0.25f * combine_inject[static_cast<std::size_t>(t) * kHcStreams + c]);
+        const float4 b0 = *reinterpret_cast<const float4*>(
+            combine_block_out + static_cast<std::size_t>(t) * kHiddenDim + e0);
+        const float4 b1 = *reinterpret_cast<const float4*>(
+            combine_block_out + static_cast<std::size_t>(t) * kHiddenDim + e0 + 4U);
+        x0.x += b0.x * w_inj; x0.y += b0.y * w_inj; x0.z += b0.z * w_inj; x0.w += b0.w * w_inj;
+        x1.x += b1.x * w_inj; x1.y += b1.y * w_inj; x1.z += b1.z * w_inj; x1.w += b1.w * w_inj;
+        *reinterpret_cast<float4*>(res_hc_inout + base + e0) = x0;
+        *reinterpret_cast<float4*>(res_hc_inout + base + e0 + 4U) = x1;
+    }
+    const float4 g0 = *reinterpret_cast<const float4*>(w_norm + c * kHiddenDim + e0);
+    const float4 g1 = *reinterpret_cast<const float4*>(w_norm + c * kHiddenDim + e0 + 4U);
+
+    float sq = (x0.x * x0.x + x0.y * x0.y) + (x0.z * x0.z + x0.w * x0.w) +
+               (x1.x * x1.x + x1.y * x1.y) + (x1.z * x1.z + x1.w * x1.w);
+    sq = hip_detail::wave32_sum_f32(sq);
+    if (lane == 0U) s_wave_sq[wave_id] = sq;
+    __syncthreads();
+
+    float tot = (tid < 8U) ? s_wave_sq[tid] : 0.0f;
+    if (wave_id == 0U) {
+        tot = hip_detail::subwave_sum_f32<8>(tot);
+        if (lane == 0U) {
+            s_wave_sq[0] = rsqrtf(tot * (1.0f / static_cast<float>(kHiddenDim)) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv_rms = s_wave_sq[0];
+
+    float yn[8];
+    yn[0] = (x0.x * inv_rms) * g0.x;
+    yn[1] = (x0.y * inv_rms) * g0.y;
+    yn[2] = (x0.z * inv_rms) * g0.z;
+    yn[3] = (x0.w * inv_rms) * g0.w;
+    yn[4] = (x1.x * inv_rms) * g1.x;
+    yn[5] = (x1.y * inv_rms) * g1.y;
+    yn[6] = (x1.z * inv_rms) * g1.z;
+    yn[7] = (x1.w * inv_rms) * g1.w;
+
+    (void)out_inv_rms;
+    if constexpr (WriteXnF32) {
+        *reinterpret_cast<float4*>(out_xn_f32 + base + e0) = make_float4(yn[0], yn[1], yn[2], yn[3]);
+        *reinterpret_cast<float4*>(out_xn_f32 + base + e0 + 4U) = make_float4(yn[4], yn[5], yn[6], yn[7]);
+    } else if (tid == 0U && out_inv_rms != nullptr) {
+        out_inv_rms[static_cast<std::size_t>(t) * kHcStreams + c] = inv_rms;
+    }
+
+    if constexpr (EmitQ8) {
+        // 4 adjacent threads cover 1 exact 32-element Q8 block inside a Wave32 (0 extra LDS!)
+        float amax = fmaxf(fmaxf(fabsf(yn[0]), fabsf(yn[1])), fmaxf(fabsf(yn[2]), fabsf(yn[3])));
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(yn[4]), fabsf(yn[5])), fmaxf(fabsf(yn[6]), fabsf(yn[7]))));
+        amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+        amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+        const float d_raw = amax * (1.0f / 127.0f);
+        const float d = RoundScaleFp16
+                            ? hip_detail::dev_f16_bits_to_f32(hip_detail::dev_f32_to_f16_bits(d_raw))
+                            : d_raw;
+        const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        uint32_t q0 = 0U, q1 = 0U;
+        #pragma unroll
+        for (uint32_t k = 0; k < 4U; ++k) {
+            int v0 = __float2int_rn(yn[k] * inv_d);
+            v0 = max(-127, min(127, v0));
+            q0 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v0))) << (k * 8U));
+            int v1 = __float2int_rn(yn[k + 4U] * inv_d);
+            v1 = max(-127, min(127, v1));
+            q1 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(v1))) << (k * 8U));
+        }
+        *reinterpret_cast<uint2*>(out_xn_q8 + base + e0) = make_uint2(q0, q1);
+        if ((tid & 3U) == 0U) {
+            const uint32_t blk = c * (kHiddenDim / kQ8BlockSize) + (tid >> 2U);
+            out_xn_d[static_cast<std::size_t>(t) * (kHcTotalWidth / kQ8BlockSize) + blk] = d;
+        }
+    }
+#else
+    (void)res_hc; (void)w_norm; (void)eps; (void)out_xn_f32; (void)out_xn_q8; (void)out_xn_d; (void)out_inv_rms;
+    (void)combine_block_out; (void)combine_inject; (void)res_hc_inout;
+#endif
+}
+
+// Fast 4-row Q8_0S x Q8_0 dot product for HC inject[0..3] (eliminates wasted 3rd BN=128 block in HC_Down!)
+// Grid: (n_tokens), Block: 256 (8 waves = 2 waves/row, 64 cols/thread -> 4 uint4 loads/thread, 0 scratch!)
+__global__ __launch_bounds__(256, 4) void k_hc_prefill_inject4_q8(
+    const int8_t* __restrict__ w_qs_inj,  // [4, 8192] = w_down_inject.qs_plane + 256*8192
+    const fp16_t* __restrict__ w_d_inj,   // [4, 256]  = w_down_inject.d_plane + 256*256
+    const int8_t* __restrict__ x_qs,      // [n_tokens, 8192]
+    const float* __restrict__ x_d,        // [n_tokens, 256]
+    uint32_t n_tokens,
+    float* __restrict__ out_inject) {     // [n_tokens, 4]
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ float s_pair[4][2];
+    const uint32_t t = blockIdx.x;
+    if (t >= n_tokens) return;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;   // 0..7
+    const uint32_t lane = tid & 31U;      // 0..31
+    const uint32_t r = wave_id >> 1U;     // 0..3 (inject row)
+    const uint32_t half_w = wave_id & 1U; // 0 or 1 (splits 256 Q8 blocks -> 128 blocks/wave = 4 blocks/lane)
+
+    const int8_t* wr_qs = w_qs_inj + static_cast<std::size_t>(r) * kHcTotalWidth;
+    const fp16_t* wr_d = w_d_inj + static_cast<std::size_t>(r) * (kHcTotalWidth / kQ8BlockSize);
+    const int8_t* xt_qs = x_qs + static_cast<std::size_t>(t) * kHcTotalWidth;
+    const float* xt_d = x_d + static_cast<std::size_t>(t) * (kHcTotalWidth / kQ8BlockSize);
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint32_t bi = 0; bi < 4U; ++bi) {
+        const uint32_t blk = half_w * 128U + bi * 32U + lane;  // 0..255
+        const uint32_t col = blk * 32U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr_qs + col);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(wr_qs + col + 16U);
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xt_qs + col);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xt_qs + col + 16U);
+        int32_t si = 0;
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w0.x), true, static_cast<int32_t>(x0.x), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w0.y), true, static_cast<int32_t>(x0.y), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w0.z), true, static_cast<int32_t>(x0.z), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w0.w), true, static_cast<int32_t>(x0.w), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w1.x), true, static_cast<int32_t>(x1.x), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w1.y), true, static_cast<int32_t>(x1.y), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w1.z), true, static_cast<int32_t>(x1.z), si, false);
+        si = __builtin_amdgcn_sudot4(true, static_cast<int32_t>(w1.w), true, static_cast<int32_t>(x1.w), si, false);
+        const float sc = hip_detail::dev_f16_bits_to_f32(wr_d[blk].bits) * xt_d[blk];
+        acc += sc * static_cast<float>(si);
+    }
+    acc = hip_detail::wave32_sum_f32(acc);
+    if (lane == 0U) {
+        s_pair[r][half_w] = acc;
+    }
+    __syncthreads();
+    if (tid < kHcStreams) {
+        out_inject[static_cast<std::size_t>(t) * kHcStreams + tid] = s_pair[tid][0] + s_pair[tid][1];
+    }
+#else
+    (void)w_qs_inj; (void)w_d_inj; (void)x_qs; (void)x_d; (void)n_tokens; (void)out_inject;
+#endif
+}
+
+template <bool EmitBf16Lo>
+__global__ __launch_bounds__(256, 4) void k_hc_prefill_split_silu_inject(
+    const float* __restrict__ down_out,
+    uint32_t down_rows,
+    uint32_t n_tokens,
+    float* __restrict__ out_lo_f32,
+    bf16_t* __restrict__ out_lo_bf16,
+    float* __restrict__ out_inject) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;  // 0..255
+    if (t >= n_tokens) return;
+    const float* row = down_out + static_cast<std::size_t>(t) * down_rows;
+    const float v = 0.25f * row[tid];
+    const float lo = v / (1.0f + expf(-v));
+    if constexpr (EmitBf16Lo) {
+        out_lo_bf16[static_cast<std::size_t>(t) * kHcLowRank + tid] =
+            bf16_t{dev_f32_to_bf16_rne(lo)};
+    } else {
+        out_lo_f32[static_cast<std::size_t>(t) * kHcLowRank + tid] = lo;
+    }
+    if (out_inject != nullptr && tid < kHcStreams && down_rows >= kHcDownInjectDim) {
+        out_inject[static_cast<std::size_t>(t) * kHcStreams + tid] = row[kHcLowRank + tid];
+    }
+#else
+    (void)down_out; (void)down_rows; (void)n_tokens; (void)out_lo_f32; (void)out_lo_bf16; (void)out_inject;
+#endif
+}
+
+// 128-bit float4 vectorized 4-stream collapse (fused res_hc * inv_rms * w_norm eliminates 32 MiB xn_f32 write!)
+template <bool GateIsBf16, bool RecomputeNorm = false>
+__global__ __launch_bounds__(256, 4) void k_hc_prefill_collapse_4stream(
+    const float* __restrict__ xn_f32,
+    const void* __restrict__ gate_ptr,
+    uint32_t n_tokens,
+    float* __restrict__ out_mixed,
+    const float* __restrict__ w_norm = nullptr,
+    const float* __restrict__ inv_rms_arr = nullptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    (void)w_norm; (void)inv_rms_arr;
+    const uint32_t e4 = (blockIdx.x * 256U + threadIdx.x) * 4U;
+    const uint32_t t = blockIdx.y;
+    if (t >= n_tokens || e4 >= kHiddenDim) return;
+    const std::size_t base = static_cast<std::size_t>(t) * kHcTotalWidth + e4;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll
+    for (uint32_t c = 0; c < kHcStreams; ++c) {
+        const std::size_t off = base + static_cast<std::size_t>(c) * kHiddenDim;
+        float4 x = *reinterpret_cast<const float4*>(xn_f32 + off);
+        if constexpr (RecomputeNorm) {
+            const float ir = inv_rms_arr[static_cast<std::size_t>(t) * kHcStreams + c];
+            const float4 w = *reinterpret_cast<const float4*>(w_norm + static_cast<std::size_t>(c) * kHiddenDim + e4);
+            x.x = (x.x * ir) * w.x;
+            x.y = (x.y * ir) * w.y;
+            x.z = (x.z * ir) * w.z;
+            x.w = (x.w * ir) * w.w;
+        }
+        float g0, g1, g2, g3;
+        if constexpr (GateIsBf16) {
+            const uint2 gb = *reinterpret_cast<const uint2*>(
+                static_cast<const bf16_t*>(gate_ptr) + off);
+            g0 = hip_detail::dev_bf16_bits_to_f32(static_cast<uint16_t>(gb.x & 0xffffU));
+            g1 = hip_detail::dev_bf16_bits_to_f32(static_cast<uint16_t>(gb.x >> 16U));
+            g2 = hip_detail::dev_bf16_bits_to_f32(static_cast<uint16_t>(gb.y & 0xffffU));
+            g3 = hip_detail::dev_bf16_bits_to_f32(static_cast<uint16_t>(gb.y >> 16U));
+        } else {
+            const float4 gf = *reinterpret_cast<const float4*>(
+                static_cast<const float*>(gate_ptr) + off);
+            g0 = gf.x; g1 = gf.y; g2 = gf.z; g3 = gf.w;
+        }
+        a0 += x.x * (1.0f / (1.0f + expf(-g0)));
+        a1 += x.y * (1.0f / (1.0f + expf(-g1)));
+        a2 += x.z * (1.0f / (1.0f + expf(-g2)));
+        a3 += x.w * (1.0f / (1.0f + expf(-g3)));
+    }
+    *reinterpret_cast<float4*>(out_mixed + static_cast<std::size_t>(t) * kHiddenDim + e4) =
+        make_float4(0.25f * a0, 0.25f * a1, 0.25f * a2, 0.25f * a3);
+#else
+    (void)xn_f32; (void)gate_ptr; (void)n_tokens; (void)out_mixed; (void)w_norm; (void)inv_rms_arr;
+#endif
+}
+
+}  // namespace
+
+hipError_t gemm_bf16_prefill_precast_x_gpu(PrefillBf16Context& ctx,
+                                           const bf16_t* d_w_bf16,
+                                           uint32_t N,
+                                           uint32_t K,
+                                           uint32_t M,
+                                           float* d_out_f32,
+                                           Bf16GemmBackend backend,
+                                           Bf16OutRounding rounding,
+                                           hipStream_t stream) noexcept {
+    if (M == 0U || N == 0U) return hipSuccess;
+    if (!ctx.is_initialized() || !d_w_bf16 || !d_out_f32 || M > ctx.max_tokens() ||
+        K > PrefillBf16Context::kMaxScratchK || N > PrefillBf16Context::kMaxScratchN) {
+        return hipErrorInvalidValue;
+    }
+    Bf16GemmBackend chosen = (backend == Bf16GemmBackend::kAutoBest)
+                                 ? ctx.impl()->pick_backend(M, N, K, true)
+                                 : backend;
+    if (chosen == Bf16GemmBackend::kHipBlasLt &&
+        rounding == Bf16OutRounding::kMatchLlamaBf16Hpa) {
+        const hipError_t lt_err = gemm_bf16_prefill_bf16io_gpu(
+            ctx, d_w_bf16, N, K, ctx.tmp_x_bf16(), M, ctx.tmp_y_bf16(),
+            Bf16GemmBackend::kHipBlasLt, stream);
+        if (lt_err == hipSuccess) {
+            return cast_bf16_to_f32_gpu(
+                ctx.tmp_y_bf16(), d_out_f32, static_cast<std::size_t>(M) * N, stream);
+        }
+        chosen = Bf16GemmBackend::kCustomWmma128;
+    } else if (chosen == Bf16GemmBackend::kHipBlasLt) {
+        chosen = Bf16GemmBackend::kCustomWmma128;
+    }
+    if (rounding == Bf16OutRounding::kMatchLlamaBf16Hpa) {
+        return launch_custom_wmma_bf16<false, false, true>(
+            chosen, ctx.tmp_x_bf16(), d_w_bf16, d_out_f32, M, N, K, stream);
+    }
+    return launch_custom_wmma_bf16<false, false, false>(
+        chosen, ctx.tmp_x_bf16(), d_w_bf16, d_out_f32, M, N, K, stream);
+}
+
+hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
+                              const float* d_res_hc,
+                              uint32_t n_tokens,
+                              const HcMixWeightsGpu& weights,
+                              HcMixWorkspaceGpu& hc_ws,
+                              float* d_gate_scratch,
+                              float* d_out_mixed,
+                              float* d_out_inject,
+                              float eps,
+                              Bf16GemmBackend bf16_backend,
+                              Bf16OutRounding bf16_rounding,
+                              Q8ScaleMode q8_scale_mode,
+                              hipStream_t stream,
+                              const float* d_combine_block_out,
+                              const float* d_combine_inject,
+                              float* d_res_hc_inout) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    const bool do_fused_combine =
+        (d_combine_block_out != nullptr && d_combine_inject != nullptr && d_res_hc_inout != nullptr);
+    if (n_tokens <= 8U) {
+        if (do_fused_combine) {
+            XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(
+                d_res_hc, d_combine_block_out, d_combine_inject, n_tokens, d_res_hc_inout, stream));
+        }
+        return hc_mix_fused_gpu(do_fused_combine ? d_res_hc_inout : d_res_hc,
+                                n_tokens, weights, hc_ws, d_out_mixed, d_out_inject,
+                                eps, HcPrecisionMode::kAutoLlamaCpp, stream);
+    }
+    if (!d_res_hc || !weights.w_norm_f32 || !d_gate_scratch || !d_out_mixed ||
+        hc_ws.max_tokens < n_tokens) {
+        return hipErrorInvalidValue;
+    }
+
+    const bool fast_bf16_up =
+        (!weights.up_is_q8 && bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+         n_tokens <= bf16_ctx.max_tokens());
+    const bool skip_xn_write = (!weights.down_is_bf16 && fast_bf16_up);
+    // 1. 4-stream grouped RMSNorm [n_tokens, 8192] (+ fused Q8 quantization when down is Q8_0S!)
+    //    When !down_is_bf16 && fast_bf16_up, skip 32 MiB xn_f32 write (store 16 KiB inv_rms in hc_ws.d_xn_f32)!
+    if (!weights.down_is_bf16) {
+        if (skip_xn_write) {
+            if (do_fused_combine) {
+                if (q8_scale_mode == Q8ScaleMode::kRoundScaleFp16) {
+                    k_hc_prefill_norm_f32<true, true, false, true><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                        d_res_hc, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32,
+                        d_combine_block_out, d_combine_inject, d_res_hc_inout);
+                } else {
+                    k_hc_prefill_norm_f32<true, false, false, true><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                        d_res_hc, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32,
+                        d_combine_block_out, d_combine_inject, d_res_hc_inout);
+                }
+            } else if (q8_scale_mode == Q8ScaleMode::kRoundScaleFp16) {
+                k_hc_prefill_norm_f32<true, true, false, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                    d_res_hc, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32);
+            } else {
+                k_hc_prefill_norm_f32<true, false, false, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                    d_res_hc, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32);
+            }
+        } else {
+            if (do_fused_combine) {
+                XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(
+                    d_res_hc, d_combine_block_out, d_combine_inject, n_tokens, d_res_hc_inout, stream));
+            }
+            const float* r_in = do_fused_combine ? d_res_hc_inout : d_res_hc;
+            if (q8_scale_mode == Q8ScaleMode::kRoundScaleFp16) {
+                k_hc_prefill_norm_f32<true, true, true, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                    r_in, weights.w_norm_f32, eps, hc_ws.d_xn_f32, hc_ws.d_xn_q8, hc_ws.d_xn_d);
+            } else {
+                k_hc_prefill_norm_f32<true, false, true, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                    r_in, weights.w_norm_f32, eps, hc_ws.d_xn_f32, hc_ws.d_xn_q8, hc_ws.d_xn_d);
+            }
+        }
+    } else {
+        if (do_fused_combine) {
+            XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(
+                d_res_hc, d_combine_block_out, d_combine_inject, n_tokens, d_res_hc_inout, stream));
+        }
+        const float* r_in = do_fused_combine ? d_res_hc_inout : d_res_hc;
+        k_hc_prefill_norm_f32<false, true, true, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+            r_in, weights.w_norm_f32, eps, hc_ws.d_xn_f32, nullptr, nullptr);
+    }
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    // 2. Stage A: w_down_inject [down_rows, 8192] @ xn^T -> d_gate_scratch [n_tokens, split_down_rows]
+    //    Split Q8_0S [260, 8192] -> exact [256, 8192] (2 BN=128 tiles, 0 dead compute!) + fast 4-row inject!
+    uint32_t down_rows = weights.has_inject ? kHcDownInjectDim : kHcLowRank;
+    float* split_inj_ptr = weights.has_inject ? d_out_inject : nullptr;
+    if (weights.down_is_bf16) {
+        XCAL_HIP_RETURN_IF_ERR(gemm_bf16_prefill_gpu(
+            bf16_ctx, weights.w_down_inject_bf16, down_rows, kHcTotalWidth,
+            hc_ws.d_xn_f32, n_tokens, d_gate_scratch, bf16_backend, bf16_rounding, stream));
+    } else if (weights.has_inject && d_out_inject != nullptr && weights.w_down_inject_q8.rows >= kHcDownInjectDim) {
+        Q8_0SView w_lo = weights.w_down_inject_q8;
+        w_lo.rows = kHcLowRank;
+        XCAL_HIP_RETURN_IF_ERR(gemm_q8s_wmma_prequant_prefill_gpu(
+            w_lo, hc_ws.d_xn_q8, hc_ws.d_xn_d, n_tokens, d_gate_scratch, -1, stream));
+        const int8_t* w_inj_qs = weights.w_down_inject_q8.qs_plane +
+                                 static_cast<std::size_t>(kHcLowRank) * kHcTotalWidth;
+        const fp16_t* w_inj_d = weights.w_down_inject_q8.d_plane +
+                                static_cast<std::size_t>(kHcLowRank) * (kHcTotalWidth / kQ8BlockSize);
+        k_hc_prefill_inject4_q8<<<dim3(n_tokens), dim3(256), 0, stream>>>(
+            w_inj_qs, w_inj_d, hc_ws.d_xn_q8, hc_ws.d_xn_d, n_tokens, d_out_inject);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+        down_rows = kHcLowRank;
+        split_inj_ptr = nullptr;
+    } else {
+        XCAL_HIP_RETURN_IF_ERR(gemm_q8s_wmma_prequant_prefill_gpu(
+            weights.w_down_inject_q8, hc_ws.d_xn_q8, hc_ws.d_xn_d,
+            n_tokens, d_gate_scratch, -1, stream));
+    }
+
+    // 3. Stage B: w_up [8192, 256] @ lo^T -> direct BF16 output (0 cast_bf16_to_f32!) + float4 collapse
+    if (fast_bf16_up) {
+        k_hc_prefill_split_silu_inject<true><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+            d_gate_scratch, down_rows, n_tokens, nullptr, bf16_ctx.tmp_x_bf16(),
+            split_inj_ptr);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+        // M6.1 bakeoff proved kCustomWmma64 wins HC_Up [8192, 256] (36.34T vs 26.98T hipBLASLt)!
+        const Bf16GemmBackend up_be =
+            (bf16_backend == Bf16GemmBackend::kAutoBest)
+                ? Bf16GemmBackend::kCustomWmma64
+                : bf16_backend;
+        XCAL_HIP_RETURN_IF_ERR(gemm_bf16_prefill_bf16io_gpu(
+            bf16_ctx, weights.w_up_bf16, kHcTotalWidth, kHcLowRank,
+            bf16_ctx.tmp_x_bf16(), n_tokens, bf16_ctx.tmp_y_bf16(), up_be, stream));
+
+        if (skip_xn_write) {
+            k_hc_prefill_collapse_4stream<true, true><<<dim3(kHiddenDim / 1024U, n_tokens), dim3(256), 0, stream>>>(
+                do_fused_combine ? d_res_hc_inout : d_res_hc,
+                bf16_ctx.tmp_y_bf16(), n_tokens, d_out_mixed, weights.w_norm_f32, hc_ws.d_xn_f32);
+        } else {
+            k_hc_prefill_collapse_4stream<true, false><<<dim3(kHiddenDim / 1024U, n_tokens), dim3(256), 0, stream>>>(
+                hc_ws.d_xn_f32, bf16_ctx.tmp_y_bf16(), n_tokens, d_out_mixed);
+        }
+        return hipGetLastError();
+    }
+
+    k_hc_prefill_split_silu_inject<false><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+        d_gate_scratch, down_rows, n_tokens, hc_ws.d_lo_f32, nullptr,
+        weights.has_inject ? d_out_inject : nullptr);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    if (!weights.up_is_q8) {
+        XCAL_HIP_RETURN_IF_ERR(gemm_bf16_prefill_gpu(
+            bf16_ctx, weights.w_up_bf16, kHcTotalWidth, kHcLowRank,
+            hc_ws.d_lo_f32, n_tokens, d_gate_scratch, bf16_backend, bf16_rounding, stream));
+    } else {
+        XCAL_HIP_RETURN_IF_ERR(gemm_q8s_wmma_prefill_gpu(
+            weights.w_up_q8, hc_ws.d_lo_f32, hc_ws.d_lo_q8, hc_ws.d_lo_d,
+            n_tokens, d_gate_scratch, -1, q8_scale_mode, stream));
+    }
+
+    k_hc_prefill_collapse_4stream<false><<<dim3(kHiddenDim / 1024U, n_tokens), dim3(256), 0, stream>>>(
+        hc_ws.d_xn_f32, d_gate_scratch, n_tokens, d_out_mixed);
+    return hipGetLastError();
 }
 
 }  // namespace xcal

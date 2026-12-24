@@ -48,6 +48,9 @@ struct ExpertCacheConfig {
     uint32_t lfu_cooldown_steps = 64;        // Newly promoted slot immunity window
     bool preserve_layer_quotas_online = true; // Swap within same layer quota vs global LFU
     std::size_t vram_safety_margin_bytes = kGpuVramSafetyMarginBytes;
+    // Optional caller-owned pinned host staging buffer (>= kTrunkExpertStrideBytes, 64B aligned).
+    // When non-null, ExpertCache shares Engine's bounded DMA ring (0 B extra GTT).
+    void* external_dma_staging_host = nullptr;
 };
 
 struct ExpertCacheStats {

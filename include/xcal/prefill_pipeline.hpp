@@ -80,9 +80,23 @@ struct PrefillEngineViews {
 };
 
 struct PrefillPipelineConfig {
-    uint32_t max_chunk_tokens = kPrefillChunkTokens;  // 1024 default (512 also supported)
+    uint32_t max_chunk_tokens = kPrefillChunkTokens;  // 1024 micro-chunk for PLE/HC/GDN/QSA/BF16
+    uint32_t max_macro_tokens = 8192;                 // Layer-major macro-batch for MoE (4K/12K/32K -> 1 pass/8K!)
     uint32_t max_ctx = 32768;                         // Set 524288 for Tier-512K
-    uint32_t streamer_ring_slots = 4;                 // 4 x 3.19 MiB = 12.75 MiB (GTT < 64 MiB)
+    uint32_t streamer_ring_slots = 4;                 // Used only when use_direct_hugetlb_dma == false
+    uint32_t streamer_vram_bufs = 3;                  // 3 x 60 experts = 574 MiB VRAM ring -> 2x fewer MoE launches + 100% overlap!
+    uint32_t streamer_experts_per_vbuf = 60;          // 60 x 3.19 MiB = 191.25 MiB per buffer
+    bool use_direct_hugetlb_dma = true;               // Direct coalesced ROCm 10.2 Hugetlb DMA (~24-27.6 GB/s, 0 pinned ring!)
+    // Optional caller-owned bounded pinned DMA ring shared across Engine / ExpertCache /
+    // PrefillMoeStreamer / PrefixCache (0 B extra GTT!). Either pass `external_streamer_pinned_arena`
+    // (must have >= streamer_ring_slots * kTrunkExpertStrideBytes capacity) or raw base+bytes.
+    PinnedHostArena* external_streamer_pinned_arena = nullptr;
+    uint8_t* external_streamer_pinned_base = nullptr;
+    std::size_t external_streamer_pinned_bytes = 0;
+    // Optional dedicated race-free pinned bounce slice (e.g. 2 MiB tail of shared_dma_ring_)
+    // used for IO staging & Tier-512K QSA host-KV spill while stream_sdma runs concurrently.
+    uint8_t* external_io_bounce_base = nullptr;
+    std::size_t external_io_bounce_bytes = 0;
     uint32_t min_gdn_rollback_slots = 2;              // Requires S_T + S_{T-1} (n_rs_seq + 1 >= 2)
     std::size_t vram_safety_margin_bytes = kGpuVramSafetyMarginBytes;
 
@@ -98,6 +112,9 @@ struct PrefillPipelineConfig {
     bool use_q8_wmma_beta_alpha = true;         // Uses iu8 WMMA for ssm_beta_alpha when T > 32
     bool enable_phase_timing = false;           // Lightweight hipEvent phase breakdown when true
     bool require_rollback_slots = true;         // Validates n_state_slots >= min_gdn_rollback_slots
+    // Default false: stage tok_embd / ple_embd / last_logits in ordinary pageable host RAM
+    // (std::vector<float>) so PrefillPipeline IO staging adds 0.00 MiB GTT (vs 17.01 MiB pinned).
+    bool use_pinned_io_staging = false;
 };
 
 struct PrefillTimingBreakdown {
@@ -134,7 +151,10 @@ struct PrefillResult {
     bool has_last_argmax = false;
     int32_t last_argmax_token = -1;
     const float* d_last_logits = nullptr;      // Internal [1, 248320] FP32 device view (valid until next call)
+    const float* d_last_norm = nullptr;        // Internal [1, 2048] FP32 post-output-HC device view (valid until next call)
     const float* d_last_res_hc = nullptr;      // Internal [1, 8192] FP32 pre-output-HC device view
+    int32_t ple_prev_tok_minus2 = -1;          // Updated PLE N-gram predecessor (T-2) after chunk
+    int32_t ple_prev_tok_minus1 = -1;          // Updated PLE N-gram predecessor (T-1) after chunk
     PrefillTimingBreakdown timings{};
     std::string error;
 };
@@ -174,27 +194,83 @@ struct PrefillScratchLayout {
     int8_t* d_head_q8 = nullptr;         // [1, 2048] I8
     float* d_head_d = nullptr;           // [1, 64] F32
 
+    float* d_hc_gate_scratch = nullptr;  // Aliased to overlay base [max_chunk, 8192] F32 (0 B extra!)
+
+    // Layer-major macro-batch buffers (amortizes cold-expert PCIe streaming across M <= max_macro tokens!)
+    static constexpr uint32_t kMaxTotalColdBatches = kNumBackboneLayers * 9U;  // >= 256/30 per layer
+    float* d_res_hc_macro = nullptr;          // [max_macro, 8192] F32
+    float* d_ple_embd_macro = nullptr;        // [max_macro, 2048] F32
+    float* d_hc_inject_macro = nullptr;       // [max_macro, 4] F32
+    float* d_ffn_out_macro = nullptr;         // [max_macro, 2048] F32
+    int8_t* d_x_qs_macro = nullptr;           // [max_macro, 2048] I8
+    float* d_x_d_macro = nullptr;             // [max_macro, 64] F32
+    int32_t* d_topk_ids_macro = nullptr;      // [max_macro, 8] I32
+    float* d_topk_w_macro = nullptr;          // [max_macro, 8] F32
+    DeviceExpertPtrs* d_hot_layer_ptrs = nullptr;   // [40 * 256] pre-uploaded VRAM hot table
+    DeviceExpertPtrs* d_cold_batch_ptrs = nullptr;  // [kMaxTotalColdBatches * 256] pre-uploaded cold tables
+
     HcMixWorkspaceGpu hc_ws{};
     PlePrefillWorkspaceGpu ple_ws{};
     GdnChunk64WorkspaceGpu gdn_ws{};
     QsaPrefillWorkspaceGpu qsa_ws{};
     PrefillMoeWorkspace moe_ws{};
+    PrefillMoeWorkspace macro_moe_ws{};  // Lightweight sort/tile workspace overlaid onto ov_buf (0 B extra!)
 
     uint32_t max_chunk_tokens = 0;
+    uint32_t max_macro_tokens = 0;
     uint32_t max_ctx = 0;
 
-    static constexpr std::size_t overlay_bytes(uint32_t max_chunk, uint32_t max_ctx) noexcept {
+    static constexpr std::size_t macro_moe_sort_bytes(uint32_t max_macro) noexcept {
+        const std::size_t pairs = static_cast<std::size_t>(max_macro) * kNumExpertsUsed;
+        const std::size_t tiles = kNumExperts + (pairs + 15U) / 16U;
+        return align_up(pairs * kExpertFfnDim, 128) +
+               align_up(pairs * (kExpertFfnDim / kQ8BlockSize) * sizeof(float), 128) +
+               align_up(pairs * sizeof(uint32_t), 128) +
+               align_up(pairs * sizeof(float), 128) +
+               align_up(tiles * sizeof(MoeWorkTile), 128) +
+               128U +
+               3U * align_up(kNumExperts * sizeof(uint32_t), 128);
+    }
+
+    static constexpr std::size_t overlay_bytes(uint32_t max_chunk,
+                                               uint32_t max_ctx,
+                                               uint32_t max_macro = kPrefillChunkTokens) noexcept {
         std::size_t sz = PlePrefillWorkspaceGpu::required_bytes(max_chunk);
         const std::size_t gdn_sz = GdnChunk64WorkspaceGpu::required_bytes(max_chunk);
         const std::size_t qsa_sz = QsaPrefillWorkspaceGpu::required_bytes(max_chunk, max_ctx);
         const std::size_t moe_sz = PrefillMoeWorkspace::required_bytes(max_chunk);
+        const std::size_t hc_gate_sz =
+            align_up(static_cast<std::size_t>(max_chunk) * kHcTotalWidth * sizeof(float), 128);
+        const std::size_t mm_sz = (max_macro > max_chunk) ? macro_moe_sort_bytes(max_macro) : 0ULL;
         if (gdn_sz > sz) sz = gdn_sz;
         if (qsa_sz > sz) sz = qsa_sz;
         if (moe_sz > sz) sz = moe_sz;
+        if (hc_gate_sz > sz) sz = hc_gate_sz;
+        if (mm_sz > sz) sz = mm_sz;
         return align_up(sz, 128);
     }
 
-    static constexpr std::size_t required_vram_bytes(uint32_t max_chunk, uint32_t max_ctx) noexcept {
+    static constexpr std::size_t macro_extra_vram_bytes(uint32_t max_chunk,
+                                                        uint32_t max_macro) noexcept {
+        if (max_macro <= max_chunk) return 0ULL;
+        const std::size_t m = max_macro;
+        return align_up(m * kHcTotalWidth * sizeof(float), 128) +             // d_res_hc_macro
+               align_up(m * kPleTotalDim * sizeof(float), 128) +              // d_ple_embd_macro
+               align_up(m * kHcStreams * sizeof(float), 128) +                // d_hc_inject_macro
+               align_up(m * kHiddenDim * sizeof(float), 128) +                // d_ffn_out_macro
+               align_up(m * kHiddenDim * sizeof(int8_t), 128) +               // d_x_qs_macro
+               align_up(m * (kHiddenDim / kQ8BlockSize) * sizeof(float), 128) +  // d_x_d_macro
+               align_up(m * kNumExpertsUsed * sizeof(int32_t), 128) +         // d_topk_ids_macro
+               align_up(m * kNumExpertsUsed * sizeof(float), 128) +           // d_topk_w_macro
+               align_up(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts *
+                            sizeof(DeviceExpertPtrs), 128) +                  // d_hot_layer_ptrs
+               align_up(static_cast<std::size_t>(kMaxTotalColdBatches) * kNumExperts *
+                            sizeof(DeviceExpertPtrs), 128);                   // d_cold_batch_ptrs
+    }
+
+    static constexpr std::size_t required_vram_bytes(uint32_t max_chunk,
+                                                     uint32_t max_ctx,
+                                                     uint32_t max_macro = kPrefillChunkTokens) noexcept {
         const std::size_t c = max_chunk;
         return align_up(c * kHcTotalWidth * sizeof(float), 128) +       // d_res_hc
                align_up(c * kHiddenDim * sizeof(float), 128) +          // d_hc_mixed
@@ -209,9 +285,12 @@ struct PrefillScratchLayout {
                align_up(kHiddenDim * sizeof(int8_t), 128) +             // d_head_q8
                align_up((kHiddenDim / kQ8BlockSize) * sizeof(float), 128) +  // d_head_d
                align_up(HcMixWorkspaceGpu::required_bytes(max_chunk), 128) +
-               overlay_bytes(max_chunk, max_ctx);
+               overlay_bytes(max_chunk, max_ctx, max_macro) +
+               macro_extra_vram_bytes(max_chunk, max_macro);
     }
 
+    // Only required when `PrefillPipelineConfig::use_pinned_io_staging == true`.
+    // Default pageable IO staging mode uses 0 B pinned host RAM (0.00 MiB GTT).
     static constexpr std::size_t required_pinned_bytes(uint32_t max_chunk) noexcept {
         const std::size_t c = max_chunk;
         return align_up(c * kHiddenDim * sizeof(float), 128) +    // h_tok_embd
@@ -222,7 +301,8 @@ struct PrefillScratchLayout {
     bool bind_vram(void* dev_buf,
                    std::size_t buf_bytes,
                    uint32_t max_chunk,
-                   uint32_t max_ctx_len) noexcept;
+                   uint32_t max_ctx_len,
+                   uint32_t max_macro = kPrefillChunkTokens) noexcept;
 };
 
 class PrefillPipeline {
@@ -244,9 +324,21 @@ public:
             align_up(static_cast<std::size_t>(cfg.max_chunk_tokens) *
                          PrefillBf16Context::kMaxScratchN * sizeof(bf16_t),
                      128);
-        const std::size_t moe_pingpong = 2ULL * kPrefillExpertPingPongBytes;
+        const uint32_t n_vbufs =
+            (cfg.streamer_vram_bufs >= 2U && cfg.streamer_vram_bufs <= PrefillMoeStreamer::kMaxVramBufs)
+                ? cfg.streamer_vram_bufs
+                : 2U;
+        const uint32_t exp_per_b =
+            (cfg.streamer_experts_per_vbuf > 0U &&
+             cfg.streamer_experts_per_vbuf <= PrefillMoeStreamer::kMaxExpertsPerVbufCap)
+                ? cfg.streamer_experts_per_vbuf
+                : kMaxExpertsPerPingPongBuf;
+        const std::size_t moe_pingpong =
+            static_cast<std::size_t>(n_vbufs) * exp_per_b * kTrunkExpertStrideBytes;
+        const uint32_t eff_macro =
+            (cfg.max_macro_tokens > cfg.max_chunk_tokens) ? cfg.max_macro_tokens : cfg.max_chunk_tokens;
         return align_up(PrefillScratchLayout::required_vram_bytes(
-                            cfg.max_chunk_tokens, cfg.max_ctx),
+                            cfg.max_chunk_tokens, cfg.max_ctx, eff_macro),
                         128) +
                align_up(bf16_scratch, 128) +
                align_up(moe_pingpong, 128) +
@@ -254,12 +346,20 @@ public:
     }
 
     // Initializes using caller-owned VramArena & PinnedHostArena (zero hidden hipMalloc).
+    // `pinned_arena` is only suballocated when `cfg.use_pinned_io_staging == true`.
     bool init_with_arenas(VramArena& vram_arena,
                           PinnedHostArena& pinned_arena,
                           const PrefillPipelineConfig& cfg = {},
                           std::string* err_out = nullptr);
 
-    // Self-contained initialization allocating internal VramArena & PinnedHostArena.
+    // Initializes using caller-owned VramArena + pageable host IO staging (0.00 MiB IO GTT).
+    // Requires `cfg.use_pinned_io_staging == false`.
+    bool init_with_vram_arena(VramArena& vram_arena,
+                              const PrefillPipelineConfig& cfg = {},
+                              std::string* err_out = nullptr);
+
+    // Self-contained initialization allocating internal VramArena (and internal PinnedHostArena
+    // only when `cfg.use_pinned_io_staging == true`; default allocates 0 B pinned IO staging).
     bool init(const PrefillPipelineConfig& cfg = {}, std::string* err_out = nullptr);
 
     void release() noexcept;
@@ -271,7 +371,8 @@ public:
     PrefillMoeStreamer& moe_streamer() noexcept { return moe_streamer_; }
 
     // Runs exactly 1 chunk [pos_start, pos_start + n_tokens) with n_tokens <= cfg.max_chunk_tokens.
-    bool prefill_single_chunk(const PrefillEngineViews& views,
+    // `views` is non-const because `views.ple_state.prev_tok_minus{2,1}` is advanced in place.
+    bool prefill_single_chunk(PrefillEngineViews& views,
                               const int32_t* h_chunk_tokens,
                               uint32_t pos_start,
                               uint32_t n_tokens,
@@ -282,7 +383,7 @@ public:
 
     // Loops across arbitrary prompt lengths in <= max_chunk_tokens chunks, strictly leaving
     // GDN rollback slots (S_T, S_{T-1}), conv_ring6, and ple_conv_ring16 ready for Decode/M5.1.
-    bool prefill_sequence(const PrefillEngineViews& views,
+    bool prefill_sequence(PrefillEngineViews& views,
                           const int32_t* h_tokens,
                           uint32_t pos_start,
                           uint32_t n_tokens,
@@ -293,8 +394,16 @@ public:
 
 private:
     bool init_common(VramArena& vram_arena,
-                     PinnedHostArena& pinned_arena,
+                     PinnedHostArena* opt_pinned_arena,
                      std::string* err_out);
+    bool prefill_macro_batch(PrefillEngineViews& views,
+                             const int32_t* h_macro_tokens,
+                             uint32_t pos_start,
+                             uint32_t n_tokens,
+                             bool is_final_macro,
+                             const PrefillRequestOptions& opts,
+                             PrefillResult* out_result,
+                             std::string* err_out);
     bool validate_views(const PrefillEngineViews& views,
                         uint32_t pos_end,
                         std::string* err_out) const;
@@ -311,6 +420,11 @@ private:
     PrefillScratchLayout scratch_{};
     PrefillBf16Context bf16_ctx_{};
     PrefillMoeStreamer moe_streamer_{};
+
+    // Pageable host IO staging buffers (used when `cfg_.use_pinned_io_staging == false`, 0 B GTT).
+    std::vector<float> h_tok_embd_buf_;
+    std::vector<float> h_ple_embd_buf_;
+    std::vector<float> h_last_logits_buf_;
 
     float* h_tok_embd_ = nullptr;
     float* h_ple_embd_ = nullptr;

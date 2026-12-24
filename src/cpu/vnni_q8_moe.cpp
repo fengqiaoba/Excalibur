@@ -366,12 +366,7 @@ bool TrunkExpertArena::load_from_pack(const PackLoader& pack,
         return set_err_msg(err_out,
                            "Failed to allocate 32,640 MiB static HugePageArena for experts_trunk.xcal");
     }
-    if (!wsum_arena_.init(wsum_bytes, /*strict_hugetlb=*/false, /*prefault_pages=*/false)) {
-        experts_arena_.release();
-        return set_err_msg(err_out, "Failed to allocate 1,920 MiB arena for wsum.xcal");
-    }
     if (!wsum_tiled_arena_.init(wsum_bytes, /*strict_hugetlb=*/false, /*prefault_pages=*/false)) {
-        wsum_arena_.release();
         experts_arena_.release();
         return set_err_msg(err_out, "Failed to allocate 1,920 MiB arena for pre-tiled wsum");
     }
@@ -380,22 +375,19 @@ bool TrunkExpertArena::load_from_pack(const PackLoader& pack,
                              pack.file_base(PackFileKind::kExpertsTrunk),
                              exp_bytes,
                              pool);
-    copy_into_arena_dontneed(static_cast<uint8_t*>(wsum_arena_.base()),
-                             pack.file_base(PackFileKind::kWsum),
-                             wsum_bytes,
-                             pool);
 
     experts_base_ = static_cast<const uint8_t*>(experts_arena_.base());
-    wsum_base_ = static_cast<const uint8_t*>(wsum_arena_.base());
+    const uint8_t* raw_wsum_src = pack.file_base(PackFileKind::kWsum);
     auto* tiled_dst_base = static_cast<uint8_t*>(wsum_tiled_arena_.base());
 
-    // Pre-transpose wsum into 8-lane SIMD tile layout ([sub8][block][8]) in 2MiB THP RAM
+    // Pre-transpose wsum directly from mmap into 8-lane SIMD tile layout ([sub8][block][8])
+    // in 2MiB THP RAM (eliminates redundant 1.875 GiB untiled wsum_arena_ on 96 GB DDR4).
     const uint32_t total_experts = kNumBackboneLayers * kNumExperts;
     auto pack_one_exp = [&](uint32_t idx) noexcept {
         const auto* src_gu = reinterpret_cast<const int16_t*>(
-            wsum_base_ + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes);
+            raw_wsum_src + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes);
         const auto* src_dn = reinterpret_cast<const int16_t*>(
-            wsum_base_ + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes + kTrunkExpertGateUpWsumBytes);
+            raw_wsum_src + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes + kTrunkExpertGateUpWsumBytes);
         auto* dst_gu = reinterpret_cast<int16_t*>(
             tiled_dst_base + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes);
         auto* dst_dn = reinterpret_cast<int16_t*>(
@@ -438,6 +430,7 @@ bool TrunkExpertArena::load_from_pack(const PackLoader& pack,
         }
     }
 
+    (void)::madvise(const_cast<uint8_t*>(raw_wsum_src), wsum_bytes, MADV_DONTNEED);
     wsum_tiled_base_ = tiled_dst_base;
     loaded_ = true;
     return true;
@@ -445,10 +438,8 @@ bool TrunkExpertArena::load_from_pack(const PackLoader& pack,
 
 void TrunkExpertArena::release() noexcept {
     experts_arena_.release();
-    wsum_arena_.release();
     wsum_tiled_arena_.release();
     experts_base_ = nullptr;
-    wsum_base_ = nullptr;
     wsum_tiled_base_ = nullptr;
     loaded_ = false;
 }
@@ -478,11 +469,10 @@ const void* TrunkExpertArena::raw_expert_slot(uint32_t layer, uint32_t expert_id
 Q8_0SView TrunkExpertArena::gate_up_view(uint32_t layer, uint32_t expert_id) const noexcept {
     const std::size_t idx = static_cast<std::size_t>(layer) * kNumExperts + expert_id;
     const uint8_t* ebase = experts_base_ + idx * kTrunkExpertStrideBytes;
-    const uint8_t* wbase = wsum_base_ + idx * kTrunkExpertWsumStrideBytes;
     Q8_0SView v{};
     v.qs_plane = reinterpret_cast<const int8_t*>(ebase);
     v.d_plane = reinterpret_cast<const fp16_t*>(ebase + kTrunkExpertGateUpQsBytes);
-    v.w_sum_plane = reinterpret_cast<const int16_t*>(wbase);
+    v.w_sum_plane = nullptr;
     v.rows = 2U * kExpertFfnDim;
     v.cols = kHiddenDim;
     return v;
@@ -492,12 +482,10 @@ Q8_0SView TrunkExpertArena::down_view(uint32_t layer, uint32_t expert_id) const 
     const std::size_t idx = static_cast<std::size_t>(layer) * kNumExperts + expert_id;
     const uint8_t* ebase = experts_base_ + idx * kTrunkExpertStrideBytes +
                            kTrunkExpertGateUpQsBytes + kTrunkExpertGateUpDBytes;
-    const uint8_t* wbase = wsum_base_ + idx * kTrunkExpertWsumStrideBytes +
-                           kTrunkExpertGateUpWsumBytes;
     Q8_0SView v{};
     v.qs_plane = reinterpret_cast<const int8_t*>(ebase);
     v.d_plane = reinterpret_cast<const fp16_t*>(ebase + kTrunkExpertDownQsBytes);
-    v.w_sum_plane = reinterpret_cast<const int16_t*>(wbase);
+    v.w_sum_plane = nullptr;
     v.rows = kHiddenDim;
     v.cols = kExpertFfnDim;
     return v;

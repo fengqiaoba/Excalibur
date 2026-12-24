@@ -47,9 +47,12 @@ void print_banner(const xcal::ServerConfig& cfg, std::size_t nvme_sessions_found
                 cfg.mtp.use_draft_vocab_65k ? "on" : "off",
                 cfg.mtp.enable_suffix_copy ? "on" : "off",
                 cfg.mtp.num_gpu_expert_slots);
-    std::printf("  prefix_cache : %u RAM slots (cap %.1f GiB), NVMe='%s' (%zu hydrated sessions)\n",
+    std::printf("  auth         : %s\n",
+                cfg.http.api_key.empty() ? "disabled (local only)" : "enabled (bearer/x-api-key)");
+    std::printf("  prefix_cache : %u RAM slots (cap %.1f GiB, host_kv_ram=%s), NVMe='%s' (%zu hydrated sessions)\n",
                 cfg.prefix_cache.max_ram_slots,
                 static_cast<double>(cfg.prefix_cache.max_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                cfg.prefix_cache.store_host_kv_in_ram ? "on" : "off",
                 cfg.prefix_cache.nvme_hydration_dir.c_str(),
                 nvme_sessions_found);
     if (gpu.valid) {
@@ -100,20 +103,29 @@ int main(int argc, char** argv) {
                 cfg.config_file_path.empty() ? "<defaults/cli>" : cfg.config_file_path.c_str());
     std::fflush(stdout);
 
-    // 1. Initialize 40-layer Trunk Engine
+    // 1. Initialize 40-layer Trunk Engine with headroom for lean MtpDrafter
+    if (cfg.enable_mtp && cfg.mtp.max_draft_steps > 0U &&
+        cfg.engine.extra_vram_reserve_bytes < 64ULL * 1024ULL * 1024ULL) {
+        cfg.engine.extra_vram_reserve_bytes = 64ULL * 1024ULL * 1024ULL;
+    }
     xcal::Engine engine;
     if (!engine.init(cfg.engine, &err)) {
         std::fprintf(stderr, "FATAL: Engine::init failed: %s\n", err.c_str());
         return 1;
     }
 
-    // 2. Optionally attach zero-duplicate MtpDrafter (shares StateManager, LM Head, 65K vocab)
+    // 2. Optionally attach lean zero-duplicate MtpDrafter (shares blk.40 dense weights,
+    //    StateManager, LM Head, 65K vocab, idx_raw ring, and Tier-512K host_kv staging!)
     xcal::MtpDrafter mtp_drafter;
     if (cfg.enable_mtp && cfg.mtp.max_draft_steps > 0U) {
         cfg.mtp.max_seq_len = engine.state_manager().max_seq_len();
         cfg.mtp.vram_kv_window = engine.state_manager().vram_kv_window();
         const uint32_t* ext_vocab65k =
             cfg.mtp.use_draft_vocab_65k ? engine.device_draft_vocab_65k() : nullptr;
+        xcal::QsaLayerWeightsGpu ext_qsa{};
+        xcal::MtpNextnWeightsGpu ext_nextn{};
+        const bool have_lean_views = engine.mtp_blk40_dense_views(&ext_qsa, &ext_nextn);
+        const xcal::QsaKvCacheView& kv40 = engine.qsa_kv_view_by_slot(xcal::kNumBackboneQsaLayers);
         if (!mtp_drafter.init(engine.pack(),
                               engine.host_embd(),
                               &engine.cpu_pool(),
@@ -121,20 +133,32 @@ int main(int argc, char** argv) {
                               &engine.state_manager(),
                               &engine.output_lm_head_q8(),
                               ext_vocab65k,
-                              &err)) {
+                              &err,
+                              have_lean_views ? &ext_qsa : nullptr,
+                              have_lean_views ? &ext_nextn : nullptr,
+                              kv40.d_idx_k_raw,
+                              kv40.d_idx_pos_4d,
+                              kv40.idx_raw_cap)) {
             std::fprintf(stderr, "FATAL: MtpDrafter::init failed: %s\n", err.c_str());
             engine.release();
             return 1;
         }
+        mtp_drafter.bind_host_kv_staging(engine.shared_dma_ring_host_base(),
+                                         engine.shared_dma_ring_bytes(),
+                                         engine.decode_cold_kv_slab_dev(),
+                                         engine.decode_cold_kv_slab_bytes());
     }
 
     // 3. Initialize 8-slot RAM LRU PrefixCache + optional NVMe Hydration discovery on boot
+    //    (shares Engine::shared_dma_ring_ -> 0 B extra GTT!)
     xcal::PrefixCache prefix_cache;
     if (cfg.prefix_cache.model_fingerprint == 0U) {
         cfg.prefix_cache.model_fingerprint =
             xcal::compute_state_fingerprint(engine.state_manager().config());
     }
     cfg.prefix_cache.auto_discover_nvme_on_init = cfg.hydrate_on_start;
+    cfg.prefix_cache.external_dma_ring_host = engine.shared_dma_ring_host_base();
+    cfg.prefix_cache.external_dma_ring_bytes = engine.shared_dma_ring_bytes();
     if (!prefix_cache.init(cfg.prefix_cache, &err)) {
         std::fprintf(stderr, "FATAL: PrefixCache::init failed: %s\n", err.c_str());
         mtp_drafter.release();
@@ -171,6 +195,8 @@ int main(int argc, char** argv) {
     // Flip readiness strictly after Engine + MTP + PrefixCache + bind succeed
     server.set_ready(true);
     cfg.http.port = server.bound_port();
+    cfg.engine.active_hot_expert_slots = engine.expert_cache().max_active_slots();
+    cfg.engine.sched_mode = engine.active_sched_mode();
     print_banner(cfg, pstats.indexed_nvme_sessions);
 
     // 5. Wait for SIGINT / SIGTERM

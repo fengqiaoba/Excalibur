@@ -24,6 +24,7 @@ packs/
 ref_dumps/
 bench_logs/
 logs/
+cache/
 .rocprofv3/
 *.log
 

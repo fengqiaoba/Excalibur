@@ -584,6 +584,14 @@ bool ExpertCache::poll_async_replacement() noexcept {
 }
 
 bool ExpertCache::flush_async_replacement() noexcept {
+    if (pending_batch_sdma_) {
+        if (hipEventSynchronize(ev_sdma_) != hipSuccess) {
+            pending_batch_sdma_ = false;
+            return false;
+        }
+        pending_batch_sdma_ = false;
+        mirror_all_maps_to_gpu();
+    }
     if (!pending_.active) {
         return true;
     }
@@ -601,6 +609,122 @@ bool ExpertCache::step_maintenance(const PackLoader* pack,
     if (cfg_.lfu_check_window_steps == 0U ||
         (step_clock_ % cfg_.lfu_check_window_steps) != 0U) {
         return false;
+    }
+
+    if (cfg_.lfu_batch_max_swaps > 0U && active_count_ > 0U) {
+        (void)flush_async_replacement();
+        if (cfg_.lfu_decay_num_256 < 256U) {
+            const uint32_t mul = cfg_.lfu_decay_num_256;
+            for (uint32_t l = 0; l < kNumBackboneLayers; ++l) {
+                for (uint32_t e = 0; e < kNumExperts; ++e) {
+                    freq_ema_[l][e] = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(freq_ema_[l][e]) * mul) >> 8U);
+                }
+            }
+        }
+        struct Cand { uint32_t freq; uint16_t l; uint16_t e; };
+        std::vector<Cand> colds;
+        std::vector<Cand> vics;
+        colds.reserve(512);
+        vics.reserve(active_count_);
+        for (uint32_t l = 0; l < kNumBackboneLayers; ++l) {
+            for (uint32_t e = 0; e < kNumExperts; ++e) {
+                const int16_t s = h_expert_to_slot_[l][e];
+                const uint32_t f = freq_ema_[l][e];
+                if (s < 0) {
+                    if (f > 0U) {
+                        colds.push_back(Cand{f, static_cast<uint16_t>(l), static_cast<uint16_t>(e)});
+                    }
+                } else {
+                    const auto& ow = slot_owners_[static_cast<std::size_t>(s)];
+                    if (ow.promoted_step == 0ULL ||
+                        (step_clock_ - ow.promoted_step) >= cfg_.lfu_cooldown_steps) {
+                        vics.push_back(Cand{f, static_cast<uint16_t>(l), static_cast<uint16_t>(e)});
+                    }
+                }
+            }
+        }
+        if (colds.empty() || vics.empty()) {
+            return false;
+        }
+        const std::size_t k_lim = std::min<std::size_t>(cfg_.lfu_batch_max_swaps, std::min(colds.size(), vics.size()));
+        std::partial_sort(colds.begin(), colds.begin() + static_cast<std::ptrdiff_t>(k_lim), colds.end(),
+                          [](const Cand& a, const Cand& b) { return a.freq > b.freq; });
+        std::sort(vics.begin(), vics.end(),
+                  [](const Cand& a, const Cand& b) { return a.freq < b.freq; });
+
+        struct SwapOp { uint16_t nl; uint16_t ne; uint16_t vl; uint16_t ve; int16_t slot; };
+        std::vector<SwapOp> ops;
+        ops.reserve(k_lim);
+        std::array<uint16_t, kNumBackboneLayers> sim_counts = layer_resident_counts_;
+        std::size_t vi = 0;
+        for (std::size_t ci = 0; ci < k_lim && vi < vics.size(); ++ci) {
+            const Cand& cold = colds[ci];
+            while (vi < vics.size()) {
+                const Cand& vic = vics[vi];
+                if (vic.l != cold.l && sim_counts[vic.l] <= cfg_.min_quota_per_layer) {
+                    ++vi;
+                    continue;
+                }
+                if (cfg_.preserve_layer_quotas_online && vic.l != cold.l) {
+                    ++vi;
+                    continue;
+                }
+                break;
+            }
+            if (vi >= vics.size()) break;
+            const Cand& vic = vics[vi];
+            if (cold.freq < vic.freq + cfg_.lfu_hysteresis_delta) {
+                break;
+            }
+            const int16_t slot = h_expert_to_slot_[vic.l][vic.e];
+            if (slot < 0) { ++vi; continue; }
+            ops.push_back(SwapOp{cold.l, cold.e, vic.l, vic.e, slot});
+            --sim_counts[vic.l];
+            ++sim_counts[cold.l];
+            ++vi;
+        }
+        if (ops.empty()) {
+            return false;
+        }
+        const bool direct_htlb = (arena != nullptr && arena->is_loaded());
+        for (const auto& op : ops) {
+            const void* src = resolve_host_expert_ptr(op.nl, op.ne, pack, arena);
+            if (src == nullptr) continue;
+            if (direct_htlb) {
+                if (hipMemcpyAsync(slot_raw_device_ptr(op.slot), src, kTrunkExpertStrideBytes,
+                                   hipMemcpyHostToDevice, stream_sdma_) != hipSuccess) {
+                    break;
+                }
+            } else {
+                std::memcpy(h_dma_staging_buf_, src, kTrunkExpertStrideBytes);
+                if (hipMemcpyAsync(slot_raw_device_ptr(op.slot), h_dma_staging_buf_, kTrunkExpertStrideBytes,
+                                   hipMemcpyHostToDevice, stream_sdma_) != hipSuccess ||
+                    hipStreamSynchronize(stream_sdma_) != hipSuccess) {
+                    break;
+                }
+            }
+            h_expert_to_slot_[op.vl][op.ve] = -1;
+            --layer_resident_counts_[op.vl];
+            h_expert_to_slot_[op.nl][op.ne] = op.slot;
+            ++layer_resident_counts_[op.nl];
+            slot_owners_[static_cast<std::size_t>(op.slot)] =
+                SlotOwner{static_cast<int16_t>(op.nl), static_cast<int16_t>(op.ne), step_clock_, 0ULL};
+            ++stats_.async_swaps_enqueued;
+            ++stats_.async_swaps_committed;
+        }
+        if (direct_htlb) {
+            // Overlap SDMA copies with CPU MtpDrafter::draft (~5 ms) and commit before next forward step!
+            if (hipEventRecord(ev_sdma_, stream_sdma_) == hipSuccess) {
+                pending_batch_sdma_ = true;
+            } else {
+                (void)hipStreamSynchronize(stream_sdma_);
+                mirror_all_maps_to_gpu();
+            }
+        } else {
+            mirror_all_maps_to_gpu();
+        }
+        return true;
     }
 
     bool swapped = false;
@@ -702,6 +826,105 @@ bool ExpertCache::step_maintenance(const PackLoader* pack,
         }
     }
     return swapped;
+}
+
+uint32_t ExpertCache::adapt_from_counts(const uint32_t* counts_40x256,
+                                        const PackLoader* pack,
+                                        const TrunkExpertArena* arena,
+                                        uint32_t max_swaps) noexcept {
+    if (!is_initialized() || counts_40x256 == nullptr || max_swaps == 0U || active_count_ == 0U) {
+        return 0U;
+    }
+    (void)flush_async_replacement();
+    uint32_t max_c = 1U;
+    for (uint32_t i = 0; i < kTotalTrunkExperts; ++i) {
+        if (counts_40x256[i] > max_c) max_c = counts_40x256[i];
+    }
+    for (uint32_t l = 0; l < kNumBackboneLayers; ++l) {
+        for (uint32_t e = 0; e < kNumExperts; ++e) {
+            const uint32_t c = counts_40x256[l * kNumExperts + e];
+            const uint32_t scaled = static_cast<uint32_t>((static_cast<uint64_t>(c) * 8192ULL) / max_c);
+            freq_ema_[l][e] = (freq_ema_[l][e] >> 2U) + scaled;
+        }
+    }
+    struct Cand { uint32_t freq; uint16_t l; uint16_t e; };
+    std::vector<Cand> colds;
+    std::vector<Cand> vics;
+    colds.reserve(1024);
+    vics.reserve(active_count_);
+    for (uint32_t l = 0; l < kNumBackboneLayers; ++l) {
+        for (uint32_t e = 0; e < kNumExperts; ++e) {
+            const int16_t s = h_expert_to_slot_[l][e];
+            const uint32_t f = freq_ema_[l][e];
+            if (s < 0) {
+                if (f > 0U) colds.push_back(Cand{f, static_cast<uint16_t>(l), static_cast<uint16_t>(e)});
+            } else {
+                vics.push_back(Cand{f, static_cast<uint16_t>(l), static_cast<uint16_t>(e)});
+            }
+        }
+    }
+    if (colds.empty() || vics.empty()) return 0U;
+    const std::size_t k_lim = std::min<std::size_t>(max_swaps, std::min(colds.size(), vics.size()));
+    std::partial_sort(colds.begin(), colds.begin() + static_cast<std::ptrdiff_t>(k_lim), colds.end(),
+                      [](const Cand& a, const Cand& b) { return a.freq > b.freq; });
+    std::sort(vics.begin(), vics.end(),
+              [](const Cand& a, const Cand& b) { return a.freq < b.freq; });
+
+    struct SwapOp { uint16_t nl; uint16_t ne; uint16_t vl; uint16_t ve; int16_t slot; };
+    std::vector<SwapOp> ops;
+    ops.reserve(k_lim);
+    std::array<uint16_t, kNumBackboneLayers> sim_counts = layer_resident_counts_;
+    std::size_t vi = 0;
+    for (std::size_t ci = 0; ci < k_lim && vi < vics.size(); ++ci) {
+        const Cand& cold = colds[ci];
+        while (vi < vics.size() && vics[vi].l != cold.l &&
+               sim_counts[vics[vi].l] <= cfg_.min_quota_per_layer) {
+            ++vi;
+        }
+        if (vi >= vics.size()) break;
+        const Cand& vic = vics[vi];
+        if (cold.freq <= vic.freq + 64U) break;
+        const int16_t slot = h_expert_to_slot_[vic.l][vic.e];
+        if (slot < 0) { ++vi; continue; }
+        ops.push_back(SwapOp{cold.l, cold.e, vic.l, vic.e, slot});
+        --sim_counts[vic.l];
+        ++sim_counts[cold.l];
+        ++vi;
+    }
+    if (ops.empty()) return 0U;
+    const bool direct_htlb = (arena != nullptr && arena->is_loaded());
+    uint32_t done = 0U;
+    for (const auto& op : ops) {
+        const void* src = resolve_host_expert_ptr(op.nl, op.ne, pack, arena);
+        if (src == nullptr) continue;
+        if (direct_htlb) {
+            if (hipMemcpyAsync(slot_raw_device_ptr(op.slot), src, kTrunkExpertStrideBytes,
+                               hipMemcpyHostToDevice, stream_sdma_) != hipSuccess) {
+                break;
+            }
+        } else {
+            std::memcpy(h_dma_staging_buf_, src, kTrunkExpertStrideBytes);
+            if (hipMemcpyAsync(slot_raw_device_ptr(op.slot), h_dma_staging_buf_, kTrunkExpertStrideBytes,
+                               hipMemcpyHostToDevice, stream_sdma_) != hipSuccess ||
+                hipStreamSynchronize(stream_sdma_) != hipSuccess) {
+                break;
+            }
+        }
+        h_expert_to_slot_[op.vl][op.ve] = -1;
+        --layer_resident_counts_[op.vl];
+        h_expert_to_slot_[op.nl][op.ne] = op.slot;
+        ++layer_resident_counts_[op.nl];
+        slot_owners_[static_cast<std::size_t>(op.slot)] =
+            SlotOwner{static_cast<int16_t>(op.nl), static_cast<int16_t>(op.ne), step_clock_, 0ULL};
+        ++stats_.async_swaps_enqueued;
+        ++stats_.async_swaps_committed;
+        ++done;
+    }
+    if (direct_htlb) {
+        (void)hipStreamSynchronize(stream_sdma_);
+    }
+    mirror_all_maps_to_gpu();
+    return done;
 }
 
 Q8_0SView ExpertCache::slot_gate_up_view(int32_t slot) const noexcept {

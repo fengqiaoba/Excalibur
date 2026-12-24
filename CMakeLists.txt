@@ -298,3 +298,16 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_e2e_prefill.cpp" AND TARGET xcal_hip
     target_include_directories(test_e2e_prefill PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(test_e2e_prefill PRIVATE xcal_hip)
 endif()
+
+# M7.1: Production OpenAI-compatible HTTP/SSE server (`xcal-server`)
+if(EXISTS "${PROJECT_SOURCE_DIR}/src/server/main_server.cpp" AND
+   EXISTS "${PROJECT_SOURCE_DIR}/src/server/server_backend.cpp" AND
+   TARGET xcal_hip)
+    add_executable(xcal-server
+        src/server/server_backend.cpp
+        src/server/main_server.cpp
+    )
+    xcal_configure_target(xcal-server)
+    target_include_directories(xcal-server PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(xcal-server PRIVATE xcal_hip)
+endif()

@@ -1020,11 +1020,14 @@ __global__ __launch_bounds__(256, 4) void k_qsa_flash_decode_splitk(
         for (uint32_t sub = 0U; sub < win_cnt; sub += 8U) {
             const uint32_t sub_cnt = (win_cnt - sub < 8U) ? (win_cnt - sub) : 8U;
             if (wave_id < sub_cnt) {
-                const uint32_t cell = IsSparse
-                                          ? static_cast<uint32_t>(vis_t[win_base + sub + wave_id])
-                                          : (win_base + sub + wave_id);
-                const bool in_vram = (cell >= window_min_pos || d_host_mapped_k == nullptr);
-                const std::size_t slot = in_vram ? (cell % vram_kv_cap) : cell;
+                const int32_t raw_cell = IsSparse
+                                             ? vis_t[win_base + sub + wave_id]
+                                             : static_cast<int32_t>(win_base + sub + wave_id);
+                const bool is_staged = (raw_cell < 0);
+                const uint32_t cell = is_staged ? static_cast<uint32_t>(-(raw_cell + 1))
+                                                : static_cast<uint32_t>(raw_cell);
+                const bool in_vram = !is_staged && (cell >= window_min_pos || d_host_mapped_k == nullptr);
+                const std::size_t slot = is_staged ? cell : (in_vram ? (cell % vram_kv_cap) : cell);
                 const fp16_t* k_base = in_vram ? d_k_cache : d_host_mapped_k;
                 const std::size_t off = slot * kAttnKVWidth + h_kv * 256U + col8;
                 s_kv_tile[wave_id][lane] = *reinterpret_cast<const uint4*>(k_base + off);
@@ -1065,11 +1068,14 @@ __global__ __launch_bounds__(256, 4) void k_qsa_flash_decode_splitk(
         for (uint32_t sub = 0U; sub < win_cnt; sub += 8U) {
             const uint32_t sub_cnt = (win_cnt - sub < 8U) ? (win_cnt - sub) : 8U;
             if (wave_id < sub_cnt) {
-                const uint32_t cell = IsSparse
-                                          ? static_cast<uint32_t>(vis_t[win_base + sub + wave_id])
-                                          : (win_base + sub + wave_id);
-                const bool in_vram = (cell >= window_min_pos || d_host_mapped_v == nullptr);
-                const std::size_t slot = in_vram ? (cell % vram_kv_cap) : cell;
+                const int32_t raw_cell = IsSparse
+                                             ? vis_t[win_base + sub + wave_id]
+                                             : static_cast<int32_t>(win_base + sub + wave_id);
+                const bool is_staged = (raw_cell < 0);
+                const uint32_t cell = is_staged ? static_cast<uint32_t>(-(raw_cell + 1))
+                                                : static_cast<uint32_t>(raw_cell);
+                const bool in_vram = !is_staged && (cell >= window_min_pos || d_host_mapped_v == nullptr);
+                const std::size_t slot = is_staged ? cell : (in_vram ? (cell % vram_kv_cap) : cell);
                 const fp16_t* v_base = in_vram ? d_v_cache : d_host_mapped_v;
                 const std::size_t off = slot * kAttnKVWidth + h_kv * 256U + col8;
                 s_kv_tile[wave_id][lane] = *reinterpret_cast<const uint4*>(v_base + off);
@@ -1251,6 +1257,85 @@ hipError_t maybe_d2d(void* dst, const void* src, std::size_t nbytes, hipStream_t
 // 2. Public QSA Store-Only KV Populate, Attention Sublayer & Full Layer API
 // ============================================================================
 
+namespace {
+
+hipError_t copy_d2h_bounced_qsa(void* h_dst,
+                                const void* d_src,
+                                std::size_t nbytes,
+                                void* h_bounce,
+                                std::size_t bounce_bytes,
+                                hipStream_t stream) noexcept {
+    if (nbytes == 0U) return hipSuccess;
+    if (h_bounce == nullptr || bounce_bytes == 0U) {
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_dst, d_src, nbytes, hipMemcpyDeviceToHost, stream));
+        return hipStreamSynchronize(stream);
+    }
+    auto* dst = static_cast<uint8_t*>(h_dst);
+    const auto* src = static_cast<const uint8_t*>(d_src);
+    std::size_t off = 0U;
+    while (off < nbytes) {
+        const std::size_t step = std::min(bounce_bytes, nbytes - off);
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_bounce, src + off, step, hipMemcpyDeviceToHost, stream));
+        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+        std::memcpy(dst + off, h_bounce, step);
+        off += step;
+    }
+    return hipSuccess;
+}
+
+hipError_t copy_h2d_bounced_qsa(void* d_dst,
+                                const void* h_src,
+                                std::size_t nbytes,
+                                void* h_bounce,
+                                std::size_t bounce_bytes,
+                                hipStream_t stream) noexcept {
+    if (nbytes == 0U) return hipSuccess;
+    if (h_bounce == nullptr || bounce_bytes == 0U) {
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, stream));
+        return hipStreamSynchronize(stream);
+    }
+    auto* dst = static_cast<uint8_t*>(d_dst);
+    const auto* src = static_cast<const uint8_t*>(h_src);
+    std::size_t off = 0U;
+    while (off < nbytes) {
+        const std::size_t step = std::min(bounce_bytes, nbytes - off);
+        std::memcpy(h_bounce, src + off, step);
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(dst + off, h_bounce, step, hipMemcpyHostToDevice, stream));
+        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+        off += step;
+    }
+    return hipSuccess;
+}
+
+hipError_t mirror_qsa_kv_range_to_host(const QsaKvCacheView& kv,
+                                       uint32_t start_pos,
+                                       uint32_t n_tokens,
+                                       hipStream_t stream) noexcept {
+    if (n_tokens == 0U || kv.h_k_host_kv == nullptr || kv.h_v_host_kv == nullptr ||
+        kv.d_host_mapped_k != nullptr) {
+        return hipSuccess;
+    }
+    uint32_t done = 0U;
+    while (done < n_tokens) {
+        const uint32_t pos = start_pos + done;
+        const uint32_t slot = pos % kv.vram_kv_cap;
+        const uint32_t span = std::min<uint32_t>(n_tokens - done, kv.vram_kv_cap - slot);
+        const std::size_t bytes = static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+        const std::size_t d_off = static_cast<std::size_t>(slot) * kAttnKVWidth;
+        const std::size_t h_off = static_cast<std::size_t>(pos) * kAttnKVWidth;
+        XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
+            kv.h_k_host_kv + h_off, kv.d_k_cache + d_off, bytes,
+            kv.h_bounce_pinned, kv.bounce_bytes, stream));
+        XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
+            kv.h_v_host_kv + h_off, kv.d_v_cache + d_off, bytes,
+            kv.h_bounce_pinned, kv.bounce_bytes, stream));
+        done += span;
+    }
+    return hipSuccess;
+}
+
+}  // namespace
+
 hipError_t qsa_populate_kv_from_mixed_gpu(const float* d_cur_mixed,
                                           uint32_t start_pos,
                                           uint32_t n_tokens,
@@ -1303,6 +1388,49 @@ hipError_t qsa_populate_kv_from_mixed_gpu(const float* d_cur_mixed,
             XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
         }
     }
+    XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
+    return hipSuccess;
+}
+
+hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
+                                       const float* d_v_raw,
+                                       const float* d_idx_k_raw_f32,
+                                       uint32_t start_pos,
+                                       uint32_t n_tokens,
+                                       const QsaAttnWeightsGpu& weights,
+                                       QsaKvCacheView& kv_cache,
+                                       float eps,
+                                       hipStream_t stream) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    if (d_k_raw == nullptr || d_v_raw == nullptr || d_idx_k_raw_f32 == nullptr ||
+        weights.w_k_norm_f32 == nullptr || weights.w_idx_k_norm_f32 == nullptr ||
+        kv_cache.d_k_cache == nullptr || kv_cache.d_v_cache == nullptr ||
+        kv_cache.d_idx_k_raw == nullptr || kv_cache.d_idx_k_pool == nullptr ||
+        start_pos + n_tokens > kv_cache.max_seq) {
+        return hipErrorInvalidValue;
+    }
+    k_qsa_norm_imrope_kv_append<true><<<dim3(3U, n_tokens), dim3(32), 0, stream>>>(
+        nullptr, d_k_raw, d_v_raw, d_idx_k_raw_f32, nullptr,
+        nullptr, weights.w_k_norm_f32, nullptr,
+        start_pos, n_tokens, nullptr, eps,
+        kv_cache.d_k_cache, kv_cache.d_v_cache,
+        kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+        kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+        nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    const uint32_t first_pool = start_pos / kIndexerPoolStride;
+    const uint32_t end_pool = (start_pos + n_tokens) / kIndexerPoolStride;
+    if (end_pool > first_pool) {
+        const uint32_t num_new_pools = end_pool - first_pool;
+        k_qsa_update_kpool<<<dim3(num_new_pools), dim3(32), 0, stream>>>(
+            kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+            weights.w_idx_k_norm_f32, first_pool, eps,
+            kv_cache.d_idx_k_pool, nullptr);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    }
+    XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
     return hipSuccess;
 }
 
@@ -1455,12 +1583,88 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
     const uint32_t num_splits = std::min<uint32_t>(max_splits_by_len, target_splits_60cu);
     const uint32_t window_min_pos =
         (end_pos > kv_cache.vram_kv_cap) ? (end_pos - kv_cache.vram_kv_cap) : 0U;
+    const fp16_t* eff_host_k = kv_cache.d_host_mapped_k;
+    const fp16_t* eff_host_v = kv_cache.d_host_mapped_v;
+
+    if (is_sparse && window_min_pos > 0U && eff_host_k == nullptr &&
+        kv_cache.h_k_host_kv != nullptr && kv_cache.h_v_host_kv != nullptr &&
+        kv_cache.d_cold_kv_slab != nullptr && kv_cache.cold_kv_slab_bytes >= 16384U) {
+        std::vector<int32_t> h_vis(static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells);
+        std::vector<uint32_t> h_cnt(n_tokens, 0U);
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+            h_vis.data(), ws.d_vis_cells, h_vis.size() * sizeof(int32_t),
+            hipMemcpyDeviceToHost, stream));
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+            h_cnt.data(), ws.d_vis_counts, h_cnt.size() * sizeof(uint32_t),
+            hipMemcpyDeviceToHost, stream));
+        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+
+        constexpr std::size_t kCellBytes = kAttnKVWidth * sizeof(fp16_t);
+        constexpr std::size_t kBlkBytes = kIndexerPoolStride * kCellBytes;
+        const uint32_t max_cold_blks =
+            static_cast<uint32_t>(kv_cache.cold_kv_slab_bytes / (2ULL * kBlkBytes));
+        std::vector<uint32_t> uniq_blks;
+        uniq_blks.reserve(static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks);
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
+            int32_t* row = h_vis.data() + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+            for (uint32_t i = 0; i < n_vis; ++i) {
+                const uint32_t c = static_cast<uint32_t>(row[i]);
+                if (c < window_min_pos) {
+                    uniq_blks.push_back(c >> 2U);
+                }
+            }
+        }
+        if (!uniq_blks.empty()) {
+            std::sort(uniq_blks.begin(), uniq_blks.end());
+            uniq_blks.erase(std::unique(uniq_blks.begin(), uniq_blks.end()), uniq_blks.end());
+            if (uniq_blks.size() > max_cold_blks) {
+                return hipErrorOutOfMemory;
+            }
+            const std::size_t n_blks = uniq_blks.size();
+            const std::size_t plane_bytes = n_blks * kBlkBytes;
+            std::vector<uint8_t> h_stage_k(plane_bytes);
+            std::vector<uint8_t> h_stage_v(plane_bytes);
+            for (std::size_t bi = 0; bi < n_blks; ++bi) {
+                const std::size_t src_off = static_cast<std::size_t>(uniq_blks[bi]) * kIndexerPoolStride * kAttnKVWidth;
+                std::memcpy(h_stage_k.data() + bi * kBlkBytes, kv_cache.h_k_host_kv + src_off, kBlkBytes);
+                std::memcpy(h_stage_v.data() + bi * kBlkBytes, kv_cache.h_v_host_kv + src_off, kBlkBytes);
+            }
+            auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
+            auto* d_slab_v = reinterpret_cast<fp16_t*>(
+                static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + align_up(plane_bytes, 128U));
+            XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
+                d_slab_k, h_stage_k.data(), plane_bytes,
+                kv_cache.h_bounce_pinned, kv_cache.bounce_bytes, stream));
+            XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
+                d_slab_v, h_stage_v.data(), plane_bytes,
+                kv_cache.h_bounce_pinned, kv_cache.bounce_bytes, stream));
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
+                int32_t* row = h_vis.data() + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+                for (uint32_t i = 0; i < n_vis; ++i) {
+                    const uint32_t c = static_cast<uint32_t>(row[i]);
+                    if (c < window_min_pos) {
+                        const uint32_t b = c >> 2U;
+                        const auto it = std::lower_bound(uniq_blks.begin(), uniq_blks.end(), b);
+                        const uint32_t slot = static_cast<uint32_t>(it - uniq_blks.begin()) * 4U + (c & 3U);
+                        row[i] = -static_cast<int32_t>(slot + 1U);
+                    }
+                }
+            }
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                ws.d_vis_cells, h_vis.data(), h_vis.size() * sizeof(int32_t),
+                hipMemcpyHostToDevice, stream));
+            eff_host_k = d_slab_k;
+            eff_host_v = d_slab_v;
+        }
+    }
 
     const dim3 flash_grid(num_splits, kAttnHeadsKV, n_tokens);
     if (is_sparse) {
         k_qsa_flash_decode_splitk<true><<<flash_grid, dim3(256), 0, stream>>>(
             ws.d_q_rot, kv_cache.d_k_cache, kv_cache.d_v_cache,
-            kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v,
+            eff_host_k, eff_host_v,
             kv_cache.vram_kv_cap, window_min_pos, start_pos,
             ws.d_vis_cells, ws.d_vis_counts, num_splits,
             ws.d_flash_part_m, ws.d_flash_part_l, ws.d_flash_part_o);
@@ -1490,6 +1694,9 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
         XCAL_HIP_RETURN_IF_ERR(maybe_d2d(
             dbg->d_attn_output, d_out_attn,
             static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float), stream));
+    }
+    if ((start_pos + n_tokens) > kv_cache.vram_kv_cap) {
+        XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
     }
     return hipSuccess;
 }

@@ -368,6 +368,8 @@ public:
     const PrefillPipelineConfig& config() const noexcept { return cfg_; }
     const PrefillScratchLayout& scratch() const noexcept { return scratch_; }
     PrefillBf16Context& bf16_ctx() noexcept { return bf16_ctx_; }
+    bool has_last_expert_counts() const noexcept { return has_last_expert_counts_; }
+    const uint32_t* last_expert_counts() const noexcept { return last_expert_counts_.data(); }
     PrefillMoeStreamer& moe_streamer() noexcept { return moe_streamer_; }
 
     // Runs exactly 1 chunk [pos_start, pos_start + n_tokens) with n_tokens <= cfg.max_chunk_tokens.
@@ -438,6 +440,8 @@ private:
     static constexpr int kNumTimingPhases = 6;  // 0:ple, 1:hc, 2:gdn, 3:qsa, 4:moe, 5:head
     std::array<hipEvent_t, kNumTimingPhases> ev_start_{};
     std::array<hipEvent_t, kNumTimingPhases> ev_stop_{};
+    std::array<uint32_t, kNumBackboneLayers * kNumExperts> last_expert_counts_{};
+    bool has_last_expert_counts_ = false;
     bool events_ready_ = false;
 };
 

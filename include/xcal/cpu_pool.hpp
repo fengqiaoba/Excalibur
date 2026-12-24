@@ -159,7 +159,7 @@ public:
     void release() noexcept;
     bool is_loaded() const noexcept { return loaded_; }
     HugePageTier experts_tier() const noexcept { return experts_arena_.tier(); }
-    HugePageTier wsum_tier() const noexcept { return wsum_arena_.tier(); }
+    HugePageTier wsum_tier() const noexcept { return wsum_tiled_arena_.tier(); }
 
     Q8_0SView gate_up_view(uint32_t layer, uint32_t expert_id) const noexcept;
     Q8_0SView down_view(uint32_t layer, uint32_t expert_id) const noexcept;
@@ -169,10 +169,8 @@ public:
 
 private:
     HugePageArena experts_arena_;
-    HugePageArena wsum_arena_;
     HugePageArena wsum_tiled_arena_;
     const uint8_t* experts_base_ = nullptr;
-    const uint8_t* wsum_base_ = nullptr;
     const uint8_t* wsum_tiled_base_ = nullptr;
     bool loaded_ = false;
 };

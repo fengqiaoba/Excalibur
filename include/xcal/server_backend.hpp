@@ -34,7 +34,7 @@ struct ServerConfig {
     bool enable_mtp = true;
     bool hydrate_on_start = true;
     bool persist_on_shutdown = true;
-    uint32_t checkpoint_min_new_tokens = 256;  // Capture RAM checkpoint when prompt_n >= threshold
+    uint32_t checkpoint_min_new_tokens = 128;  // Capture RAM checkpoint when prompt_n >= threshold
     bool save_checkpoint_after_prefill = true;
     bool save_checkpoint_after_generation = false;
     bool allow_mtp_with_penalties = false;     // Keep false for exact unbiased penalty semantics
@@ -103,6 +103,9 @@ struct ExcaliburBackendConfig {
 class ExcaliburBackend : public InferenceBackend {
 public:
     using Config = ExcaliburBackendConfig;
+    // Fixed chunk ceiling for prefill -> MTP h_nextn streaming (1024 x 8192 x 4 B = 32.0 MiB),
+    // preventing [prompt_n, 8192] host RAM blowup (6.10-16.00 GiB @ 195K-512K) on 96 GB DDR4.
+    static constexpr uint32_t kPrefillMtpChunkTokens = 1024U;
 
     ExcaliburBackend(Engine* engine,
                      MtpDrafter* mtp_drafter,
@@ -169,6 +172,7 @@ private:
 
     mutable std::mutex state_mu_;
     std::vector<int32_t> active_session_tokens_;
+    std::vector<float> active_last_h_nextn_;  // [8192] h_nextn of active_session_tokens_.back() (32 KiB)
     std::vector<float> h_logits_scratch_;
     std::vector<float> h_anchor_h_nextn_;
     std::vector<float> h_prefill_nextn_scratch_;

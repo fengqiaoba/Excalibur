@@ -57,6 +57,8 @@ struct EngineConfig {
     uint32_t lfu_hysteresis_delta = 512;
     uint32_t lfu_cooldown_steps = 64;
     bool preserve_layer_quotas_online = true;
+    uint32_t lfu_batch_max_swaps = 0;
+    uint32_t lfu_decay_num_256 = 256;
 
     bool load_hugepage_trunk_arena = true;  // 32.64 GiB 2MiB-Hugetlb TrunkExpertArena
     bool strict_2m_hugetlb = true;
@@ -250,6 +252,17 @@ public:
     const float* prefill_gdn_rollback_slot1_by_slot(uint32_t gdn_slot) const noexcept;
     void* shared_dma_ring_host_base() noexcept;
     std::size_t shared_dma_ring_bytes() const noexcept;
+    void* decode_cold_kv_slab_dev() noexcept;
+    std::size_t decode_cold_kv_slab_bytes() const noexcept;
+    PrefillBf16Context& prefill_bf16_ctx() noexcept;
+    const PrefillScratchLayout& prefill_scratch() const noexcept;
+    uint32_t prefill_max_macro_tokens() const noexcept;
+    const float* last_prefill_h_nextn_dev() const noexcept;
+
+    // Synchronizes Engine sidecar state (GDN conv bank/slot, PLE conv ring, QSA raw tail)
+    // with StateManager before PrefixCache capture/persist and after restore/hydrate.
+    bool sync_state_to_state_manager() noexcept;
+    bool sync_state_from_state_manager() noexcept;
 
 private:
     struct Impl;

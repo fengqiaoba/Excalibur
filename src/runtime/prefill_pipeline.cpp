@@ -1693,6 +1693,10 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                            "moe_presort_layer", err_out)) {
             return false;
         }
+        (void)hipMemcpyAsync(last_expert_counts_.data() + static_cast<std::size_t>(il) * kNumExperts,
+                             scratch_.macro_moe_ws.d_expert_counts,
+                             kNumExperts * sizeof(uint32_t),
+                             hipMemcpyDeviceToHost, stream);
         if (layer_has_hot[il]) {
             const DeviceExpertPtrs* d_hot_l =
                 scratch_.d_hot_layer_ptrs + static_cast<std::size_t>(il) * kNumExperts;
@@ -1746,6 +1750,7 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         }
     }  // end 40-layer loop
 
+    has_last_expert_counts_ = true;
     // Advance host-side PLE N-gram predecessor tokens for next macro-batch / Decode handoff
     ple_advance_token_history(views.ple_state, h_macro_tokens, n_tokens);
 

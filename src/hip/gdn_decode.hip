@@ -972,19 +972,28 @@ hipError_t gdn_layer_forward_decode(const float* d_res_hc_in,
 
         if (h_pinned_part->num_cpu_experts > 0U) {
             any_cpu_experts = true;
-            for (uint32_t m = 0; m < h_pinned_part->num_cpu_experts; ++m) {
-                const uint32_t eid = h_pinned_part->cpu_expert_ids[m];
-                if (trunk_arena != nullptr && trunk_arena->is_loaded()) {
-                    cviews[m] = {trunk_arena->gate_up_view(layer_w.layer_idx, eid),
-                                 trunk_arena->down_view(layer_w.layer_idx, eid)};
-                } else {
+            if (trunk_arena != nullptr && trunk_arena->is_loaded()) {
+                RoutedMoEBatch rbatch{};
+                rbatch.n_tokens = kt;
+                rbatch.num_unique_experts = h_pinned_part->num_cpu_experts;
+                for (uint32_t m = 0; m < h_pinned_part->num_cpu_experts; ++m) {
+                    rbatch.expert_ids[m] = h_pinned_part->cpu_expert_ids[m];
+                }
+                std::memcpy(rbatch.weights.data(), h_pinned_part->cpu_weights,
+                            static_cast<std::size_t>(h_pinned_part->num_cpu_experts) * kt * sizeof(float));
+                run_vnni_q8_moe_layer(
+                    *trunk_arena, layer_w.layer_idx, rbatch, h_x_slice, h_cpu_out,
+                    cpu_ws, cpu_pool, /*accumulate_into_out=*/false);
+            } else {
+                for (uint32_t m = 0; m < h_pinned_part->num_cpu_experts; ++m) {
+                    const uint32_t eid = h_pinned_part->cpu_expert_ids[m];
                     cviews[m] = {pack->trunk_expert_gate_up(layer_w.layer_idx, eid),
                                  pack->trunk_expert_down(layer_w.layer_idx, eid)};
                 }
+                run_vnni_q8_moe_views(
+                    cviews, h_pinned_part->cpu_weights, h_pinned_part->num_cpu_experts,
+                    h_x_slice, kt, h_cpu_out, cpu_ws, cpu_pool, /*accumulate_into_out=*/false);
             }
-            run_vnni_q8_moe_views(
-                cviews, h_pinned_part->cpu_weights, h_pinned_part->num_cpu_experts,
-                h_x_slice, kt, h_cpu_out, cpu_ws, cpu_pool, /*accumulate_into_out=*/false);
             XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                 ws.d_cpu_moe + static_cast<std::size_t>(t0) * kHiddenDim,
                 h_cpu_out,

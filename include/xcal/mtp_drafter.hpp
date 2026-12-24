@@ -15,6 +15,7 @@
 #include "xcal/hip_ops.hpp"
 #include "xcal/memory_arena.hpp"
 #include "xcal/pack_format.hpp"
+#include "xcal/prefill_pipeline.hpp"
 #include "xcal/qsa_ops.hpp"
 #include "xcal/state_manager.hpp"
 #include "xcal/types.hpp"
@@ -183,6 +184,32 @@ public:
                     bool h_is_on_device,
                     uint32_t n_tokens,
                     hipStream_t stream = nullptr) noexcept;
+
+    // Streaming/continuation variant that appends `n_tokens` starting at current `mtp_true_kv_len_`.
+    // When `mtp_true_kv_len_ > 0`, `opt_prev_h_nextn` must point to the 8192-float trunk h_nextn
+    // of position `mtp_true_kv_len_ - 1` (host or device matching `h_is_on_device`).
+    bool prefill_kv_append(const int32_t* chunk_tokens,
+                           const float* h_or_d_trunk_h_nextn,
+                           const float* opt_prev_h_nextn,
+                           bool h_is_on_device,
+                           uint32_t n_tokens,
+                           hipStream_t stream = nullptr) noexcept;
+
+    // Binds shared bounded pinned bounce + dead-workspace VRAM cold-KV slab for Tier-512K >32K.
+    void bind_host_kv_staging(void* h_bounce_pinned,
+                              std::size_t bounce_bytes,
+                              void* d_cold_kv_slab,
+                              std::size_t cold_kv_slab_bytes) noexcept;
+
+    // Ultra-fast WMMA BF16 chunked prefill for blk.40 KV directly from device h_nextn
+    // (`d_chunk_h_nextn` = [n_tokens, 8192] on GPU), zero host-RAM overhead!
+    bool prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
+                                  const PrefillScratchLayout& scratch,
+                                  const int32_t* chunk_tokens,
+                                  const float* d_chunk_h_nextn,
+                                  const float* opt_h_prev_h_nextn,
+                                  uint32_t n_tokens,
+                                  hipStream_t stream = nullptr) noexcept;
 
     // Variant taking pre-dequantized token embeddings [n_tokens, 2048] (or [n_tokens, 8192] hc_init
     // with `embd_stride = 8192`) directly, plus optional token IDs for suffix-copy history.

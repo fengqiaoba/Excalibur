@@ -47,6 +47,8 @@ struct ExpertCacheConfig {
     uint32_t lfu_hysteresis_delta = 512;     // Minimum EMA advantage over coldest resident
     uint32_t lfu_cooldown_steps = 64;        // Newly promoted slot immunity window
     bool preserve_layer_quotas_online = true; // Swap within same layer quota vs global LFU
+    uint32_t lfu_batch_max_swaps = 0;        // 0 = legacy 1-slot async swap; >0 = Strata-grade batch adapt
+    uint32_t lfu_decay_num_256 = 256;        // Fixed-point EMA decay numerator/256 (248 ~= 0.969)
     std::size_t vram_safety_margin_bytes = kGpuVramSafetyMarginBytes;
     // Optional caller-owned pinned host staging buffer (>= kTrunkExpertStrideBytes, 64B aligned).
     // When non-null, ExpertCache shares Engine's bounded DMA ring (0 B extra GTT).
@@ -131,6 +133,11 @@ public:
     // step clock, decays EMA every `W` steps, and schedules at most 1 non-blocking LFU swap.
     bool step_maintenance(const PackLoader* pack,
                           const TrunkExpertArena* arena = nullptr) noexcept;
+
+    uint32_t adapt_from_counts(const uint32_t* counts_40x256,
+                               const PackLoader* pack,
+                               const TrunkExpertArena* arena,
+                               uint32_t max_swaps) noexcept;
 
     // Waits synchronously for any in-flight `stream_sdma_` swap and commits it (for tests/teardown).
     bool flush_async_replacement() noexcept;
@@ -249,6 +256,7 @@ private:
     std::vector<int32_t> spare_pool_;
 
     PendingSwap pending_{};
+    bool pending_batch_sdma_ = false;
     ExpertCacheStats stats_{};
 };
 

@@ -70,6 +70,8 @@ struct PrefixCacheConfig {
 
     uint32_t io_threads = 12;          // Parallel pread64/pwrite64 + L3 CRC64 workers
     std::size_t dma_ring_slot_bytes = 4ULL * 1024 * 1024;  // 2 x 4 MiB = 8 MiB pinned (GTT safe!)
+    void* external_dma_ring_host = nullptr;   // Optional Engine::shared_dma_ring_ (0 B extra GTT!)
+    std::size_t external_dma_ring_bytes = 0;
     uint64_t model_fingerprint = 0;    // 0 -> auto-derived from StateManagerConfig
 };
 
@@ -81,6 +83,7 @@ struct HydrationStats {
     double elapsed_ms = 0.0;
     double bandwidth_gbps = 0.0;
     std::string source_path;
+    std::vector<float> last_h_nextn;  // Optional [8192] h_nextn of token seq_len-1 for MTP continuation
 };
 
 struct PrefixMatchResult {
@@ -131,6 +134,7 @@ struct PrefixCheckpoint {
     std::vector<fp16_t> qsa_vram_v;       // [num_qsa, min(seq_len, vram_kv_window), 512]
     std::vector<fp16_t> host_kv_k;        // [num_qsa, seq_len, 512] (optional Tier-512K)
     std::vector<fp16_t> host_kv_v;        // [num_qsa, seq_len, 512] (optional Tier-512K)
+    std::vector<float> last_h_nextn;      // [8192] trunk h_nextn of token (seq_len - 1) (32 KiB)
 
     std::size_t memory_bytes() const noexcept;
     StateSnapshot to_state_snapshot() const;
@@ -166,7 +170,8 @@ public:
                             bool persist_to_nvme = false,
                             hipStream_t stream = nullptr,
                             std::string* nvme_path_out = nullptr,
-                            std::string* err_out = nullptr);
+                            std::string* err_out = nullptr,
+                            const float* opt_last_h_nextn = nullptr);
 
     // Inserts an already-built `PrefixCheckpoint` (or `StateSnapshot`) into the 8-slot RAM LRU.
     bool insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out = nullptr);
@@ -200,7 +205,8 @@ public:
                                  bool drop_os_page_cache = false,
                                  hipStream_t stream = nullptr,
                                  HydrationStats* stats_out = nullptr,
-                                 std::string* err_out = nullptr);
+                                 std::string* err_out = nullptr,
+                                 const float* opt_last_h_nextn = nullptr);
 
     // Direct multi-threaded parallel `pread64` + overlapped 8 MiB double-buffered pinned SDMA
     // hydration from a specific `.xhyd` file back into `sm`.
@@ -251,6 +257,8 @@ private:
     PinnedHostArena dma_arena_;
     std::array<void*, 2> dma_host_slots_{nullptr, nullptr};
     std::array<hipEvent_t, 2> dma_events_{nullptr, nullptr};
+    std::size_t dma_slot_bytes_ = 0;
+    bool dma_external_ = false;
     bool dma_ready_ = false;
 
     mutable PrefixCacheStats stats_{};

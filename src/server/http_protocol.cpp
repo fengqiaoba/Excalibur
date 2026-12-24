@@ -2118,6 +2118,259 @@ void HttpServer::handle_connection(int client_fd) {
             continue;
         }
 
+        if (raw_req.method == "POST" &&
+            (raw_req.path == "/v1/completions" || raw_req.path == "/completions")) {
+            if (!is_ready()) {
+                (void)send_openai_error(client_fd,
+                                        503,
+                                        "Service Unavailable",
+                                        "Model is still loading",
+                                        "unavailable_error",
+                                        keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+            JsonValue root;
+            std::string jerr;
+            if (!parse_json(raw_req.body, &root, &jerr) || !root.is_object()) {
+                (void)send_openai_error(client_fd,
+                                        400,
+                                        "Bad Request",
+                                        "Invalid JSON: " + jerr,
+                                        "invalid_request_error",
+                                        keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+
+            const uint64_t rid = req_seq_.fetch_add(1U, std::memory_order_relaxed) + 1U;
+            ChatGenerationRequest comp_req{};
+            comp_req.request_id = "cmpl-xcal-" + std::to_string(rid);
+            comp_req.model = root.get_string("model", cfg_.model_id);
+            comp_req.stream = root.get_bool("stream", false);
+            comp_req.max_tokens = static_cast<int32_t>(root.get_int("max_tokens", 256));
+            if (comp_req.max_tokens < 0) comp_req.max_tokens = 256;
+            comp_req.temperature = root.get_number("temperature", 0.0);
+            comp_req.top_p = root.get_number("top_p", 1.0);
+            comp_req.top_k = static_cast<int32_t>(root.get_int("top_k", 0));
+            comp_req.min_p = root.get_number("min_p", 0.0);
+            comp_req.presence_penalty = root.get_number("presence_penalty", 0.0);
+            comp_req.frequency_penalty = root.get_number("frequency_penalty", 0.0);
+            comp_req.repeat_penalty = root.get_number("repeat_penalty", 1.0);
+            if (const JsonValue* sd = root.find("seed"); sd != nullptr && sd->is_number()) {
+                comp_req.seed = sd->int_val;
+            }
+            if (const JsonValue* stp = root.find("stop"); stp != nullptr) {
+                if (stp->is_string() && !stp->str_val.empty()) {
+                    comp_req.stop_sequences.push_back(stp->str_val);
+                } else if (stp->is_array()) {
+                    for (const auto& item : stp->arr_val) {
+                        if (item.is_string() && !item.str_val.empty()) {
+                            comp_req.stop_sequences.push_back(item.str_val);
+                        }
+                    }
+                }
+            }
+            if (const JsonValue* so = root.find("stream_options"); so != nullptr && so->is_object()) {
+                comp_req.include_usage = so->get_bool("include_usage", true);
+            }
+
+            if (const JsonValue* pv = root.find("prompt"); pv != nullptr) {
+                if (pv->is_string()) {
+                    if (tokenizer_ != nullptr && tokenizer_->is_initialized()) {
+                        comp_req.prompt_tokens = tokenizer_->encode(pv->str_val, false);
+                    }
+                } else if (pv->is_array()) {
+                    for (const auto& iv : pv->arr_val) {
+                        if (iv.is_number()) {
+                            comp_req.prompt_tokens.push_back(static_cast<int32_t>(iv.int_val));
+                        }
+                    }
+                }
+            }
+            root = JsonValue{};
+            raw_req.body.clear();
+            raw_req.body.shrink_to_fit();
+
+            if (comp_req.prompt_tokens.empty()) {
+                (void)send_openai_error(client_fd,
+                                        400,
+                                        "Bad Request",
+                                        "Missing or empty prompt",
+                                        "invalid_request_error",
+                                        keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+
+            const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+
+            if (comp_req.stream) {
+                static constexpr char kSseHdr[] =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "X-Accel-Buffering: no\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n\r\n";
+                if (!send_all_nosig(client_fd, kSseHdr, sizeof(kSseHdr) - 1U)) break;
+
+                bool client_alive = true;
+                bool stopped_eog = false;
+                bool stopped_seq = false;
+                std::string acc_text;
+
+                auto send_comp_sse = [&](std::string_view text_delta,
+                                         std::string_view finish_reason,
+                                         const GenerationTimings* tm_opt) -> bool {
+                    if (!client_alive) return false;
+                    std::string ev = "data: {\"id\":\"";
+                    json_escape_append(&ev, comp_req.request_id);
+                    ev.append("\",\"object\":\"text_completion\",\"created\":");
+                    ev.append(std::to_string(created_ts));
+                    ev.append(",\"model\":\"");
+                    json_escape_append(&ev, comp_req.model);
+                    ev.append("\",\"choices\":[{\"index\":0,\"text\":\"");
+                    json_escape_append(&ev, text_delta);
+                    ev.append("\",\"finish_reason\":");
+                    if (finish_reason.empty()) {
+                        ev.append("null");
+                    } else {
+                        ev.push_back('"');
+                        ev.append(finish_reason);
+                        ev.push_back('"');
+                    }
+                    ev.append("}]");
+                    if (tm_opt != nullptr) {
+                        ev.push_back(',');
+                        append_usage_and_timings_json(&ev, *tm_opt);
+                    }
+                    ev.append("}\n\n");
+                    if (!send_all_nosig(client_fd, ev.data(), ev.size())) {
+                        client_alive = false;
+                        return false;
+                    }
+                    return true;
+                };
+
+                StreamEmitSink sink{};
+                sink.on_token_id = [&](int32_t tok) -> bool {
+                    if (!client_alive) return false;
+                    if (tokenizer_ != nullptr && tokenizer_->is_initialized() &&
+                        tokenizer_->is_eog_token(tok)) {
+                        stopped_eog = true;
+                        return false;
+                    }
+                    const std::string_view piece =
+                        (tokenizer_ != nullptr && tokenizer_->is_initialized())
+                            ? tokenizer_->token_raw_piece(tok, true)
+                            : std::string_view{};
+                    if (!piece.empty()) {
+                        acc_text.append(piece);
+                        for (const auto& sseq : comp_req.stop_sequences) {
+                            if (!sseq.empty() && acc_text.size() >= sseq.size() &&
+                                acc_text.compare(acc_text.size() - sseq.size(), sseq.size(), sseq) == 0) {
+                                stopped_seq = true;
+                                return false;
+                            }
+                        }
+                        if (!send_comp_sse(piece, "", nullptr)) return false;
+                    }
+                    return true;
+                };
+
+                GenerationTimings timings{};
+                std::string gen_err;
+                bool gen_ok = false;
+                {
+                    std::lock_guard<std::mutex> infer_lk(infer_mu_);
+                    busy_.store(true, std::memory_order_release);
+                    gen_ok = backend_->generate(comp_req, sink, &timings, &gen_err);
+                    busy_.store(false, std::memory_order_release);
+                }
+                if (gen_ok && client_alive) {
+                    normalize_timings(&timings, comp_req.prompt_tokens.size());
+                    const char* fin = (timings.hit_max_tokens && !stopped_eog && !stopped_seq)
+                                          ? "length"
+                                          : "stop";
+                    (void)send_comp_sse("", fin, &timings);
+                    const char done_msg[] = "data: [DONE]\n\n";
+                    (void)send_all_nosig(client_fd, done_msg, sizeof(done_msg) - 1U);
+                    completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
+                }
+                break;
+            }
+
+            std::string acc_text;
+            bool stopped_eog = false;
+            bool stopped_seq = false;
+            StreamEmitSink sink{};
+            sink.on_token_id = [&](int32_t tok) -> bool {
+                if (tokenizer_ != nullptr && tokenizer_->is_initialized() &&
+                    tokenizer_->is_eog_token(tok)) {
+                    stopped_eog = true;
+                    return false;
+                }
+                const std::string_view piece =
+                    (tokenizer_ != nullptr && tokenizer_->is_initialized())
+                        ? tokenizer_->token_raw_piece(tok, true)
+                        : std::string_view{};
+                if (!piece.empty()) {
+                    acc_text.append(piece);
+                    for (const auto& sseq : comp_req.stop_sequences) {
+                        if (!sseq.empty() && acc_text.size() >= sseq.size() &&
+                            acc_text.compare(acc_text.size() - sseq.size(), sseq.size(), sseq) == 0) {
+                            acc_text.resize(acc_text.size() - sseq.size());
+                            stopped_seq = true;
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            };
+
+            GenerationTimings timings{};
+            std::string gen_err;
+            bool gen_ok = false;
+            {
+                std::lock_guard<std::mutex> infer_lk(infer_mu_);
+                busy_.store(true, std::memory_order_release);
+                gen_ok = backend_->generate(comp_req, sink, &timings, &gen_err);
+                busy_.store(false, std::memory_order_release);
+            }
+            if (!gen_ok) {
+                (void)send_openai_error(client_fd,
+                                        500,
+                                        "Internal Server Error",
+                                        gen_err,
+                                        "server_error",
+                                        keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+            normalize_timings(&timings, comp_req.prompt_tokens.size());
+            const char* fin = (timings.hit_max_tokens && !stopped_eog && !stopped_seq)
+                                  ? "length"
+                                  : "stop";
+            std::string resp = "{\"id\":\"";
+            json_escape_append(&resp, comp_req.request_id);
+            resp.append("\",\"object\":\"text_completion\",\"created\":");
+            resp.append(std::to_string(created_ts));
+            resp.append(",\"model\":\"");
+            json_escape_append(&resp, comp_req.model);
+            resp.append("\",\"choices\":[{\"index\":0,\"text\":\"");
+            json_escape_append(&resp, acc_text);
+            resp.append("\",\"finish_reason\":\"");
+            resp.append(fin);
+            resp.append("\"}],");
+            append_usage_and_timings_json(&resp, timings);
+            resp.push_back('}');
+            completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
+            if (!send_json_response(client_fd, 200, "OK", resp, keep_alive)) break;
+            if (!keep_alive) break;
+            continue;
+        }
+
         (void)send_openai_error(client_fd,
                                 404,
                                 "Not Found",

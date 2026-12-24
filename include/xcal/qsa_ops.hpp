@@ -71,6 +71,12 @@ struct QsaKvCacheView {
     fp16_t* d_v_cache = nullptr;         // [vram_kv_cap, 2, 256] FP16 in GPU VRAM
     fp16_t* d_host_mapped_k = nullptr;   // Optional Tier-512K device-mapped pinned host K [max_seq, 2, 256]
     fp16_t* d_host_mapped_v = nullptr;   // Optional Tier-512K device-mapped pinned host V [max_seq, 2, 256]
+    fp16_t* h_k_host_kv = nullptr;       // Optional Tier-512K pageable host K [max_seq, 2, 256] (0 B GTT)
+    fp16_t* h_v_host_kv = nullptr;       // Optional Tier-512K pageable host V [max_seq, 2, 256] (0 B GTT)
+    void* h_bounce_pinned = nullptr;     // Shared bounded pinned bounce buffer (0 B extra GTT)
+    std::size_t bounce_bytes = 0;
+    void* d_cold_kv_slab = nullptr;      // Shared dead-workspace VRAM slab for >32K cold decode blocks
+    std::size_t cold_kv_slab_bytes = 0;
 
     fp16_t* d_idx_k_raw = nullptr;       // [idx_raw_cap, 128] FP16 ring of raw un-normed indexer keys
     int32_t* d_idx_pos_4d = nullptr;     // [idx_raw_cap, 4] int32 ring of 4D M-RoPE positions per cell
@@ -221,6 +227,17 @@ hipError_t qsa_populate_kv_from_mixed_gpu(const float* d_cur_mixed,
                                           const int32_t* d_mrope_pos_4d = nullptr,
                                           float eps = kRmsNormEps,
                                           hipStream_t stream = nullptr) noexcept;
+
+// Fast store-only KV + Indexer cache append from pre-projected [n_tokens, 512/512/128] buffers.
+hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
+                                       const float* d_v_raw,
+                                       const float* d_idx_k_raw_f32,
+                                       uint32_t start_pos,
+                                       uint32_t n_tokens,
+                                       const QsaAttnWeightsGpu& weights,
+                                       QsaKvCacheView& kv_cache,
+                                       float eps = kRmsNormEps,
+                                       hipStream_t stream = nullptr) noexcept;
 
 // Rebuilds `num_pools` 4-token mean-pooled + RMSNorm + first-member IMRoPE indexer pools
 // [first_pool .. first_pool + num_pools - 1] from `kv_cache.d_idx_k_raw` into `kv_cache.d_idx_k_pool`.

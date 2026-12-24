@@ -1267,6 +1267,8 @@ bool MtpDrafter::init(const PackLoader& pack,
         kv_cache_.max_seq = cfg_.max_seq_len;
         kv_cache_.vram_kv_cap = cfg_.vram_kv_window;
         kv_cache_.max_pools = max_pools;
+        kv_cache_.h_k_host_kv = ext_state_mgr_->host_kv_k_by_slot(kNumBackboneQsaLayers, 0);
+        kv_cache_.h_v_host_kv = ext_state_mgr_->host_kv_v_by_slot(kNumBackboneQsaLayers, 0);
         if (!kv_cache_.d_k_cache || !kv_cache_.d_v_cache || !kv_cache_.d_idx_k_pool ||
             !kv_cache_.d_idx_k_raw || !kv_cache_.d_idx_pos_4d) {
             release();
@@ -1588,28 +1590,54 @@ hipError_t MtpDrafter::stage_tok_embd_h2d(const int32_t* h_tokens,
     return hipSuccess;
 }
 
+void MtpDrafter::bind_host_kv_staging(void* h_bounce_pinned,
+                                      std::size_t bounce_bytes,
+                                      void* d_cold_kv_slab,
+                                      std::size_t cold_kv_slab_bytes) noexcept {
+    kv_cache_.h_bounce_pinned = h_bounce_pinned;
+    kv_cache_.bounce_bytes = bounce_bytes;
+    kv_cache_.d_cold_kv_slab = d_cold_kv_slab;
+    kv_cache_.cold_kv_slab_bytes = cold_kv_slab_bytes;
+}
+
 bool MtpDrafter::prefill_kv(const int32_t* prompt_tokens,
                             const float* h_or_d_trunk_h_nextn,
                             bool h_is_on_device,
                             uint32_t n_tokens,
                             hipStream_t stream) noexcept {
-    if (!initialized_ || (n_tokens > 0U && (prompt_tokens == nullptr || h_or_d_trunk_h_nextn == nullptr))) {
+    if (n_tokens > 0U && mtp_true_kv_len_ != 0U) {
+        return false;
+    }
+    return prefill_kv_append(prompt_tokens, h_or_d_trunk_h_nextn, nullptr,
+                             h_is_on_device, n_tokens, stream);
+}
+
+bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
+                                   const float* h_or_d_trunk_h_nextn,
+                                   const float* opt_prev_h_nextn,
+                                   bool h_is_on_device,
+                                   uint32_t n_tokens,
+                                   hipStream_t stream) noexcept {
+    if (!initialized_ || (n_tokens > 0U && (chunk_tokens == nullptr || h_or_d_trunk_h_nextn == nullptr))) {
         return false;
     }
     if (n_tokens == 0U) {
         return true;
     }
-    if (mtp_true_kv_len_ != 0U || n_tokens > kv_cache_.max_seq) {
+    const uint32_t base_pos = mtp_true_kv_len_;
+    if (base_pos + n_tokens > kv_cache_.max_seq) {
+        return false;
+    }
+    if (base_pos > 0U && opt_prev_h_nextn == nullptr) {
         return false;
     }
 
     const HcPrecisionMode hc_prec =
         (n_tokens > 8U) ? HcPrecisionMode::kForceBatchQ8 : HcPrecisionMode::kAutoLlamaCpp;
-    const uint32_t base_pos = mtp_true_kv_len_;
 
     for (uint32_t t0 = 0; t0 < n_tokens; t0 += cfg_.max_batch_tokens) {
         const uint32_t ct = std::min<uint32_t>(cfg_.max_batch_tokens, n_tokens - t0);
-        if (stage_tok_embd_h2d(prompt_tokens + t0, ct, stream) != hipSuccess) {
+        if (stage_tok_embd_h2d(chunk_tokens + t0, ct, stream) != hipSuccess) {
             return false;
         }
 
@@ -1630,6 +1658,22 @@ bool MtpDrafter::prefill_kv(const int32_t* prompt_tokens,
             } else {
                 d_h_src = d_h_prev_buf_;
             }
+        } else if (t0 == 0U) {
+            // base_pos > 0: row 0 uses opt_prev_h_nextn, rows 1..ct-1 use h_or_d_trunk_h_nextn[0..ct-2]
+            const hipMemcpyKind kind = h_is_on_device ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
+            if (hipMemcpyAsync(d_h_prev_buf_, opt_prev_h_nextn,
+                               static_cast<std::size_t>(kHcTotalWidth) * sizeof(float),
+                               kind, stream) != hipSuccess) {
+                return false;
+            }
+            if (ct > 1U) {
+                if (hipMemcpyAsync(d_h_prev_buf_ + kHcTotalWidth, h_or_d_trunk_h_nextn,
+                                   static_cast<std::size_t>(ct - 1U) * kHcTotalWidth * sizeof(float),
+                                   kind, stream) != hipSuccess) {
+                    return false;
+                }
+            }
+            d_h_src = d_h_prev_buf_;
         } else {
             const std::size_t off = static_cast<std::size_t>(t0 - 1U) * kHcTotalWidth;
             if (h_is_on_device) {
@@ -1673,7 +1717,136 @@ bool MtpDrafter::prefill_kv(const int32_t* prompt_tokens,
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
     }
-    record_accepted_tokens(prompt_tokens, n_tokens);
+    record_accepted_tokens(chunk_tokens, n_tokens);
+    return true;
+}
+
+bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
+                                          const PrefillScratchLayout& scratch,
+                                          const int32_t* chunk_tokens,
+                                          const float* d_chunk_h_nextn,
+                                          const float* opt_h_prev_h_nextn,
+                                          uint32_t n_tokens,
+                                          hipStream_t stream) noexcept {
+    if (!initialized_ || !bf16_ctx.is_initialized() || chunk_tokens == nullptr ||
+        d_chunk_h_nextn == nullptr || n_tokens == 0U) {
+        return false;
+    }
+    const uint32_t base_pos = mtp_true_kv_len_;
+    if (base_pos + n_tokens > kv_cache_.max_seq) {
+        return false;
+    }
+    if (base_pos > 0U && opt_h_prev_h_nextn == nullptr) {
+        return false;
+    }
+    // Use 512-token sub-chunks: [512*4, 4096] F32 = 32 MiB fits cleanly in scratch.qsa_ws.d_q_gate_proj!
+    constexpr uint32_t kSubMax = 512U;
+    const uint32_t sub_cap = std::min<uint32_t>(kSubMax, scratch.max_chunk_tokens);
+    float* d_eh_buf = scratch.qsa_ws.d_q_gate_proj;  // [max_chunk, 8192] = 32 MiB -> fits [512*4, 4096]
+    // Pick non-aliasing output buffer for [sub_n, 8192] d_res_out
+    float* d_res_out = (d_chunk_h_nextn == scratch.d_res_hc) ? scratch.d_res_hc_macro : scratch.d_res_hc;
+    float* d_h_prev_stage = scratch.qsa_ws.d_idx_scores;  // >= 32 MiB -> fits [512, 8192] = 16 MiB
+    std::vector<float> h_embd_tmp(static_cast<std::size_t>(sub_cap) * kHiddenDim);
+    HcMixWorkspaceGpu hc_ws = scratch.hc_ws;
+
+    for (uint32_t t0 = 0U; t0 < n_tokens; t0 += sub_cap) {
+        const uint32_t ct = std::min<uint32_t>(sub_cap, n_tokens - t0);
+        if (!host_embd_->lookup_token_embd(chunk_tokens + t0, ct, h_embd_tmp.data(), cpu_pool_)) {
+            return false;
+        }
+        const std::size_t emb_b = static_cast<std::size_t>(ct) * kHiddenDim * sizeof(float);
+        if (kv_cache_.h_bounce_pinned != nullptr && kv_cache_.bounce_bytes > 0U) {
+            std::size_t off = 0U;
+            while (off < emb_b) {
+                const std::size_t step = std::min(kv_cache_.bounce_bytes, emb_b - off);
+                std::memcpy(kv_cache_.h_bounce_pinned,
+                            reinterpret_cast<const uint8_t*>(h_embd_tmp.data()) + off, step);
+                if (hipMemcpyAsync(reinterpret_cast<uint8_t*>(scratch.d_tok_embd) + off,
+                                   kv_cache_.h_bounce_pinned, step, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return false;
+                }
+                off += step;
+            }
+        } else {
+            if (hipMemcpyAsync(scratch.d_tok_embd, h_embd_tmp.data(), emb_b,
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return false;
+            }
+        }
+
+        const bool first_at_zero = (base_pos == 0U && t0 == 0U);
+        const float* d_h_src = nullptr;
+        if (first_at_zero) {
+            d_h_src = d_chunk_h_nextn;
+        } else if (t0 == 0U) {
+            // base_pos > 0: row 0 = opt_h_prev_h_nextn (host), rows 1..ct-1 = d_chunk_h_nextn[0..ct-2] (dev)
+            if (hipMemcpyAsync(d_h_prev_stage, opt_h_prev_h_nextn,
+                               static_cast<std::size_t>(kHcTotalWidth) * sizeof(float),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return false;
+            }
+            if (ct > 1U) {
+                if (hipMemcpyAsync(d_h_prev_stage + kHcTotalWidth, d_chunk_h_nextn,
+                                   static_cast<std::size_t>(ct - 1U) * kHcTotalWidth * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    return false;
+                }
+            }
+            d_h_src = d_h_prev_stage;
+        } else {
+            d_h_src = d_chunk_h_nextn + static_cast<std::size_t>(t0 - 1U) * kHcTotalWidth;
+        }
+
+        k_mtp_enorm_hnorm_concat<<<dim3(kHcStreams, ct), dim3(256), 0, stream>>>(
+            scratch.d_tok_embd, kHiddenDim, d_h_src, first_at_zero,
+            nextn_w_.w_enorm_f32, nextn_w_.w_hnorm_f32, kRmsNormEps,
+            d_eh_buf, nullptr, nullptr);
+        if (hipGetLastError() != hipSuccess) {
+            return false;
+        }
+
+        if (gemm_bf16_prefill_gpu(bf16_ctx, nextn_w_.w_eh_proj_bf16,
+                                  kHiddenDim, 2U * kHiddenDim,
+                                  d_eh_buf, ct * kHcStreams, d_res_out,
+                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                  stream) != hipSuccess ||
+            hc_mix_prefill_gpu(bf16_ctx, d_res_out, ct, qsa_w_.hc_attn, hc_ws,
+                               scratch.d_hc_gate_scratch, scratch.d_hc_mixed, scratch.d_hc_inject,
+                               kRmsNormEps, Bf16GemmBackend::kAutoBest,
+                               Bf16OutRounding::kMatchLlamaBf16Hpa, Q8ScaleMode::kRoundScaleFp16, stream) != hipSuccess ||
+            gemm_bf16_prefill_gpu(bf16_ctx, qsa_w_.attn.w_k_bf16,
+                                  kAttnKVWidth, kHiddenDim,
+                                  scratch.d_hc_mixed, ct, scratch.qsa_ws.d_k_proj,
+                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                  stream) != hipSuccess ||
+            gemm_bf16_prefill_gpu(bf16_ctx, qsa_w_.attn.w_v_bf16,
+                                  kAttnKVWidth, kHiddenDim,
+                                  scratch.d_hc_mixed, ct, scratch.qsa_ws.d_v_proj,
+                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                  stream) != hipSuccess ||
+            gemm_bf16_prefill_gpu(bf16_ctx, qsa_w_.attn.w_idx_k_bf16,
+                                  kIndexerDim, kHiddenDim,
+                                  scratch.d_hc_mixed, ct, scratch.qsa_ws.d_idx_k_proj,
+                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                  stream) != hipSuccess ||
+            qsa_append_kv_from_proj_gpu(scratch.qsa_ws.d_k_proj,
+                                        scratch.qsa_ws.d_v_proj,
+                                        scratch.qsa_ws.d_idx_k_proj,
+                                        base_pos + t0, ct, qsa_w_.attn, kv_cache_,
+                                        kRmsNormEps, stream) != hipSuccess) {
+            return false;
+        }
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+        return false;
+    }
+    mtp_true_kv_len_ = base_pos + n_tokens;
+    mtp_spec_kv_len_ = mtp_true_kv_len_;
+    if (ext_state_mgr_ != nullptr) {
+        ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+    }
+    record_accepted_tokens(chunk_tokens, n_tokens);
     return true;
 }
 

@@ -165,6 +165,17 @@ void launch_q8s_ntok(const Q8_0SView& d_w,
                      const float* d_token_weights,
                      bool accumulate,
                      hipStream_t stream) noexcept {
+    if constexpr (!HasScaleAccum) {
+        if (d_w.cols == 2048U) {
+            constexpr uint32_t kRowsPerWgFast = 256U / 32U;
+            const uint32_t grid_x_fast = (out_rows + kRowsPerWgFast - 1U) / kRowsPerWgFast;
+            k_gemv_q8s_nol_k4_w32<256, NTok>
+                <<<dim3(grid_x_fast), dim3(256), 0, stream>>>(
+                    d_w.qs_plane, d_w.d_plane, out_rows,
+                    d_x_qs, d_x_d, d_out_f32, d_row_map);
+            return;
+        }
+    }
     constexpr uint32_t kRowsPerWg = (kWinQ8Threads / 32U) * kWinQ8RowsPerWave;
     const uint32_t total_tiles = (out_rows + kRowsPerWg - 1U) / kRowsPerWg;
     const uint32_t grid_x =
@@ -189,6 +200,14 @@ void launch_bf16_ntok(const bf16_t* d_w_bf16,
                       float* d_out_f32,
                       const uint32_t* d_row_map,
                       hipStream_t stream) noexcept {
+    if ((cols & 255U) == 0U && cols >= 512U) {
+        constexpr uint32_t kRowsPerWg = 256U / 32U;
+        const uint32_t grid_x = (out_rows + kRowsPerWg - 1U) / kRowsPerWg;
+        k_gemv_bf16_nol_k4_w32<256, NTok>
+            <<<dim3(grid_x), dim3(256), 0, stream>>>(
+                d_w_bf16, cols, out_rows, d_x_f32, d_out_f32, d_row_map);
+        return;
+    }
     constexpr uint32_t kRowsPerWg = (kWinBf16Threads / 32U) * kWinBf16RowsPerWave;
     const uint32_t total_tiles = (out_rows + kRowsPerWg - 1U) / kRowsPerWg;
     const uint32_t grid_x =

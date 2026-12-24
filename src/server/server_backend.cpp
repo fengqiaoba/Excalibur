@@ -376,9 +376,9 @@ ServerConfig ServerConfig::make_default() noexcept {
     cfg.engine.enable_online_lfu = true;
     cfg.engine.lfu_check_window_steps = 1U;
     cfg.engine.lfu_hysteresis_delta = 128U;
-    cfg.engine.lfu_cooldown_steps = 2U;
+    cfg.engine.lfu_cooldown_steps = 4U;
     cfg.engine.preserve_layer_quotas_online = false;
-    cfg.engine.lfu_batch_max_swaps = 120U;
+    cfg.engine.lfu_batch_max_swaps = 20U;
     cfg.engine.lfu_decay_num_256 = 248U;
     cfg.engine.include_mtp_kv_layer = true;
     cfg.engine.extra_vram_reserve_bytes = 64ULL * 1024ULL * 1024ULL;
@@ -386,7 +386,7 @@ ServerConfig ServerConfig::make_default() noexcept {
     cfg.mtp.max_draft_steps = kMaxDraftSteps;
     cfg.mtp.use_draft_vocab_65k = true;
     cfg.mtp.enable_suffix_copy = true;
-    cfg.mtp.num_gpu_expert_slots = 0;
+    cfg.mtp.num_gpu_expert_slots = 56U;
     cfg.mtp.draft_min_p_threshold = 0.55f;
 
     // 96 GB DDR4 baseline: 6 GiB RAM PrefixCache cap; keep >32K host KV on NVMe.
@@ -969,6 +969,10 @@ void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, 
                           new_tokens_since_ckpt >= prefix_cache_->config().auto_persist_min_tokens);
     const float* opt_h =
         (active_last_h_nextn_.size() == kHcTotalWidth) ? active_last_h_nextn_.data() : nullptr;
+    std::vector<uint32_t> ema_snap;
+    engine_->export_expert_ema(&ema_snap);
+    const uint32_t* opt_exp =
+        (ema_snap.size() == (kNumBackboneLayers * kNumExperts)) ? ema_snap.data() : nullptr;
     std::string nvme_path;
     std::string err;
     (void)prefix_cache_->capture_checkpoint(engine_->state_manager(),
@@ -976,7 +980,8 @@ void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, 
                                             engine_->compute_stream(),
                                             &nvme_path,
                                             &err,
-                                            opt_h);
+                                            opt_h,
+                                            opt_exp);
 }
 
 bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>& prompt_tokens,
@@ -1027,6 +1032,13 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                 active_session_tokens_.assign(prompt_tokens.begin(),
                                               prompt_tokens.begin() + cache_n);
                 active_last_h_nextn_ = std::move(hyd.last_h_nextn);
+                if (hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
+                    (void)engine_->adapt_experts_from_counts(hyd.expert_counts.data(), 320U);
+                }
+                if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
+                    hyd.mtp_expert_counts.size() == kNumExperts) {
+                    mtp_drafter_->adapt_gpu_hot_from_counts(hyd.mtp_expert_counts.data());
+                }
                 // Re-sync MTP metadata & suffix-copy index without zeroing restored blk.40 KV.
                 if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
                     const bool kv_ok = (engine_->state_manager().mtp_kv_len() == cache_n) &&
@@ -1556,6 +1568,10 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
     double prompt_ms = 0.0;
     bool mtp_kv_synced = false;
 
+    engine_->expert_cache().reset_session_counts();
+    if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
+        mtp_drafter_->reset_session_expert_counts();
+    }
     if (!run_prefill_with_prefix_cache(prompt_tokens,
                                        use_mtp,
                                        &prefill_out,
@@ -1587,6 +1603,21 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
         return false;
     }
 
+    if (prefix_cache_ != nullptr && prefix_cache_->is_initialized() &&
+        prompt_tokens.size() > 1U) {
+        std::vector<uint32_t> post_cnt;
+        engine_->expert_cache().export_session_counts(&post_cnt);
+        std::vector<uint32_t> mtp_cnt;
+        if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
+            mtp_drafter_->export_session_expert_counts(&mtp_cnt);
+        }
+        if (post_cnt.size() == (kNumBackboneLayers * kNumExperts)) {
+            prefix_cache_->update_ram_expert_counts(
+                std::span<const int32_t>(prompt_tokens.data(), prompt_tokens.size() - 1U),
+                post_cnt.data(),
+                (mtp_cnt.size() == kNumExperts) ? mtp_cnt.data() : nullptr);
+        }
+    }
     if (cfg_.save_checkpoint_after_generation) {
         maybe_capture_checkpoint(tm.prompt_n + tm.predicted_n, /*force_persist=*/false);
     }

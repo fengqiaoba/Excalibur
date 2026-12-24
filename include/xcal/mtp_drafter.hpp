@@ -43,6 +43,7 @@ struct MtpDrafterConfig {
     uint32_t max_batch_tokens = 32;              // Chunk size for prefill_kv & step-0 catch-up
     uint32_t max_draft_steps = kMaxDraftSteps;   // S in [0 .. 3]
     uint32_t num_gpu_expert_slots = 0;           // 0..256 BF16 expert slots in VRAM (6 MiB/slot)
+    bool enable_online_lfu = true;               // Async online LFU for blk.40 GPU BF16 hot slots
     bool stage_cpu_experts_thp = true;           // Copy experts_mtp.xcal to 2 MiB THP anonymous RAM
     bool use_draft_vocab_65k = true;             // true: 65,536 ascending gather; false: 248,320 full
     float draft_min_p_threshold = 0.22f;         // Early-stop draft step when p_max < threshold
@@ -301,6 +302,12 @@ public:
     const QsaKvCacheView& kv_cache() const noexcept { return kv_cache_; }
 
     uint32_t true_kv_len() const noexcept { return mtp_true_kv_len_; }
+    void reset_session_expert_counts() noexcept { session_expert_counts_.fill(0U); }
+    void export_session_expert_counts(std::vector<uint32_t>* out) const {
+        if (out == nullptr) return;
+        out->assign(session_expert_counts_.begin(), session_expert_counts_.end());
+    }
+    void adapt_gpu_hot_from_counts(const uint32_t* counts_256) noexcept;
     uint32_t spec_kv_len() const noexcept { return mtp_spec_kv_len_; }
     uint32_t pending_catchup_count() const noexcept {
         return static_cast<uint32_t>(catchup_queue_.size());
@@ -342,6 +349,7 @@ private:
 
     void index_history_position(uint32_t end_idx) noexcept;
     void rebuild_suffix_index() noexcept;
+    void step_gpu_hot_lfu() noexcept;
 
     bool initialized_ = false;
     MtpDrafterConfig cfg_{};
@@ -370,6 +378,14 @@ private:
     int16_t* d_vram_slot_map_ = nullptr;
     uint32_t active_gpu_slots_ = 0;
     std::array<int16_t, kNumExperts> h_vram_slot_map_{};
+    std::array<int16_t, kNumExperts> slot_to_expert_{};
+    std::array<uint32_t, kNumExperts> lfu_freq_ema_{};
+    std::array<uint32_t, kNumExperts> session_expert_counts_{};
+    uint64_t lfu_step_clock_ = 0;
+    hipEvent_t ev_part_ready_ = nullptr;
+    hipStream_t stream_lfu_sdma_ = nullptr;
+    hipEvent_t ev_lfu_sdma_ = nullptr;
+    bool lfu_dma_pending_ = false;
 
     // blk.40 QSA KV + 4-token pooled indexer view & decode workspace
     QsaKvCacheView kv_cache_{};

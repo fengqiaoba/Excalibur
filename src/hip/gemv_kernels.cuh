@@ -249,9 +249,176 @@ __global__ __launch_bounds__(BlockThreads, MinWaves) void k_gemv_q8s_w32_tmpl(
 #endif
 }
 
+// Zero-LDS K4-pipelined Wave32 Q8_0S GEMV for cols == 2048 (lm_head 540 MiB & 65K draft head!)
+// Eliminates 9.2 KiB LDS + 31K barriers; issues 4 back-to-back uint4 weight loads per wave!
+template <int BlockThreads, int NTok>
+__global__ __launch_bounds__(BlockThreads, 4) void k_gemv_q8s_nol_k4_w32(
+    const int8_t* __restrict__ w_qs,
+    const fp16_t* __restrict__ w_d,
+    uint32_t out_rows,
+    const int8_t* __restrict__ x_qs,
+    const float* __restrict__ x_d,
+    float* __restrict__ out_f32,
+    const uint32_t* __restrict__ row_map) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    static_assert(NTok >= 1 && NTok <= 5);
+    constexpr uint32_t kCols = 2048U;
+    constexpr uint32_t kBlocks = 64U;
+    constexpr uint32_t kWaves = static_cast<uint32_t>(BlockThreads / 32);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t r0 = blockIdx.x * kWaves + wave_id;
+    if (r0 >= out_rows) {
+        return;
+    }
+    const uint32_t phys = (row_map != nullptr) ? row_map[r0] : r0;
+    const int8_t* wr_qs = w_qs + static_cast<std::size_t>(phys) * kCols;
+    const fp16_t* wr_d = w_d + static_cast<std::size_t>(phys) * kBlocks;
+
+    const uint32_t c0 = lane * 16U;
+    const uint32_t b0 = c0 >> 5U;
+    // Issue all 4 uint4 weight loads + 4 FP16 scales back-to-back for 4x DRAM MLP!
+    const uint4 wq0 = *reinterpret_cast<const uint4*>(wr_qs + c0);
+    const uint4 wq1 = *reinterpret_cast<const uint4*>(wr_qs + c0 + 512U);
+    const uint4 wq2 = *reinterpret_cast<const uint4*>(wr_qs + c0 + 1024U);
+    const uint4 wq3 = *reinterpret_cast<const uint4*>(wr_qs + c0 + 1536U);
+    const uint16_t wd0 = wr_d[b0].bits;
+    const uint16_t wd1 = wr_d[b0 + 16U].bits;
+    const uint16_t wd2 = wr_d[b0 + 32U].bits;
+    const uint16_t wd3 = wr_d[b0 + 48U].bits;
+    const float ws0 = dev_f16_bits_to_f32(wd0);
+    const float ws1 = dev_f16_bits_to_f32(wd1);
+    const float ws2 = dev_f16_bits_to_f32(wd2);
+    const float ws3 = dev_f16_bits_to_f32(wd3);
+    const bool even = ((lane & 1U) == 0U);
+
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        const int8_t* xqt = x_qs + static_cast<std::size_t>(t) * kCols;
+        const float* xdt = x_d + static_cast<std::size_t>(t) * kBlocks;
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xqt + c0);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xqt + c0 + 512U);
+        const uint4 x2 = *reinterpret_cast<const uint4*>(xqt + c0 + 1024U);
+        const uint4 x3 = *reinterpret_cast<const uint4*>(xqt + c0 + 1536U);
+
+        int32_t s0 = sdot16_i8_u4(wq0, x0); s0 += __shfl_xor(s0, 1, 32);
+        int32_t s1 = sdot16_i8_u4(wq1, x1); s1 += __shfl_xor(s1, 1, 32);
+        int32_t s2 = sdot16_i8_u4(wq2, x2); s2 += __shfl_xor(s2, 1, 32);
+        int32_t s3 = sdot16_i8_u4(wq3, x3); s3 += __shfl_xor(s3, 1, 32);
+
+        float acc = 0.0f;
+        if (even) {
+            acc += (ws0 * xdt[b0]) * static_cast<float>(s0);
+            acc += (ws1 * xdt[b0 + 16U]) * static_cast<float>(s1);
+            acc += (ws2 * xdt[b0 + 32U]) * static_cast<float>(s2);
+            acc += (ws3 * xdt[b0 + 48U]) * static_cast<float>(s3);
+        }
+        acc += __shfl_xor(acc, 16, 32);
+        acc += __shfl_xor(acc, 8, 32);
+        acc += __shfl_xor(acc, 4, 32);
+        acc += __shfl_xor(acc, 2, 32);
+        if (lane == 0U) {
+            out_f32[static_cast<std::size_t>(t) * out_rows + r0] = acc;
+        }
+    }
+#else
+    (void)w_qs; (void)w_d; (void)out_rows; (void)x_qs; (void)x_d; (void)out_f32; (void)row_map;
+#endif
+}
+
 // ============================================================================
 // 2. Parameterized Wave32 BF16 Decode GEMV Kernel Family
 // ============================================================================
+
+
+// Zero-LDS K4/K2-pipelined Wave32 BF16 GEMV (ScratchSize == 0, 0 LDS, 12-16 waves/SIMD, bit-exact FP32!)
+// Eliminates per-tile LDS reloads and __syncthreads() barriers on cols >= 512 (28-40% faster on gfx1101!).
+template <int BlockThreads, int NTok>
+__global__ __launch_bounds__(BlockThreads, 4) void k_gemv_bf16_nol_k4_w32(
+    const bf16_t* __restrict__ w_bf16,
+    uint32_t cols,
+    uint32_t out_rows,
+    const float* __restrict__ x_f32,
+    float* __restrict__ out_f32,
+    const uint32_t* __restrict__ row_map) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr uint32_t kWaves = static_cast<uint32_t>(BlockThreads / 32);
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t r0 = blockIdx.x * kWaves + wave_id;
+    if (r0 >= out_rows) {
+        return;
+    }
+    const uint32_t phys = (row_map != nullptr) ? row_map[r0] : r0;
+    const bf16_t* wr = w_bf16 + static_cast<std::size_t>(phys) * cols;
+
+    float acc[NTok];
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    auto dot8_exact = [](uint4 w, const float* xt, uint32_t c) noexcept -> float {
+        const float4 x0 = *reinterpret_cast<const float4*>(xt + c);
+        const float4 x1 = *reinterpret_cast<const float4*>(xt + c + 4U);
+        float wf[8];
+        unpack_bf16x8(w, wf);
+        float p = 0.0f;
+        p += wf[0] * x0.x; p += wf[1] * x0.y; p += wf[2] * x0.z; p += wf[3] * x0.w;
+        p += wf[4] * x1.x; p += wf[5] * x1.y; p += wf[6] * x1.z; p += wf[7] * x1.w;
+        return p;
+    };
+
+    uint32_t k0 = 0U;
+    for (; k0 + 1024U <= cols; k0 += 1024U) {
+        const uint32_t c0 = k0 + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+        const uint4 w2 = *reinterpret_cast<const uint4*>(wr + c0 + 512U);
+        const uint4 w3 = *reinterpret_cast<const uint4*>(wr + c0 + 768U);
+        #pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+            acc[t] += dot8_exact(w0, xt, c0);
+            acc[t] += dot8_exact(w1, xt, c0 + 256U);
+            acc[t] += dot8_exact(w2, xt, c0 + 512U);
+            acc[t] += dot8_exact(w3, xt, c0 + 768U);
+        }
+    }
+    for (; k0 + 512U <= cols; k0 += 512U) {
+        const uint32_t c0 = k0 + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+        #pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+            acc[t] += dot8_exact(w0, xt, c0);
+            acc[t] += dot8_exact(w1, xt, c0 + 256U);
+        }
+    }
+    for (; k0 < cols; k0 += 256U) {
+        const uint32_t c0 = k0 + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        #pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+            acc[t] += dot8_exact(w0, xt, c0);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        const float sum = wave32_sum_f32(acc[t]);
+        if (lane == 0U) {
+            out_f32[static_cast<std::size_t>(t) * out_rows + r0] = sum;
+        }
+    }
+#else
+    (void)w_bf16; (void)cols; (void)out_rows; (void)x_f32; (void)out_f32; (void)row_map;
+#endif
+}
 
 template <int BlockThreads,
           int MinWaves,

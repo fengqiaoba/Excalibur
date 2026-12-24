@@ -159,156 +159,168 @@ __global__ __launch_bounds__(256, 4) void k_moe_route_part(
     uint64_t doorbell_value) {
 #if defined(__HIP_DEVICE_COMPILE__)
     constexpr uint32_t kMaxU = MoeRoutePartition::kMaxUnique;  // 40
-    __shared__ float s_red[8];
-    __shared__ int32_t s_id_red[8];
-
     __shared__ int32_t s_topk_ids[kMaxVerifyTokens][kNumExpertsUsed];
     __shared__ float s_topk_w[kMaxVerifyTokens][kNumExpertsUsed];
-
-    __shared__ int16_t s_gpu_rank[kNumExperts];
-    __shared__ int16_t s_cpu_rank[kNumExperts];
-    __shared__ uint8_t s_cpu_miss[kNumExperts];
-
-    __shared__ uint32_t s_gpu_eids[kMaxU];
-    __shared__ int32_t s_gpu_slots[kMaxU];
-    __shared__ float s_gpu_w[kMaxU * kMaxVerifyTokens];
-
-    __shared__ uint32_t s_cpu_eids[kMaxU];
-    __shared__ float s_cpu_w[kMaxU * kMaxVerifyTokens];
-    __shared__ uint32_t s_counts[2];
+    __shared__ uint16_t s_gpu_wave_cnt[8];
+    __shared__ uint16_t s_cpu_wave_cnt[8];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
+    const uint32_t lane_mask = (1U << lane) - 1U;
 
-    s_gpu_rank[tid] = -1;
-    s_cpu_rank[tid] = -1;
-    s_cpu_miss[tid] = 0U;
-    if (tid < kMaxU) {
-        s_gpu_eids[tid] = 0U;
-        s_gpu_slots[tid] = -1;
-        s_cpu_eids[tid] = 0U;
-    }
-    if (tid < kMaxU * kMaxVerifyTokens) {
-        s_gpu_w[tid] = 0.0f;
-        s_cpu_w[tid] = 0.0f;
-    }
+    // 1. All n_tokens (<= 5) compute exact 256-way Softmax + Top-8 IN PARALLEL (1 Wave32/token, 0 barriers!)
+    if (wave_id < n_tokens) {
+        const float* tok_logits = logits_f32 + static_cast<std::size_t>(wave_id) * kNumExperts;
+        float vals[8];
+        float vmax = -INFINITY;
+        #pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            const float lv = tok_logits[k * 32U + lane];
+            vals[k] = lv;
+            vmax = fmaxf(vmax, lv);
+        }
+        const float max_logit = wave32_max_f32(vmax);
 
-    for (uint32_t t = 0; t < n_tokens; ++t) {
-        int32_t ids[kNumExpertsUsed];
-        float wnorm[kNumExpertsUsed];
-        route_one_token_256(logits_f32 + static_cast<std::size_t>(t) * kNumExperts,
-                            tid, wave_id, lane, s_red, s_id_red, ids, wnorm);
-        if (tid < kNumExpertsUsed) {
-            s_topk_ids[t][tid] = ids[tid];
-            s_topk_w[t][tid] = wnorm[tid];
+        float ex_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            const float ex = expf(vals[k] - max_logit);
+            vals[k] = ex;
+            ex_sum += ex;
+        }
+        const float inv_sum = 1.0f / wave32_sum_f32(ex_sum);
+        #pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            vals[k] *= inv_sum;
+        }
+
+        int32_t top_ids[kNumExpertsUsed];
+        float top_w[kNumExpertsUsed];
+        #pragma unroll
+        for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
+            float bv = -1.0f;
+            int32_t bi = 0x7fffffff;
+            #pragma unroll
+            for (uint32_t k = 0; k < 8U; ++k) {
+                const float v = vals[k];
+                const int32_t eid = static_cast<int32_t>(k * 32U + lane);
+                if (v > bv || (v == bv && eid < bi)) {
+                    bv = v;
+                    bi = eid;
+                }
+            }
+            wave32_argmax_f32(bv, bi);
+            if (bi < 0) {
+                bi = static_cast<int32_t>(r);
+                bv = 0.0f;
+            }
+            top_ids[r] = bi;
+            top_w[r] = bv;
+            #pragma unroll
+            for (uint32_t k = 0; k < 8U; ++k) {
+                if (static_cast<int32_t>(k * 32U + lane) == bi) {
+                    vals[k] = -1.0f;
+                }
+            }
+        }
+
+        float top_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
+            top_sum += top_w[r];
+        }
+        const float inv_denom = 1.0f / fmaxf(top_sum, kFp16MinNormal);
+        if (lane < kNumExpertsUsed) {
+            const int32_t eid = top_ids[lane];
+            const float wn = top_w[lane] * inv_denom;
+            s_topk_ids[wave_id][lane] = eid;
+            s_topk_w[wave_id][lane] = wn;
             if (out_topk_ids != nullptr) {
-                out_topk_ids[t * kNumExpertsUsed + tid] = ids[tid];
+                out_topk_ids[wave_id * kNumExpertsUsed + lane] = eid;
             }
             if (out_topk_weights != nullptr) {
-                out_topk_weights[t * kNumExpertsUsed + tid] = wnorm[tid];
+                out_topk_weights[wave_id * kNumExpertsUsed + lane] = wn;
             }
         }
-        __syncthreads();
-    }
-
-    // Order-preserving deduplication across (t=0..n_tokens-1, r=0..7) in fast LDS
-    if (tid == 0U) {
-        uint32_t n_gpu = 0;
-        uint32_t n_cpu = 0;
-        for (uint32_t t = 0; t < n_tokens; ++t) {
-            for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
-                const uint32_t e = static_cast<uint32_t>(s_topk_ids[t][r]);
-                const float w = s_topk_w[t][r];
-                const int16_t slot = (vram_slot_map != nullptr) ? vram_slot_map[e] : int16_t{-1};
-                if (slot >= 0) {
-                    int16_t m = s_gpu_rank[e];
-                    if (m < 0) {
-                        m = static_cast<int16_t>(n_gpu++);
-                        s_gpu_rank[e] = m;
-                        s_gpu_eids[m] = e;
-                        s_gpu_slots[m] = static_cast<int32_t>(slot);
-                    }
-                    s_gpu_w[static_cast<uint32_t>(m) * n_tokens + t] += w;
-                } else {
-                    int16_t m = s_cpu_rank[e];
-                    if (m < 0) {
-                        m = static_cast<int16_t>(n_cpu++);
-                        s_cpu_rank[e] = m;
-                        s_cpu_eids[m] = e;
-                        s_cpu_miss[e] = 1U;
-                    }
-                    s_cpu_w[static_cast<uint32_t>(m) * n_tokens + t] += w;
-                }
-            }
-        }
-        // Canonical ascending expert_id order so T=1 and T=2..5 accumulate every token's
-        // GPU/CPU experts in the exact same FP32 addition order (bit-exact across batch sizes!).
-        for (uint32_t i = 1U; i < n_gpu; ++i) {
-            const uint32_t key_e = s_gpu_eids[i];
-            const int32_t key_s = s_gpu_slots[i];
-            float key_w[kMaxVerifyTokens];
-            for (uint32_t t = 0; t < n_tokens; ++t) key_w[t] = s_gpu_w[i * n_tokens + t];
-            uint32_t j = i;
-            while (j > 0U && s_gpu_eids[j - 1U] > key_e) {
-                s_gpu_eids[j] = s_gpu_eids[j - 1U];
-                s_gpu_slots[j] = s_gpu_slots[j - 1U];
-                for (uint32_t t = 0; t < n_tokens; ++t) {
-                    s_gpu_w[j * n_tokens + t] = s_gpu_w[(j - 1U) * n_tokens + t];
-                }
-                --j;
-            }
-            s_gpu_eids[j] = key_e;
-            s_gpu_slots[j] = key_s;
-            for (uint32_t t = 0; t < n_tokens; ++t) s_gpu_w[j * n_tokens + t] = key_w[t];
-        }
-        for (uint32_t i = 1U; i < n_cpu; ++i) {
-            const uint32_t key_e = s_cpu_eids[i];
-            float key_w[kMaxVerifyTokens];
-            for (uint32_t t = 0; t < n_tokens; ++t) key_w[t] = s_cpu_w[i * n_tokens + t];
-            uint32_t j = i;
-            while (j > 0U && s_cpu_eids[j - 1U] > key_e) {
-                s_cpu_eids[j] = s_cpu_eids[j - 1U];
-                for (uint32_t t = 0; t < n_tokens; ++t) {
-                    s_cpu_w[j * n_tokens + t] = s_cpu_w[(j - 1U) * n_tokens + t];
-                }
-                --j;
-            }
-            s_cpu_eids[j] = key_e;
-            for (uint32_t t = 0; t < n_tokens; ++t) s_cpu_w[j * n_tokens + t] = key_w[t];
-        }
-        s_counts[0] = n_gpu;
-        s_counts[1] = n_cpu;
     }
     __syncthreads();
 
-    // Parallel coalesced burst write of MoeRoutePartition (VRAM or Mapped Pinned RAM)
-    out_part->cpu_missed_mask[tid] = s_cpu_miss[tid];
+    // 2. 256-thread parallel expert partition (thread tid owns expert e = tid in ascending order!)
+    float my_w[kMaxVerifyTokens];
+    #pragma unroll
+    for (uint32_t t = 0; t < kMaxVerifyTokens; ++t) {
+        my_w[t] = 0.0f;
+    }
+    bool active = false;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        #pragma unroll
+        for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
+            if (s_topk_ids[t][r] == static_cast<int32_t>(tid)) {
+                my_w[t] += s_topk_w[t][r];
+                active = true;
+            }
+        }
+    }
+    const int16_t slot = (vram_slot_map != nullptr) ? vram_slot_map[tid] : int16_t{-1};
+    const bool is_gpu = active && (slot >= 0);
+    const bool is_cpu = active && (slot < 0);
+
+    const uint32_t gpu_ballot = static_cast<uint32_t>(__ballot(is_gpu));
+    const uint32_t cpu_ballot = static_cast<uint32_t>(__ballot(is_cpu));
+    if (lane == 0U) {
+        s_gpu_wave_cnt[wave_id] = static_cast<uint16_t>(__popc(gpu_ballot));
+        s_cpu_wave_cnt[wave_id] = static_cast<uint16_t>(__popc(cpu_ballot));
+    }
+    __syncthreads();
+
+    uint32_t gpu_pref = 0U, cpu_pref = 0U;
+    #pragma unroll
+    for (uint32_t w = 0; w < 8U; ++w) {
+        if (w < wave_id) {
+            gpu_pref += s_gpu_wave_cnt[w];
+            cpu_pref += s_cpu_wave_cnt[w];
+        }
+    }
+    if (tid == 0U) {
+        uint32_t tg = 0U, tc = 0U;
+        #pragma unroll
+        for (uint32_t w = 0; w < 8U; ++w) {
+            tg += s_gpu_wave_cnt[w];
+            tc += s_cpu_wave_cnt[w];
+        }
+        out_part->n_tokens = n_tokens;
+        out_part->num_gpu_experts = tg;
+        out_part->num_cpu_experts = tc;
+        out_part->reserved0 = 0U;
+    }
+
+    if (is_gpu) {
+        const uint32_t m = gpu_pref + __popc(gpu_ballot & lane_mask);
+        if (m < kMaxU) {
+            out_part->gpu_expert_ids[m] = tid;
+            out_part->gpu_vram_slots[m] = static_cast<int32_t>(slot);
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                out_part->gpu_weights[m * n_tokens + t] = my_w[t];
+            }
+        }
+    }
+    if (is_cpu) {
+        const uint32_t m = cpu_pref + __popc(cpu_ballot & lane_mask);
+        if (m < kMaxU) {
+            out_part->cpu_expert_ids[m] = tid;
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                out_part->cpu_weights[m * n_tokens + t] = my_w[t];
+            }
+        }
+    }
+    out_part->cpu_missed_mask[tid] = is_cpu ? 1U : 0U;
     if (tid < n_tokens * kNumExpertsUsed) {
         const uint32_t t = tid / kNumExpertsUsed;
         const uint32_t r = tid % kNumExpertsUsed;
         out_part->topk_ids[tid] = s_topk_ids[t][r];
         out_part->topk_weights[tid] = s_topk_w[t][r];
-    } else if (tid < kMaxVerifyTokens * kNumExpertsUsed) {
-        out_part->topk_ids[tid] = 0;
-        out_part->topk_weights[tid] = 0.0f;
     }
-    if (tid < kMaxU) {
-        out_part->gpu_expert_ids[tid] = s_gpu_eids[tid];
-        out_part->gpu_vram_slots[tid] = s_gpu_slots[tid];
-        out_part->cpu_expert_ids[tid] = s_cpu_eids[tid];
-    }
-    if (tid < kMaxU * kMaxVerifyTokens) {
-        out_part->gpu_weights[tid] = s_gpu_w[tid];
-        out_part->cpu_weights[tid] = s_cpu_w[tid];
-    }
-    if (tid == 0U) {
-        out_part->n_tokens = n_tokens;
-        out_part->num_gpu_experts = s_counts[0];
-        out_part->num_cpu_experts = s_counts[1];
-        out_part->reserved0 = 0U;
-    }
-
     if (doorbell_seq != nullptr) {
         __syncthreads();
         __threadfence_system();

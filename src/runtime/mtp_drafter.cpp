@@ -450,7 +450,8 @@ __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
     uint32_t* __restrict__ d_idx_pool_u32,
     uint32_t max_pools,
     uint32_t pool_clear_beg,
-    uint32_t pool_clear_count) {
+    uint32_t pool_clear_count,
+    uint32_t kv_zero_limit) {
 #if defined(__HIP_DEVICE_COMPILE__)
     constexpr uint32_t kKvWords = (kAttnKVWidth * sizeof(fp16_t)) / sizeof(uint32_t);    // 256
     constexpr uint32_t kIdxWords = (kIndexerDim * sizeof(fp16_t)) / sizeof(uint32_t);    // 64
@@ -460,10 +461,12 @@ __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
 
     if (item < kv_clear_count) {
         const uint32_t pos = kv_clear_beg + item;
-        const uint32_t kv_slot = pos % vram_kv_cap;
-        const std::size_t kv_off = static_cast<std::size_t>(kv_slot) * kKvWords + tid;
-        d_k_u32[kv_off] = 0U;
-        d_v_u32[kv_off] = 0U;
+        if (pos < kv_zero_limit) {
+            const uint32_t kv_slot = pos % vram_kv_cap;
+            const std::size_t kv_off = static_cast<std::size_t>(kv_slot) * kKvWords + tid;
+            d_k_u32[kv_off] = 0U;
+            d_v_u32[kv_off] = 0U;
+        }
 
         const uint32_t raw_slot = pos % idx_raw_cap;
         if (tid < kIdxWords) {
@@ -484,7 +487,7 @@ __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
     (void)d_k_u32; (void)d_v_u32; (void)vram_kv_cap;
     (void)d_idx_raw_u32; (void)d_idx_pos_4d; (void)idx_raw_cap;
     (void)kv_clear_beg; (void)kv_clear_count;
-    (void)d_idx_pool_u32; (void)max_pools; (void)pool_clear_beg; (void)pool_clear_count;
+    (void)d_idx_pool_u32; (void)max_pools; (void)pool_clear_beg; (void)pool_clear_count; (void)kv_zero_limit;
 #endif
 }
 
@@ -944,6 +947,22 @@ const bf16_t* MtpDrafter::cpu_expert_dn_bf16(uint32_t expert_id) const noexcept 
 }
 
 void MtpDrafter::release() noexcept {
+    if (lfu_dma_pending_ && ev_lfu_sdma_ != nullptr) {
+        (void)hipEventSynchronize(ev_lfu_sdma_);
+        lfu_dma_pending_ = false;
+    }
+    if (ev_lfu_sdma_ != nullptr) {
+        (void)hipEventDestroy(ev_lfu_sdma_);
+        ev_lfu_sdma_ = nullptr;
+    }
+    if (stream_lfu_sdma_ != nullptr) {
+        (void)hipStreamDestroy(stream_lfu_sdma_);
+        stream_lfu_sdma_ = nullptr;
+    }
+    if (ev_part_ready_ != nullptr) {
+        (void)hipEventDestroy(ev_part_ready_);
+        ev_part_ready_ = nullptr;
+    }
     if (tok_embd_h2d_event_ != nullptr) {
         (void)hipEventDestroy(tok_embd_h2d_event_);
         tok_embd_h2d_event_ = nullptr;
@@ -975,6 +994,10 @@ void MtpDrafter::release() noexcept {
     d_vram_slot_map_ = nullptr;
     active_gpu_slots_ = 0;
     h_vram_slot_map_.fill(-1);
+    slot_to_expert_.fill(-1);
+    lfu_freq_ema_.fill(0U);
+    lfu_step_clock_ = 0;
+    lfu_dma_pending_ = false;
 
     kv_cache_ = QsaKvCacheView{};
     qsa_ws_ = QsaDecodeWorkspaceGpu{};
@@ -1375,9 +1398,12 @@ bool MtpDrafter::init(const PackLoader& pack,
     h_pinned_draft_logits_ = static_cast<float*>(h_only);
     pinned_draft_logits_cap_ = draft_logits_cap;
 
-    if (hipEventCreateWithFlags(&tok_embd_h2d_event_, hipEventDisableTiming) != hipSuccess) {
+    if (hipEventCreateWithFlags(&tok_embd_h2d_event_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ev_part_ready_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ev_lfu_sdma_, hipEventDisableTiming) != hipSuccess ||
+        hipStreamCreateWithFlags(&stream_lfu_sdma_, hipStreamNonBlocking) != hipSuccess) {
         release();
-        return set_err(err_out, "Failed to create tok_embd_h2d_event_");
+        return set_err(err_out, "Failed to create MtpDrafter sync events/stream");
     }
 
     cpu_bf16_ws_ = std::make_unique<MtpBf16CpuWorkspace>();
@@ -1412,7 +1438,12 @@ bool MtpDrafter::set_gpu_hot_experts(const uint32_t* expert_ids,
     if (!initialized_ || count > cfg_.num_gpu_expert_slots) {
         return false;
     }
+    if (lfu_dma_pending_ && ev_lfu_sdma_ != nullptr) {
+        (void)hipEventSynchronize(ev_lfu_sdma_);
+        lfu_dma_pending_ = false;
+    }
     h_vram_slot_map_.fill(-1);
+    slot_to_expert_.fill(-1);
     uint32_t slot = 0U;
     if (count > 0U && expert_ids != nullptr && d_hot_gu_bf16_ != nullptr && d_hot_dn_bf16_ != nullptr) {
         const std::size_t gu_elems = 2ULL * kExpertFfnDim * kHiddenDim;
@@ -1435,6 +1466,7 @@ bool MtpDrafter::set_gpu_hot_experts(const uint32_t* expert_ids,
                 return false;
             }
             h_vram_slot_map_[eid] = static_cast<int16_t>(slot);
+            slot_to_expert_[slot] = static_cast<int16_t>(eid);
             ++slot;
         }
     }
@@ -1531,6 +1563,9 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
         const uint32_t pool_clear = (pool_old > pool_new) ? (pool_old - pool_new) : 0U;
         const uint32_t grid_x = std::max(kv_clear, pool_clear);
 
+        const bool has_host_kv =
+            (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr);
+        const uint32_t kv_zero_limit = has_host_kv ? kv_cache_.vram_kv_cap : 0xffffffffU;
         if (grid_x > 0U) {
             k_mtp_clear_kv_tail<<<dim3(grid_x), dim3(256), 0, stream>>>(
                 reinterpret_cast<uint32_t*>(kv_cache_.d_k_cache),
@@ -1544,9 +1579,33 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
                 reinterpret_cast<uint32_t*>(kv_cache_.d_idx_k_pool),
                 kv_cache_.max_pools,
                 pool_new,
-                pool_clear);
+                pool_clear,
+                kv_zero_limit);
             if (hipGetLastError() != hipSuccess) {
                 return false;
+            }
+        }
+        if (has_host_kv && target_kv_len + kv_clear > kv_cache_.vram_kv_cap) {
+            const uint32_t win = kv_cache_.vram_kv_cap;
+            const uint32_t restore_beg = std::max(target_kv_len, win);
+            const uint32_t restore_cnt = (target_kv_len + kv_clear) - restore_beg;
+            uint32_t done = 0U;
+            while (done < restore_cnt) {
+                const uint32_t p_rej = restore_beg + done;
+                const uint32_t p_hist = p_rej - win;
+                const uint32_t slot = p_rej % win;
+                const uint32_t span = std::min<uint32_t>(restore_cnt - done, win - slot);
+                const std::size_t bytes =
+                    static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+                const std::size_t d_off = static_cast<std::size_t>(slot) * kAttnKVWidth;
+                const std::size_t h_off = static_cast<std::size_t>(p_hist) * kAttnKVWidth;
+                if (hipMemcpyAsync(kv_cache_.d_k_cache + d_off, kv_cache_.h_k_host_kv + h_off,
+                                   bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                    hipMemcpyAsync(kv_cache_.d_v_cache + d_off, kv_cache_.h_v_host_kv + h_off,
+                                   bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                    return false;
+                }
+                done += span;
             }
         }
     }
@@ -1996,24 +2055,46 @@ hipError_t MtpDrafter::run_mtp_ffn_sublayer(const float* d_res_hc_mid,
             hipMemcpyDeviceToDevice, stream));
     }
 
-    // 2. Router Logits + BF16 Sigmoid-Gated Shared Expert + Softmax Top-8 Partition
+    // 2. Router Logits + Softmax Top-8 Partition FIRST so CPU cold BF16 MoE wakes up BEFORE shared expert!
     XCAL_HIP_RETURN_IF_ERR(gemv_bf16_decode_gpu(
         qsa_w_.w_ffn_gate_inp_bf16, kNumExperts, kHiddenDim,
         qsa_ws_.d_cur_mixed, n_tokens, qsa_ws_.d_moe_logits, nullptr, 0, stream));
 
-    XCAL_HIP_RETURN_IF_ERR(swiglu_shexp_bf16_gpu(
-        qsa_w_.w_shexp_gate_up_bf16, qsa_w_.w_shexp_down_bf16,
-        qsa_w_.w_shexp_gate_inp_f32, qsa_ws_.d_cur_mixed,
-        n_tokens, kHiddenDim, kSharedExpertFfnDim,
-        qsa_ws_.d_gu_tmp, qsa_ws_.d_h_f32, qsa_ws_.d_shexp_gated,
-        qdbg ? qdbg->d_shexp_raw : nullptr, stream));
-
+    if (lfu_dma_pending_ && ev_lfu_sdma_ != nullptr) {
+        XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(ev_lfu_sdma_));
+        lfu_dma_pending_ = false;
+    }
     const bool can_gpu_bf16 = (active_gpu_slots_ > 0U) && !pack_->mtp_experts_are_q8();
     XCAL_HIP_RETURN_IF_ERR(moe_route_part_gpu(
         qsa_ws_.d_moe_logits, n_tokens,
         can_gpu_bf16 ? d_vram_slot_map_ : nullptr,
         qsa_ws_.d_topk_ids, qsa_ws_.d_topk_weights,
         d_vram_part_, nullptr, 0, stream));
+
+    // 3. Issue tiny partition + activation D2H + event BEFORE GPU shared expert & hot BF16 MoE!
+    const uint32_t max_unique = std::min<uint32_t>(kNumExpertsUsed * n_tokens, active_gpu_slots_);
+    bool has_gpu_moe = false;
+    bool has_cpu_moe = false;
+
+    const bool need_cpu_split = (active_gpu_slots_ < kNumExperts || pack_->mtp_experts_are_q8());
+    if (need_cpu_split) {
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+            h_pinned_part_, d_vram_part_, sizeof(MoeRoutePartition),
+            hipMemcpyDeviceToHost, stream));
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+            h_pinned_cpu_x_, qsa_ws_.d_cur_mixed,
+            static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float),
+            hipMemcpyDeviceToHost, stream));
+        XCAL_HIP_RETURN_IF_ERR(hipEventRecord(ev_part_ready_, stream));
+    }
+
+    // Concurrent GPU work: BF16 Sigmoid-Gated Shared Expert + Hot BF16 MoE (overlapped with CPU!)
+    XCAL_HIP_RETURN_IF_ERR(swiglu_shexp_bf16_gpu(
+        qsa_w_.w_shexp_gate_up_bf16, qsa_w_.w_shexp_down_bf16,
+        qsa_w_.w_shexp_gate_inp_f32, qsa_ws_.d_cur_mixed,
+        n_tokens, kHiddenDim, kSharedExpertFfnDim,
+        qsa_ws_.d_gu_tmp, qsa_ws_.d_h_f32, qsa_ws_.d_shexp_gated,
+        qdbg ? qdbg->d_shexp_raw : nullptr, stream));
 
     if (qdbg != nullptr) {
         XCAL_HIP_RETURN_IF_ERR(maybe_d2d(
@@ -2030,11 +2111,6 @@ hipError_t MtpDrafter::run_mtp_ffn_sublayer(const float* d_res_hc_mid,
             static_cast<std::size_t>(n_tokens) * kNumExpertsUsed * sizeof(float), stream));
     }
 
-    // 3. Fast Zero-Sync All-GPU BF16 Path when all 256 experts reside in VRAM
-    const uint32_t max_unique = std::min<uint32_t>(kNumExpertsUsed * n_tokens, active_gpu_slots_);
-    bool has_gpu_moe = false;
-    bool has_cpu_moe = false;
-
     if (can_gpu_bf16) {
         has_gpu_moe = true;
         k_mtp_bf16_experts_swiglu_gu<<<dim3(kExpertFfnDim / 8U, max_unique), dim3(256), 0, stream>>>(
@@ -2046,20 +2122,28 @@ hipError_t MtpDrafter::run_mtp_ffn_sublayer(const float* d_res_hc_mid,
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
 
-    if (active_gpu_slots_ < kNumExperts || pack_->mtp_experts_are_q8()) {
-        // Queue partition + 8 KiB activation D2H before stream sync so GPU hot slots overlap PCIe!
-        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-            h_pinned_part_, d_vram_part_, sizeof(MoeRoutePartition),
-            hipMemcpyDeviceToHost, stream));
-        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-            h_pinned_cpu_x_, qsa_ws_.d_cur_mixed,
-            static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float),
-            hipMemcpyDeviceToHost, stream));
-        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+    if (need_cpu_split) {
+        XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(ev_part_ready_));
 
         const MoeRoutePartition& part = *h_pinned_part_;
         telemetry_.gpu_expert_evals += part.num_gpu_experts;
         telemetry_.cpu_expert_evals += part.num_cpu_experts;
+        if (cfg_.enable_online_lfu && can_gpu_bf16) {
+            for (uint32_t m = 0; m < part.num_gpu_experts; ++m) {
+                const uint32_t eid = part.gpu_expert_ids[m];
+                if (eid < kNumExperts) {
+                    lfu_freq_ema_[eid] += 4U;
+                    ++session_expert_counts_[eid];
+                }
+            }
+            for (uint32_t m = 0; m < part.num_cpu_experts; ++m) {
+                const uint32_t eid = part.cpu_expert_ids[m];
+                if (eid < kNumExperts) {
+                    lfu_freq_ema_[eid] += 4U;
+                    ++session_expert_counts_[eid];
+                }
+            }
+        }
 
         if (part.num_cpu_experts > 0U) {
             has_cpu_moe = true;
@@ -2615,7 +2699,154 @@ bool MtpDrafter::draft(int32_t anchor_token,
         }
     }
 
+    step_gpu_hot_lfu();
     return true;
+}
+
+void MtpDrafter::adapt_gpu_hot_from_counts(const uint32_t* counts_256) noexcept {
+    if (counts_256 == nullptr || active_gpu_slots_ == 0U ||
+        active_gpu_slots_ >= kNumExperts || pack_ == nullptr ||
+        pack_->mtp_experts_are_q8() || d_hot_gu_bf16_ == nullptr ||
+        d_hot_dn_bf16_ == nullptr || stream_lfu_sdma_ == nullptr) {
+        return;
+    }
+    if (lfu_dma_pending_ && ev_lfu_sdma_ != nullptr) {
+        (void)hipEventSynchronize(ev_lfu_sdma_);
+        lfu_dma_pending_ = false;
+    }
+    uint32_t max_c = 1U;
+    for (uint32_t e = 0; e < kNumExperts; ++e) {
+        if (counts_256[e] > max_c) max_c = counts_256[e];
+    }
+    if (max_c == 0U) return;
+    for (uint32_t e = 0; e < kNumExperts; ++e) {
+        lfu_freq_ema_[e] = (counts_256[e] * 64U) / max_c;
+    }
+    std::array<uint32_t, kNumExperts> order{};
+    for (uint32_t e = 0; e < kNumExperts; ++e) order[e] = e;
+    std::partial_sort(order.begin(), order.begin() + active_gpu_slots_, order.end(),
+                      [&](uint32_t a, uint32_t b) { return counts_256[a] > counts_256[b]; });
+    std::array<bool, kNumExperts> want{};
+    for (uint32_t i = 0; i < active_gpu_slots_; ++i) {
+        if (counts_256[order[i]] > 0U) want[order[i]] = true;
+    }
+    std::vector<uint32_t> to_load;
+    for (uint32_t i = 0; i < active_gpu_slots_; ++i) {
+        const uint32_t e = order[i];
+        if (want[e] && h_vram_slot_map_[e] < 0) to_load.push_back(e);
+    }
+    if (to_load.empty()) return;
+    std::vector<uint32_t> vic_slots;
+    for (uint32_t s = 0; s < active_gpu_slots_; ++s) {
+        const int16_t ve = slot_to_expert_[s];
+        if (ve < 0 || !want[static_cast<uint32_t>(ve)]) vic_slots.push_back(s);
+    }
+    const std::size_t n_sw = std::min(to_load.size(), vic_slots.size());
+    constexpr std::size_t gu_elems = 2ULL * kExpertFfnDim * kHiddenDim;
+    constexpr std::size_t dn_elems = static_cast<std::size_t>(kHiddenDim) * kExpertFfnDim;
+    for (std::size_t i = 0; i < n_sw; ++i) {
+        const uint32_t ne = to_load[i];
+        const uint32_t slot = vic_slots[i];
+        const int16_t ve = slot_to_expert_[slot];
+        if (hipMemcpyAsync(d_hot_gu_bf16_ + static_cast<std::size_t>(slot) * gu_elems,
+                           cpu_expert_gu_bf16(ne), kMtpExpertBf16GateUpBytes,
+                           hipMemcpyHostToDevice, stream_lfu_sdma_) != hipSuccess ||
+            hipMemcpyAsync(d_hot_dn_bf16_ + static_cast<std::size_t>(slot) * dn_elems,
+                           cpu_expert_dn_bf16(ne), kMtpExpertBf16DownBytes,
+                           hipMemcpyHostToDevice, stream_lfu_sdma_) != hipSuccess) {
+            break;
+        }
+        if (ve >= 0 && ve < static_cast<int16_t>(kNumExperts)) {
+            h_vram_slot_map_[static_cast<uint32_t>(ve)] = -1;
+        }
+        h_vram_slot_map_[ne] = static_cast<int16_t>(slot);
+        slot_to_expert_[slot] = static_cast<int16_t>(ne);
+    }
+    if (hipMemcpyAsync(d_vram_slot_map_, h_vram_slot_map_.data(),
+                       kNumExperts * sizeof(int16_t),
+                       hipMemcpyHostToDevice, stream_lfu_sdma_) == hipSuccess &&
+        ev_lfu_sdma_ != nullptr &&
+        hipEventRecord(ev_lfu_sdma_, stream_lfu_sdma_) == hipSuccess) {
+        lfu_dma_pending_ = true;
+    }
+    lfu_step_clock_ = 16U;
+}
+
+void MtpDrafter::step_gpu_hot_lfu() noexcept {
+    if (!cfg_.enable_online_lfu || active_gpu_slots_ == 0U ||
+        active_gpu_slots_ >= kNumExperts || pack_ == nullptr ||
+        pack_->mtp_experts_are_q8() || d_hot_gu_bf16_ == nullptr ||
+        d_hot_dn_bf16_ == nullptr || stream_lfu_sdma_ == nullptr ||
+        lfu_dma_pending_) {
+        return;
+    }
+    ++lfu_step_clock_;
+    const uint32_t kMaxSwapsPerStep = (lfu_step_clock_ <= 16U) ? 2U : 1U;
+    constexpr std::size_t gu_elems = 2ULL * kExpertFfnDim * kHiddenDim;
+    constexpr std::size_t dn_elems = static_cast<std::size_t>(kHiddenDim) * kExpertFfnDim;
+    uint32_t swapped = 0U;
+    for (uint32_t sw = 0; sw < kMaxSwapsPerStep; ++sw) {
+        int32_t best_cold = -1;
+        uint32_t best_cold_f = 0U;
+        int32_t best_vic_slot = -1;
+        uint32_t best_vic_f = UINT32_MAX;
+        for (uint32_t e = 0; e < kNumExperts; ++e) {
+            if (h_vram_slot_map_[e] < 0) {
+                if (lfu_freq_ema_[e] > best_cold_f) {
+                    best_cold_f = lfu_freq_ema_[e];
+                    best_cold = static_cast<int32_t>(e);
+                }
+            }
+        }
+        for (uint32_t s = 0; s < active_gpu_slots_; ++s) {
+            const int16_t ve = slot_to_expert_[s];
+            const uint32_t vf = (ve >= 0 && ve < static_cast<int16_t>(kNumExperts))
+                                    ? lfu_freq_ema_[static_cast<uint32_t>(ve)]
+                                    : 0U;
+            if (vf < best_vic_f) {
+                best_vic_f = vf;
+                best_vic_slot = static_cast<int32_t>(s);
+            }
+        }
+        if (best_cold < 0 || best_vic_slot < 0 || best_cold_f < 6U ||
+            best_cold_f < best_vic_f + 4U) {
+            break;
+        }
+        const uint32_t ne = static_cast<uint32_t>(best_cold);
+        const uint32_t slot = static_cast<uint32_t>(best_vic_slot);
+        const int16_t ve = slot_to_expert_[slot];
+        if (hipMemcpyAsync(d_hot_gu_bf16_ + static_cast<std::size_t>(slot) * gu_elems,
+                           cpu_expert_gu_bf16(ne),
+                           kMtpExpertBf16GateUpBytes,
+                           hipMemcpyHostToDevice,
+                           stream_lfu_sdma_) != hipSuccess ||
+            hipMemcpyAsync(d_hot_dn_bf16_ + static_cast<std::size_t>(slot) * dn_elems,
+                           cpu_expert_dn_bf16(ne),
+                           kMtpExpertBf16DownBytes,
+                           hipMemcpyHostToDevice,
+                           stream_lfu_sdma_) != hipSuccess) {
+            break;
+        }
+        if (ve >= 0 && ve < static_cast<int16_t>(kNumExperts)) {
+            h_vram_slot_map_[static_cast<uint32_t>(ve)] = -1;
+        }
+        h_vram_slot_map_[ne] = static_cast<int16_t>(slot);
+        slot_to_expert_[slot] = static_cast<int16_t>(ne);
+        ++swapped;
+    }
+    if (swapped > 0U) {
+        if (hipMemcpyAsync(d_vram_slot_map_, h_vram_slot_map_.data(),
+                           kNumExperts * sizeof(int16_t),
+                           hipMemcpyHostToDevice, stream_lfu_sdma_) == hipSuccess &&
+            hipEventRecord(ev_lfu_sdma_, stream_lfu_sdma_) == hipSuccess) {
+            lfu_dma_pending_ = true;
+        }
+    }
+    if ((lfu_step_clock_ & 15ULL) == 0ULL) {
+        for (uint32_t e = 0; e < kNumExperts; ++e) {
+            lfu_freq_ema_[e] = (lfu_freq_ema_[e] * 15U) >> 4U;
+        }
+    }
 }
 
 bool MtpDrafter::verify_and_accept(int32_t anchor_token,

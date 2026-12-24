@@ -224,6 +224,8 @@ public:
     const StateManager& state_manager() const noexcept;
     ExpertCache& expert_cache() noexcept;
     const ExpertCache& expert_cache() const noexcept;
+    void export_expert_ema(std::vector<uint32_t>* out) const;
+    uint32_t adapt_experts_from_counts(const uint32_t* counts_40x256, uint32_t max_swaps) noexcept;
     TrunkExpertArena& trunk_arena() noexcept;
     const TrunkExpertArena& trunk_arena() const noexcept;
     CpuThreadPool& cpu_pool() noexcept;

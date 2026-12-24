@@ -123,9 +123,6 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_gate_up_q8s(
     constexpr uint32_t kBlocks = kCols / kQ8BlockSize;        // 64
     constexpr uint32_t kOutRows = 2U * kExpertFfnDim;         // 1024
 
-    __shared__ XCAL_SECTOR_ALIGN int8_t s_x_qs[NTok][kCols];
-    __shared__ XCAL_SECTOR_ALIGN float s_x_d[NTok][kBlocks];
-
     const uint32_t m = blockIdx.y;
     if (m >= d_part->num_gpu_experts) {
         return;
@@ -138,21 +135,6 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_gate_up_q8s(
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
-
-    constexpr uint32_t kVec4Cnt = kCols >> 4U;  // 128
-    #pragma unroll
-    for (int t = 0; t < NTok; ++t) {
-        const auto* src_v4 = reinterpret_cast<const uint4*>(d_x_qs + static_cast<std::size_t>(t) * kCols);
-        auto* dst_v4 = reinterpret_cast<uint4*>(&s_x_qs[t][0]);
-        if (tid < kVec4Cnt) {
-            dst_v4[tid] = src_v4[tid];
-        }
-        if (tid < kBlocks) {
-            s_x_d[t][tid] = d_x_d[static_cast<std::size_t>(t) * kBlocks + tid];
-        }
-    }
-    __syncthreads();
-
     const uint32_t row = blockIdx.x * 8U + wave_id;
     if (row >= kOutRows) {
         return;
@@ -163,33 +145,44 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_gate_up_q8s(
     const auto* w_d = reinterpret_cast<const fp16_t*>(slot_base + kTrunkExpertGateUpQsBytes) +
                       static_cast<std::size_t>(row) * kBlocks;
 
-    float acc[NTok];
-    #pragma unroll
-    for (int t = 0; t < NTok; ++t) {
-        acc[t] = 0.0f;
-    }
-
-    for (uint32_t k0 = 0; k0 < kCols; k0 += 512U) {
-        const uint32_t col = k0 + lane * 16U;
-        const uint32_t blk = col >> 5U;
-        const uint4 wq = *reinterpret_cast<const uint4*>(w_qs + col);
-        const float w_scale = dev_f16_bits_to_f32(w_d[blk].bits);
-
-        #pragma unroll
-        for (int t = 0; t < NTok; ++t) {
-            const uint4 xq = *reinterpret_cast<const uint4*>(&s_x_qs[t][col]);
-            int32_t sumi = sdot16_i8_u4(wq, xq);
-            sumi += __shfl_xor(sumi, 1, 32);
-            if ((lane & 1U) == 0U) {
-                acc[t] += (w_scale * s_x_d[t][blk]) * static_cast<float>(sumi);
-            }
-        }
-    }
+    const uint32_t c0 = lane * 16U;
+    const uint32_t b0 = c0 >> 5U;
+    const uint4 wq0 = *reinterpret_cast<const uint4*>(w_qs + c0);
+    const uint4 wq1 = *reinterpret_cast<const uint4*>(w_qs + c0 + 512U);
+    const uint4 wq2 = *reinterpret_cast<const uint4*>(w_qs + c0 + 1024U);
+    const uint4 wq3 = *reinterpret_cast<const uint4*>(w_qs + c0 + 1536U);
+    const float ws0 = dev_f16_bits_to_f32(w_d[b0].bits);
+    const float ws1 = dev_f16_bits_to_f32(w_d[b0 + 16U].bits);
+    const float ws2 = dev_f16_bits_to_f32(w_d[b0 + 32U].bits);
+    const float ws3 = dev_f16_bits_to_f32(w_d[b0 + 48U].bits);
+    const bool even = ((lane & 1U) == 0U);
 
     float* gu_m = d_out_gu + static_cast<std::size_t>(m) * (NTok * kOutRows);
+    const float* mw = d_part->gpu_weights + static_cast<std::size_t>(m) * NTok;
     #pragma unroll
     for (int t = 0; t < NTok; ++t) {
-        float v = acc[t];
+        if (mw[t] == 0.0f) {
+            continue;
+        }
+        const int8_t* xqt = d_x_qs + static_cast<std::size_t>(t) * kCols;
+        const float* xdt = d_x_d + static_cast<std::size_t>(t) * kBlocks;
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xqt + c0);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xqt + c0 + 512U);
+        const uint4 x2 = *reinterpret_cast<const uint4*>(xqt + c0 + 1024U);
+        const uint4 x3 = *reinterpret_cast<const uint4*>(xqt + c0 + 1536U);
+
+        int32_t s0 = sdot16_i8_u4(wq0, x0); s0 += __shfl_xor(s0, 1, 32);
+        int32_t s1 = sdot16_i8_u4(wq1, x1); s1 += __shfl_xor(s1, 1, 32);
+        int32_t s2 = sdot16_i8_u4(wq2, x2); s2 += __shfl_xor(s2, 1, 32);
+        int32_t s3 = sdot16_i8_u4(wq3, x3); s3 += __shfl_xor(s3, 1, 32);
+
+        float v = 0.0f;
+        if (even) {
+            v += (ws0 * xdt[b0]) * static_cast<float>(s0);
+            v += (ws1 * xdt[b0 + 16U]) * static_cast<float>(s1);
+            v += (ws2 * xdt[b0 + 32U]) * static_cast<float>(s2);
+            v += (ws3 * xdt[b0 + 48U]) * static_cast<float>(s3);
+        }
         v += __shfl_xor(v, 16, 32);
         v += __shfl_xor(v, 8, 32);
         v += __shfl_xor(v, 4, 32);
@@ -229,6 +222,9 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_swiglu_q8(
     }
 
     const uint32_t t = g_blk / kBlocksPerTok;
+    if (d_part->gpu_weights[static_cast<std::size_t>(m) * NTok + t] == 0.0f) {
+        return;
+    }
     const uint32_t b = g_blk % kBlocksPerTok;
     const uint32_t sub_tile = lane >> 4U;
     const uint32_t lane16 = lane & 15U;
@@ -279,14 +275,13 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_down_accum_q8s(
     constexpr std::size_t kDownQsOff = kTrunkExpertGateUpQsBytes + kTrunkExpertGateUpDBytes;
     constexpr std::size_t kDownDOff = kDownQsOff + kTrunkExpertDownQsBytes;
 
-    __shared__ XCAL_SECTOR_ALIGN int8_t s_h_qs[NTok][kCols];
-    __shared__ XCAL_SECTOR_ALIGN float s_h_d[NTok][kBlocks];
-    __shared__ float s_tok_w[NTok];
-
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
     const uint32_t row = blockIdx.x * 8U + wave_id;
+    if (row >= kOutRows) {
+        return;
+    }
     const uint32_t n_gpu = d_part->num_gpu_experts;
 
     float total_acc[NTok];
@@ -295,67 +290,72 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_down_accum_q8s(
         total_acc[t] = 0.0f;
     }
 
-    constexpr uint32_t kVec4Cnt = kCols >> 4U;  // 32
     const uint32_t col = lane * 16U;
     const uint32_t blk = col >> 5U;
+    const bool even = ((lane & 1U) == 0U);
+    const std::size_t row_qs_off = static_cast<std::size_t>(row) * kCols + col;
+    const std::size_t row_d_off = static_cast<std::size_t>(row) * kBlocks + blk;
 
-    for (uint32_t m = 0; m < n_gpu; ++m) {
-        const int32_t slot = d_part->gpu_vram_slots[m];
+    auto accum_one = [&](uint32_t m, uint4 wq, uint16_t wd_bits) {
+        const float w_scale = dev_f16_bits_to_f32(wd_bits);
         const int8_t* hq_m = d_hot_h_qs + static_cast<std::size_t>(m) * (NTok * kCols);
         const float* hd_m = d_hot_h_d + static_cast<std::size_t>(m) * (NTok * kBlocks);
-
+        const float* mw = d_part->gpu_weights + static_cast<std::size_t>(m) * NTok;
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
-            if (tid < kVec4Cnt) {
-                reinterpret_cast<uint4*>(&s_h_qs[t][0])[tid] =
-                    reinterpret_cast<const uint4*>(hq_m + static_cast<std::size_t>(t) * kCols)[tid];
+            const float tw = mw[t];
+            if (tw == 0.0f) {
+                continue;
             }
-            if (tid < kBlocks) {
-                s_h_d[t][tid] = hd_m[static_cast<std::size_t>(t) * kBlocks + tid];
-            }
-        }
-        if (tid < static_cast<uint32_t>(NTok)) {
-            s_tok_w[tid] = d_part->gpu_weights[m * static_cast<uint32_t>(NTok) + tid];
-        }
-        __syncthreads();
-
-        if (slot >= 0 && row < kOutRows) {
-            const uint8_t* slot_base =
-                d_slots_base + static_cast<std::size_t>(slot) * kTrunkExpertStrideBytes;
-            const auto* w_qs = reinterpret_cast<const int8_t*>(slot_base + kDownQsOff) +
-                               static_cast<std::size_t>(row) * kCols;
-            const auto* w_d = reinterpret_cast<const fp16_t*>(slot_base + kDownDOff) +
-                              static_cast<std::size_t>(row) * kBlocks;
-
-            const uint4 wq = *reinterpret_cast<const uint4*>(w_qs + col);
-            const float w_scale = dev_f16_bits_to_f32(w_d[blk].bits);
-
-            #pragma unroll
-            for (int t = 0; t < NTok; ++t) {
-                const uint4 xq = *reinterpret_cast<const uint4*>(&s_h_qs[t][col]);
-                int32_t sumi = sdot16_i8_u4(wq, xq);
-                sumi += __shfl_xor(sumi, 1, 32);
-                float part = ((lane & 1U) == 0U)
-                                 ? ((w_scale * s_h_d[t][blk]) * static_cast<float>(sumi))
-                                 : 0.0f;
-                part += __shfl_xor(part, 16, 32);
-                part += __shfl_xor(part, 8, 32);
-                part += __shfl_xor(part, 4, 32);
-                part += __shfl_xor(part, 2, 32);
-                if (lane == 0U) {
-                    // Prevent Clang 24 from contracting mul+add into v_fma_f32 so indirect
-                    // hot-expert accumulation stays bit-exact (0.000e+00) with sequential
-                    // `swiglu_expert_q8s_gpu` (`sv = v * w; *dst = *dst + sv;`).
-                    float sv = part * s_tok_w[t];
-                    __asm__ volatile("" : "+v"(sv));
-                    total_acc[t] = total_acc[t] + sv;
-                }
+            const uint4 xq = *reinterpret_cast<const uint4*>(hq_m + static_cast<std::size_t>(t) * kCols + col);
+            int32_t sumi = sdot16_i8_u4(wq, xq);
+            sumi += __shfl_xor(sumi, 1, 32);
+            float part = even ? ((w_scale * hd_m[static_cast<std::size_t>(t) * kBlocks + blk]) *
+                                 static_cast<float>(sumi))
+                              : 0.0f;
+            part += __shfl_xor(part, 16, 32);
+            part += __shfl_xor(part, 8, 32);
+            part += __shfl_xor(part, 4, 32);
+            part += __shfl_xor(part, 2, 32);
+            if (lane == 0U) {
+                float sv = part * tw;
+                __asm__ volatile("" : "+v"(sv));
+                total_acc[t] = total_acc[t] + sv;
             }
         }
-        __syncthreads();
+    };
+
+    // Zero-LDS, zero-barrier 2-expert pipelined DRAM prefetch (2x MLP, bit-exact sequential m order!)
+    uint32_t m = 0U;
+    for (; m + 1U < n_gpu; m += 2U) {
+        const int32_t slot0 = d_part->gpu_vram_slots[m];
+        const int32_t slot1 = d_part->gpu_vram_slots[m + 1U];
+        uint4 wq0{}, wq1{};
+        uint16_t wd0 = 0U, wd1 = 0U;
+        if (slot0 >= 0) {
+            const uint8_t* sb0 = d_slots_base + static_cast<std::size_t>(slot0) * kTrunkExpertStrideBytes;
+            wq0 = *reinterpret_cast<const uint4*>(sb0 + kDownQsOff + row_qs_off);
+            wd0 = reinterpret_cast<const fp16_t*>(sb0 + kDownDOff)[row_d_off].bits;
+        }
+        if (slot1 >= 0) {
+            const uint8_t* sb1 = d_slots_base + static_cast<std::size_t>(slot1) * kTrunkExpertStrideBytes;
+            wq1 = *reinterpret_cast<const uint4*>(sb1 + kDownQsOff + row_qs_off);
+            wd1 = reinterpret_cast<const fp16_t*>(sb1 + kDownDOff)[row_d_off].bits;
+        }
+        if (slot0 >= 0) accum_one(m, wq0, wd0);
+        if (slot1 >= 0) accum_one(m + 1U, wq1, wd1);
+    }
+    if (m < n_gpu) {
+        const int32_t slot0 = d_part->gpu_vram_slots[m];
+        if (slot0 >= 0) {
+            const uint8_t* sb0 = d_slots_base + static_cast<std::size_t>(slot0) * kTrunkExpertStrideBytes;
+            const uint4 wq0 = *reinterpret_cast<const uint4*>(sb0 + kDownQsOff + row_qs_off);
+            const uint16_t wd0 = reinterpret_cast<const fp16_t*>(sb0 + kDownDOff)[row_d_off].bits;
+            accum_one(m, wq0, wd0);
+        }
     }
 
-    if (row < kOutRows && lane == 0U) {
+    if (lane == 0U) {
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
             d_out_gpu_moe[static_cast<std::size_t>(t) * kOutRows + row] = total_acc[t];
@@ -1749,50 +1749,48 @@ __global__ __launch_bounds__(256, 4) void k_eng_qsa_multi_gemv_bf16_w32(
 #if defined(__HIP_DEVICE_COMPILE__)
     static_assert(NTok >= 1 && NTok <= 5);
     constexpr uint32_t kCols = kHiddenDim;
-    constexpr uint32_t kLdsTileK = (NTok <= 2) ? 2048U : 1024U;
     constexpr uint32_t kTotalRows =
         kAttnQGateWidth + kAttnKVWidth * 2U + kIndexerDim +
         (NeedIdxQ ? (kIndexerHeadsQ * kIndexerDim) : 0U);
-
-    __shared__ XCAL_SECTOR_ALIGN float s_x[NTok][kLdsTileK];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
     const uint32_t vr = blockIdx.x * 8U + wave_id;
+    if (vr >= kTotalRows) {
+        return;
+    }
 
     const bf16_t* wr = nullptr;
     float* dst_base = nullptr;
     uint32_t dst_stride = 0U;
     uint32_t dst_row = 0U;
 
-    if (vr < kTotalRows) {
-        if (vr < 8192U) {
-            dst_row = vr;
-            wr = w_q_gate + static_cast<std::size_t>(dst_row) * kCols;
-            dst_base = out_q_gate;
-            dst_stride = 8192U;
-        } else if (vr < 8704U) {
-            dst_row = vr - 8192U;
-            wr = w_k + static_cast<std::size_t>(dst_row) * kCols;
-            dst_base = out_k;
-            dst_stride = 512U;
-        } else if (vr < 9216U) {
-            dst_row = vr - 8704U;
-            wr = w_v + static_cast<std::size_t>(dst_row) * kCols;
-            dst_base = out_v;
-            dst_stride = 512U;
-        } else if (vr < 9344U) {
-            dst_row = vr - 9216U;
-            wr = w_idx_k + static_cast<std::size_t>(dst_row) * kCols;
-            dst_base = out_idx_k;
-            dst_stride = 128U;
-        } else if constexpr (NeedIdxQ) {
-            dst_row = vr - 9344U;
-            wr = w_idx_q + static_cast<std::size_t>(dst_row) * kCols;
-            dst_base = out_idx_q;
-            dst_stride = 512U;
-        }
+    if (vr < 8192U) {
+        dst_row = vr;
+        wr = w_q_gate + static_cast<std::size_t>(dst_row) * kCols;
+        dst_base = out_q_gate;
+        dst_stride = 8192U;
+    } else if (vr < 8704U) {
+        dst_row = vr - 8192U;
+        wr = w_k + static_cast<std::size_t>(dst_row) * kCols;
+        dst_base = out_k;
+        dst_stride = 512U;
+    } else if (vr < 9216U) {
+        dst_row = vr - 8704U;
+        wr = w_v + static_cast<std::size_t>(dst_row) * kCols;
+        dst_base = out_v;
+        dst_stride = 512U;
+    } else if (vr < 9344U) {
+        dst_row = vr - 9216U;
+        wr = w_idx_k + static_cast<std::size_t>(dst_row) * kCols;
+        dst_base = out_idx_k;
+        dst_stride = 128U;
+    } else if constexpr (NeedIdxQ) {
+        dst_row = vr - 9344U;
+        wr = w_idx_q + static_cast<std::size_t>(dst_row) * kCols;
+        dst_base = out_idx_q;
+        dst_stride = 512U;
     }
 
     float acc[NTok];
@@ -1801,38 +1799,30 @@ __global__ __launch_bounds__(256, 4) void k_eng_qsa_multi_gemv_bf16_w32(
         acc[t] = 0.0f;
     }
 
-    for (uint32_t k_base = 0; k_base < kCols; k_base += kLdsTileK) {
-        const uint32_t vec4_cnt = kLdsTileK >> 2U;
+    auto dot8_exact = [](uint4 w, const float* xt, uint32_t c) noexcept -> float {
+        const float4 x0 = *reinterpret_cast<const float4*>(xt + c);
+        const float4 x1 = *reinterpret_cast<const float4*>(xt + c + 4U);
+        float wf[8];
+        unpack_bf16x8(w, wf);
+        float p = 0.0f;
+        p += wf[0] * x0.x; p += wf[1] * x0.y; p += wf[2] * x0.z; p += wf[3] * x0.w;
+        p += wf[4] * x1.x; p += wf[5] * x1.y; p += wf[6] * x1.z; p += wf[7] * x1.w;
+        return p;
+    };
+
+    for (uint32_t k0 = 0U; k0 < kCols; k0 += 1024U) {
+        const uint32_t c0 = k0 + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+        const uint4 w2 = *reinterpret_cast<const uint4*>(wr + c0 + 512U);
+        const uint4 w3 = *reinterpret_cast<const uint4*>(wr + c0 + 768U);
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
-            const auto* src_v4 =
-                reinterpret_cast<const float4*>(x_f32 + static_cast<std::size_t>(t) * kCols + k_base);
-            auto* dst_v4 = reinterpret_cast<float4*>(&s_x[t][0]);
-            for (uint32_t i = tid; i < vec4_cnt; i += 256U) {
-                dst_v4[i] = src_v4[i];
-            }
-        }
-        __syncthreads();
-
-        if (wr != nullptr) {
-            #pragma nounroll
-            for (uint32_t k0 = 0; k0 < kLdsTileK; k0 += 256U) {
-                const uint32_t lds_col = k0 + lane * 8U;
-                const uint4 wv = *reinterpret_cast<const uint4*>(wr + k_base + lds_col);
-                float wf[8];
-                unpack_bf16x8(wv, wf);
-
-                #pragma unroll
-                for (int t = 0; t < NTok; ++t) {
-                    const float4 x0 = *reinterpret_cast<const float4*>(&s_x[t][lds_col]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&s_x[t][lds_col + 4U]);
-                    acc[t] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w +
-                              wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w;
-                }
-            }
-        }
-        if constexpr (kLdsTileK < kCols) {
-            __syncthreads();
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * kCols;
+            acc[t] += dot8_exact(w0, xt, c0);
+            acc[t] += dot8_exact(w1, xt, c0 + 256U);
+            acc[t] += dot8_exact(w2, xt, c0 + 512U);
+            acc[t] += dot8_exact(w3, xt, c0 + 768U);
         }
     }
 
@@ -2436,20 +2426,17 @@ __global__ __launch_bounds__(256, 4) void k_eng_qsa_flash_reduce_gate(
 #endif
 }
 
-hipError_t launch_qsa_attn_sublayer_graph_gpu(const float* d_res_hc_in,
-                                              uint32_t n_tokens,
-                                              const QsaLayerWeightsGpu& lw,
-                                              QsaKvCacheView& kv_cache,
-                                              QsaDecodeWorkspaceGpu& ws,
-                                              const DecodeStepCtlDev* d_ctl,
-                                              const QsaGraphBucketSpec& bspec,
-                                              float* d_out_res_hc_mid,
-                                              HcPrecisionMode hc_prec,
-                                              hipStream_t stream,
-                                              float* d_tmp_x = nullptr,
-                                              PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32,
-                                              bool stage_cold_host_kv = false,
-                                              uint32_t host_start_pos = 0U) noexcept {
+hipError_t launch_qsa_attn_partA_graph_gpu(const float* d_res_hc_in,
+                                           uint32_t n_tokens,
+                                           const QsaLayerWeightsGpu& lw,
+                                           QsaKvCacheView& kv_cache,
+                                           QsaDecodeWorkspaceGpu& ws,
+                                           const DecodeStepCtlDev* d_ctl,
+                                           const QsaGraphBucketSpec& bspec,
+                                           HcPrecisionMode hc_prec,
+                                           hipStream_t stream,
+                                           float* d_tmp_x = nullptr,
+                                           PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32) noexcept {
     if (n_tokens == 0 || n_tokens > kMaxVerifyTokens) {
         return hipErrorInvalidValue;
     }
@@ -2552,100 +2539,235 @@ hipError_t launch_qsa_attn_sublayer_graph_gpu(const float* d_res_hc_in,
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
 
+    return hipSuccess;
+}
+
+struct ColdKvGatherJob {
+    const uint32_t* u_beg = nullptr;
+    std::size_t n_blks = 0;
+    std::size_t blk_bytes = 0;
+    const fp16_t* src_k = nullptr;
+    const fp16_t* src_v = nullptr;
+    uint8_t* dst_k = nullptr;
+    uint8_t* dst_v = nullptr;
+    uint32_t blks_per_tile = 16U;
+};
+
+void cold_kv_gather_tile_worker(uint32_t tile_idx, uint32_t, bool, void* vctx) noexcept {
+    const auto* j = static_cast<const ColdKvGatherJob*>(vctx);
+    const std::size_t b0 = static_cast<std::size_t>(tile_idx) * j->blks_per_tile;
+    const std::size_t b1 = std::min(j->n_blks, b0 + j->blks_per_tile);
+    const std::size_t blk_bytes = j->blk_bytes;
+    for (std::size_t bi = b0; bi < b1; ++bi) {
+        const std::size_t src_off =
+            static_cast<std::size_t>(j->u_beg[bi]) * kIndexerPoolStride * kAttnKVWidth;
+        if (j->dst_k != nullptr) {
+            std::memcpy(j->dst_k + bi * blk_bytes, j->src_k + src_off, blk_bytes);
+        }
+        if (j->dst_v != nullptr) {
+            std::memcpy(j->dst_v + bi * blk_bytes, j->src_v + src_off, blk_bytes);
+        }
+    }
+}
+
+hipError_t stage_qsa_cold_kv_host_fast(uint32_t n_tokens,
+                                       QsaKvCacheView& kv_cache,
+                                       QsaDecodeWorkspaceGpu& ws,
+                                       const QsaGraphBucketSpec& bspec,
+                                       uint32_t host_start_pos,
+                                       bool vis_already_in_pinned,
+                                       int32_t* h_vis_pinned,
+                                       uint32_t* h_cnt_pinned,
+                                       CpuThreadPool* pool,
+                                       std::vector<uint8_t>* h_stage_scratch,
+                                       const fp16_t** out_eff_host_k,
+                                       const fp16_t** out_eff_host_v,
+                                       hipStream_t stream) noexcept {
     const fp16_t* eff_host_k = kv_cache.d_host_mapped_k;
     const fp16_t* eff_host_v = kv_cache.d_host_mapped_v;
     const uint32_t host_end_pos = host_start_pos + n_tokens;
     const uint32_t host_win_min =
         (host_end_pos > kv_cache.vram_kv_cap) ? (host_end_pos - kv_cache.vram_kv_cap) : 0U;
 
-    if (stage_cold_host_kv && bspec.is_sparse && host_win_min > 0U && eff_host_k == nullptr &&
+    if (bspec.is_sparse && host_win_min > 0U && eff_host_k == nullptr &&
         kv_cache.h_k_host_kv != nullptr && kv_cache.h_v_host_kv != nullptr &&
         kv_cache.d_cold_kv_slab != nullptr && kv_cache.cold_kv_slab_bytes >= 16384U) {
-        std::vector<int32_t> h_vis(static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells);
-        std::vector<uint32_t> h_cnt(n_tokens, 0U);
-        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-            h_vis.data(), ws.d_vis_cells, h_vis.size() * sizeof(int32_t),
-            hipMemcpyDeviceToHost, stream));
-        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-            h_cnt.data(), ws.d_vis_counts, h_cnt.size() * sizeof(uint32_t),
-            hipMemcpyDeviceToHost, stream));
-        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+        const std::size_t vis_count = static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells;
+        std::array<int32_t, kMaxVerifyTokens * kQsaMaxSelectedCells> h_vis_stack{};
+        std::array<uint32_t, kMaxVerifyTokens> h_cnt_stack{};
+        int32_t* h_vis = (h_vis_pinned != nullptr) ? h_vis_pinned : h_vis_stack.data();
+        uint32_t* h_cnt = (h_cnt_pinned != nullptr) ? h_cnt_pinned : h_cnt_stack.data();
+        if (!vis_already_in_pinned) {
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                h_vis, ws.d_vis_cells, vis_count * sizeof(int32_t),
+                hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                h_cnt, ws.d_vis_counts, static_cast<std::size_t>(n_tokens) * sizeof(uint32_t),
+                hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+        }
 
         constexpr std::size_t kCellBytes = kAttnKVWidth * sizeof(fp16_t);
         constexpr std::size_t kBlkBytes = kIndexerPoolStride * kCellBytes;
         const uint32_t max_cold_blks =
             static_cast<uint32_t>(kv_cache.cold_kv_slab_bytes / (2ULL * kBlkBytes));
-        std::vector<uint32_t> uniq_blks;
-        uniq_blks.reserve(static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks);
+        std::array<uint32_t, kMaxVerifyTokens * kQsaMaxSelectedCells> uniq_arr{};
+        uint32_t uniq_n = 0U;
         for (uint32_t t = 0; t < n_tokens; ++t) {
             const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
-            int32_t* row = h_vis.data() + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+            int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+            uint32_t prev_b = 0xffffffffU;
             for (uint32_t i = 0; i < n_vis; ++i) {
                 const uint32_t c = static_cast<uint32_t>(row[i]);
                 if (c < host_win_min) {
-                    uniq_blks.push_back(c >> 2U);
+                    const uint32_t b = c >> 2U;
+                    if (b != prev_b && uniq_n < uniq_arr.size()) {
+                        uniq_arr[uniq_n++] = b;
+                        prev_b = b;
+                    }
                 }
             }
         }
-        if (!uniq_blks.empty()) {
-            std::sort(uniq_blks.begin(), uniq_blks.end());
-            uniq_blks.erase(std::unique(uniq_blks.begin(), uniq_blks.end()), uniq_blks.end());
-            if (uniq_blks.size() > max_cold_blks) {
+        if (uniq_n > 0U) {
+            uint32_t* u_beg = uniq_arr.data();
+            uint32_t* u_end = u_beg + uniq_n;
+            std::sort(u_beg, u_end);
+            u_end = std::unique(u_beg, u_end);
+            const std::size_t n_blks = static_cast<std::size_t>(u_end - u_beg);
+            if (n_blks > max_cold_blks) {
                 return hipErrorOutOfMemory;
             }
-            const std::size_t n_blks = uniq_blks.size();
             const std::size_t plane_bytes = n_blks * kBlkBytes;
-            std::vector<uint8_t> h_stage_k(plane_bytes);
-            std::vector<uint8_t> h_stage_v(plane_bytes);
-            for (std::size_t bi = 0; bi < n_blks; ++bi) {
-                const std::size_t src_off =
-                    static_cast<std::size_t>(uniq_blks[bi]) * kIndexerPoolStride * kAttnKVWidth;
-                std::memcpy(h_stage_k.data() + bi * kBlkBytes, kv_cache.h_k_host_kv + src_off, kBlkBytes);
-                std::memcpy(h_stage_v.data() + bi * kBlkBytes, kv_cache.h_v_host_kv + src_off, kBlkBytes);
-            }
             auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
             auto* d_slab_v = reinterpret_cast<fp16_t*>(
                 static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + align_up(plane_bytes, 128U));
-            auto h2d_bounced = [&](void* d_dst, const void* h_src, std::size_t nb) -> hipError_t {
-                if (kv_cache.h_bounce_pinned == nullptr || kv_cache.bounce_bytes == 0U) {
-                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_dst, h_src, nb, hipMemcpyHostToDevice, stream));
-                    return hipStreamSynchronize(stream);
+            auto* bounce = static_cast<uint8_t*>(kv_cache.h_bounce_pinned);
+            const std::size_t bounce_blks =
+                (bounce != nullptr) ? (kv_cache.bounce_bytes / kBlkBytes) : 0ULL;
+
+            auto run_gather = [&](uint8_t* dst_k, uint8_t* dst_v) {
+                if (pool != nullptr && n_blks >= 32U) {
+                    ColdKvGatherJob job{u_beg, n_blks, kBlkBytes,
+                                        kv_cache.h_k_host_kv, kv_cache.h_v_host_kv,
+                                        dst_k, dst_v, 16U};
+                    const uint32_t n_tiles = static_cast<uint32_t>((n_blks + 15U) / 16U);
+                    pool->run_tiles(cold_kv_gather_tile_worker, &job, n_tiles);
+                } else {
+                    for (std::size_t bi = 0; bi < n_blks; ++bi) {
+                        const std::size_t src_off =
+                            static_cast<std::size_t>(u_beg[bi]) * kIndexerPoolStride * kAttnKVWidth;
+                        if (dst_k != nullptr) {
+                            std::memcpy(dst_k + bi * kBlkBytes, kv_cache.h_k_host_kv + src_off, kBlkBytes);
+                        }
+                        if (dst_v != nullptr) {
+                            std::memcpy(dst_v + bi * kBlkBytes, kv_cache.h_v_host_kv + src_off, kBlkBytes);
+                        }
+                    }
                 }
-                std::size_t off = 0U;
-                while (off < nb) {
-                    const std::size_t step = std::min(kv_cache.bounce_bytes, nb - off);
-                    std::memcpy(kv_cache.h_bounce_pinned, static_cast<const uint8_t*>(h_src) + off, step);
-                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                        static_cast<uint8_t*>(d_dst) + off, kv_cache.h_bounce_pinned,
-                        step, hipMemcpyHostToDevice, stream));
-                    XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
-                    off += step;
-                }
-                return hipSuccess;
             };
-            XCAL_HIP_RETURN_IF_ERR(h2d_bounced(d_slab_k, h_stage_k.data(), plane_bytes));
-            XCAL_HIP_RETURN_IF_ERR(h2d_bounced(d_slab_v, h_stage_v.data(), plane_bytes));
+
+            if (bounce != nullptr && bounce_blks >= 2U * n_blks) {
+                uint8_t* bk = bounce;
+                uint8_t* bv = bounce + plane_bytes;
+                run_gather(bk, bv);
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_slab_k, bk, plane_bytes, hipMemcpyHostToDevice, stream));
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_slab_v, bv, plane_bytes, hipMemcpyHostToDevice, stream));
+            } else if (h_stage_scratch != nullptr) {
+                if (h_stage_scratch->size() < 2U * plane_bytes) {
+                    h_stage_scratch->resize(2U * plane_bytes);
+                }
+                uint8_t* sk = h_stage_scratch->data();
+                uint8_t* sv = sk + plane_bytes;
+                run_gather(sk, nullptr);
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_slab_k, sk, plane_bytes, hipMemcpyHostToDevice, stream));
+                run_gather(nullptr, sv);
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_slab_v, sv, plane_bytes, hipMemcpyHostToDevice, stream));
+            } else if (bounce != nullptr && bounce_blks > 0U) {
+                auto copy_plane = [&](const fp16_t* h_src_kv, fp16_t* d_dst_slab,
+                                      bool sync_last) -> hipError_t {
+                    std::size_t off_b = 0U;
+                    while (off_b < n_blks) {
+                        const std::size_t cnt_b = std::min(bounce_blks, n_blks - off_b);
+                        for (std::size_t i = 0; i < cnt_b; ++i) {
+                            const std::size_t src_off =
+                                static_cast<std::size_t>(u_beg[off_b + i]) * kIndexerPoolStride * kAttnKVWidth;
+                            std::memcpy(bounce + i * kBlkBytes, h_src_kv + src_off, kBlkBytes);
+                        }
+                        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                            reinterpret_cast<uint8_t*>(d_dst_slab) + off_b * kBlkBytes,
+                            bounce, cnt_b * kBlkBytes, hipMemcpyHostToDevice, stream));
+                        off_b += cnt_b;
+                        if (off_b < n_blks || sync_last) {
+                            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+                        }
+                    }
+                    return hipSuccess;
+                };
+                XCAL_HIP_RETURN_IF_ERR(copy_plane(kv_cache.h_k_host_kv, d_slab_k, /*sync_last=*/true));
+                XCAL_HIP_RETURN_IF_ERR(copy_plane(kv_cache.h_v_host_kv, d_slab_v, /*sync_last=*/false));
+            } else {
+                std::vector<uint8_t> h_stage_k(plane_bytes);
+                std::vector<uint8_t> h_stage_v(plane_bytes);
+                for (std::size_t bi = 0; bi < n_blks; ++bi) {
+                    const std::size_t src_off =
+                        static_cast<std::size_t>(u_beg[bi]) * kIndexerPoolStride * kAttnKVWidth;
+                    std::memcpy(h_stage_k.data() + bi * kBlkBytes, kv_cache.h_k_host_kv + src_off, kBlkBytes);
+                    std::memcpy(h_stage_v.data() + bi * kBlkBytes, kv_cache.h_v_host_kv + src_off, kBlkBytes);
+                }
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_slab_k, h_stage_k.data(), plane_bytes,
+                                                      hipMemcpyHostToDevice, stream));
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_slab_v, h_stage_v.data(), plane_bytes,
+                                                      hipMemcpyHostToDevice, stream));
+                XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+            }
+
             for (uint32_t t = 0; t < n_tokens; ++t) {
                 const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
-                int32_t* row = h_vis.data() + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+                int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
                 for (uint32_t i = 0; i < n_vis; ++i) {
                     const uint32_t c = static_cast<uint32_t>(row[i]);
                     if (c < host_win_min) {
                         const uint32_t b = c >> 2U;
-                        const auto it = std::lower_bound(uniq_blks.begin(), uniq_blks.end(), b);
-                        const uint32_t slot = static_cast<uint32_t>(it - uniq_blks.begin()) * 4U + (c & 3U);
+                        const uint32_t* it = std::lower_bound(u_beg, u_end, b);
+                        const uint32_t slot = static_cast<uint32_t>(it - u_beg) * 4U + (c & 3U);
                         row[i] = -static_cast<int32_t>(slot + 1U);
                     }
                 }
             }
             XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                ws.d_vis_cells, h_vis.data(), h_vis.size() * sizeof(int32_t),
+                ws.d_vis_cells, h_vis, vis_count * sizeof(int32_t),
                 hipMemcpyHostToDevice, stream));
+            if (h_vis_pinned == nullptr) {
+                XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+            }
             eff_host_k = d_slab_k;
             eff_host_v = d_slab_v;
         }
     }
 
+    *out_eff_host_k = eff_host_k;
+    *out_eff_host_v = eff_host_v;
+    return hipSuccess;
+}
+
+hipError_t launch_qsa_attn_partB_graph_gpu(const float* d_res_hc_in,
+                                           uint32_t n_tokens,
+                                           const QsaLayerWeightsGpu& lw,
+                                           QsaKvCacheView& kv_cache,
+                                           QsaDecodeWorkspaceGpu& ws,
+                                           const DecodeStepCtlDev* d_ctl,
+                                           const QsaGraphBucketSpec& bspec,
+                                           const fp16_t* eff_host_k,
+                                           const fp16_t* eff_host_v,
+                                           float* d_out_res_hc_mid,
+                                           hipStream_t stream,
+                                           float* d_tmp_x = nullptr,
+                                           PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32) noexcept {
+    const auto& aw = lw.attn;
     const dim3 flash_grid(bspec.num_splits, kAttnHeadsKV, n_tokens);
     const bool fp32_tile_acc = (pmode != PrefillGemmMode::kDecodeExactFp32);
     if (bspec.is_sparse) {
@@ -2692,6 +2814,34 @@ hipError_t launch_qsa_attn_sublayer_graph_gpu(const float* d_res_hc_in,
         d_res_hc_in, ws.d_attn_out, ws.d_hc_inject, n_tokens, d_out_res_hc_mid, stream);
 }
 
+hipError_t launch_qsa_attn_sublayer_graph_gpu(const float* d_res_hc_in,
+                                              uint32_t n_tokens,
+                                              const QsaLayerWeightsGpu& lw,
+                                              QsaKvCacheView& kv_cache,
+                                              QsaDecodeWorkspaceGpu& ws,
+                                              const DecodeStepCtlDev* d_ctl,
+                                              const QsaGraphBucketSpec& bspec,
+                                              float* d_out_res_hc_mid,
+                                              HcPrecisionMode hc_prec,
+                                              hipStream_t stream,
+                                              float* d_tmp_x = nullptr,
+                                              PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32,
+                                              bool stage_cold_host_kv = false,
+                                              uint32_t host_start_pos = 0U) noexcept {
+    XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_partA_graph_gpu(
+        d_res_hc_in, n_tokens, lw, kv_cache, ws, d_ctl, bspec, hc_prec, stream, d_tmp_x, pmode));
+    const fp16_t* eff_k = kv_cache.d_host_mapped_k;
+    const fp16_t* eff_v = kv_cache.d_host_mapped_v;
+    if (stage_cold_host_kv) {
+        XCAL_HIP_RETURN_IF_ERR(stage_qsa_cold_kv_host_fast(
+            n_tokens, kv_cache, ws, bspec, host_start_pos,
+            false, nullptr, nullptr, nullptr, nullptr, &eff_k, &eff_v, stream));
+    }
+    return launch_qsa_attn_partB_graph_gpu(
+        d_res_hc_in, n_tokens, lw, kv_cache, ws, d_ctl, bspec, eff_k, eff_v,
+        d_out_res_hc_mid, stream, d_tmp_x, pmode);
+}
+
 }  // namespace
 
 // ============================================================================
@@ -2734,6 +2884,7 @@ struct Engine::Impl {
     Tokenizer tokenizer_;
     CpuThreadPool cpu_pool_;
     TrunkExpertArena trunk_arena_;
+    std::vector<uint8_t> h_cold_kv_stage_scratch_;
     HostEmbdPle host_embd_;
     VnniMoEWorkspace cpu_moe_ws_;
     StateManager state_mgr_;
@@ -2766,6 +2917,8 @@ struct Engine::Impl {
     bool prefill_rb1_valid_ = false;
     const float* last_prefill_h_nextn_dev_ = nullptr;
     uint32_t host_kv_synced_len_ = 0;
+    uint32_t streamer_alias_slots_ = 0;
+    uint32_t streamer_alias_start_slot_ = 0;
 
     uint8_t* d_dense_base_ = nullptr;
 
@@ -3206,6 +3359,71 @@ struct Engine::Impl {
         XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_sublayer_graph_gpu(
             d_res_in, n_tokens, qw, kv, qsa_ws_, d_rebar_step_ctl_, bspec,
             qsa_ws_.d_res_hc_mid, hc_prec, stream, d_prefill_round_tmp_, pmode));
+
+        XCAL_HIP_RETURN_IF_ERR(eng_hc_mix_gpu(
+            qsa_ws_.d_res_hc_mid, n_tokens, qw.hc_ffn, qsa_ws_.hc_ws,
+            qsa_ws_.d_cur_mixed, qsa_ws_.d_hc_inject, hc_prec, pmode, stream, d_prefill_round_tmp_));
+
+        XCAL_HIP_RETURN_IF_ERR(eng_bf16_proj_gpu(
+            qw.w_ffn_gate_inp_bf16, kNumExperts, kHiddenDim,
+            qsa_ws_.d_cur_mixed, n_tokens, d_prefill_round_tmp_, qsa_ws_.d_moe_logits, pmode, stream));
+
+        XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_gpu(
+            qsa_ws_.d_moe_logits, n_tokens, expert_cache_.device_layer_slot_map(il),
+            d_tk_out, qsa_ws_.d_topk_weights, d_part, pmode, stream));
+
+        k_doorbell_signal_from_partition<<<dim3(1), dim3(256), 0, stream>>>(
+            doorbells_.device_step_base_seq(), il, d_part,
+            qsa_ws_.d_cur_mixed, nullptr, nullptr,
+            doorbells_.device_bell(il), doorbells_.device_act(il));
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+        XCAL_HIP_RETURN_IF_ERR(eng_shexp_bf16_gpu(
+            qw.w_shexp_gate_up_bf16, qw.w_shexp_down_bf16, qw.w_shexp_gate_inp_f32,
+            qsa_ws_.d_cur_mixed, n_tokens, d_prefill_round_tmp_,
+            qsa_ws_.d_gu_tmp, qsa_ws_.d_h_f32, qsa_ws_.d_shexp_gated, pmode, stream));
+
+        XCAL_HIP_RETURN_IF_ERR(launch_indirect_hot_moe_gpu(
+            d_slots_base, d_part, qsa_ws_.d_cur_mixed, n_tokens,
+            qsa_ws_.d_x_qs, qsa_ws_.d_x_d,
+            d_hot_gu_, d_hot_h_qs_, d_hot_h_d_, qsa_ws_.d_gpu_moe, stream,
+            pmode_moe_q8_f32d(pmode)));
+
+        k_doorbell_wait_cpu_reply<<<dim3(1), dim3(256), 0, stream>>>(
+            doorbells_.device_step_base_seq(), il, n_tokens, d_part,
+            doorbells_.device_reply(il), doorbells_.device_bell(il),
+            qsa_ws_.d_cpu_moe, doorbells_.device_abort_flag());
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+        return moe_merge_gpu(
+            qsa_ws_.d_gpu_moe, qsa_ws_.d_cpu_moe, qsa_ws_.d_shexp_gated,
+            n_tokens, kHiddenDim, qsa_ws_.d_ffn_out,
+            qsa_ws_.d_res_hc_mid, qsa_ws_.d_hc_inject, d_res_out, stream);
+    }
+
+    hipError_t emit_qsa_layer_partB_and_ffn_zerosync_gpu(
+        uint32_t il,
+        const float* d_res_in,
+        uint32_t n_tokens,
+        const QsaGraphBucketSpec& bspec,
+        const fp16_t* eff_host_k,
+        const fp16_t* eff_host_v,
+        float* d_res_out,
+        HcPrecisionMode hc_prec,
+        hipStream_t stream,
+        PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32) noexcept {
+        const uint32_t qs = static_cast<uint32_t>(qsa_slot_for_layer(il));
+        const auto& qw = qsa_weights_[qs];
+        auto& kv = qsa_kv_views_[qs];
+        const uint8_t* d_slots_base =
+            static_cast<const uint8_t*>(expert_cache_.slot_raw_device_ptr(0));
+        MoeRoutePartition* d_part = d_layer_parts_ + il;
+        int32_t* d_tk_out =
+            d_pinned_topk_ids_ + static_cast<std::size_t>(il) * (kMaxVerifyTokens * kNumExpertsUsed);
+
+        XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_partB_graph_gpu(
+            d_res_in, n_tokens, qw, kv, qsa_ws_, d_rebar_step_ctl_, bspec,
+            eff_host_k, eff_host_v, qsa_ws_.d_res_hc_mid, stream, d_prefill_round_tmp_, pmode));
 
         XCAL_HIP_RETURN_IF_ERR(eng_hc_mix_gpu(
             qsa_ws_.d_res_hc_mid, n_tokens, qw.hc_ffn, qsa_ws_.hc_ws,
@@ -3736,8 +3954,9 @@ struct Engine::Impl {
             pf_cfg.external_io_bounce_base =
                 static_cast<uint8_t*>(shared_dma_ring_.host_base());
             pf_cfg.external_io_bounce_bytes = 4ULL * 1024 * 1024;
-            pf_cfg.max_macro_tokens = std::min<uint32_t>(8192U, state_mgr_.max_seq_len());
+            pf_cfg.max_macro_tokens = std::min<uint32_t>(4096U, state_mgr_.max_seq_len());
             pf_cfg.use_pinned_io_staging = false;  // 0.00 MiB IO GTT (bounces via shared_dma_ring_)
+            pf_cfg.defer_streamer_vram_bind = true;  // Alias 593 MiB ping-pong onto ExpertCache tail!
             pf_cfg.enable_phase_timing = cfg.prefill_enable_phase_timing;
             pf_cfg.run_bf16_bakeoff_on_init = cfg.prefill_run_bf16_bakeoff;
             pf_cfg.vram_safety_margin_bytes = cfg.vram_safety_margin_bytes;
@@ -3810,7 +4029,12 @@ struct Engine::Impl {
                                 ? kExpertSlotsTier512K
                                 : kExpertSlotsTier32K;
         }
-        const uint32_t spare_slots = cfg.allocate_lfu_spare_slot ? 1U : 0U;
+        const uint32_t spare_slots =
+            cfg.allocate_lfu_spare_slot
+                ? ((cfg.enable_online_lfu && cfg.lfu_batch_max_swaps > 1U)
+                       ? std::min<uint32_t>(cfg.lfu_batch_max_swaps, 24U)
+                       : 1U)
+                : 0U;
         uint32_t total_slots = target_active + spare_slots;
 
         const std::size_t graph_reserve =
@@ -3845,6 +4069,25 @@ struct Engine::Impl {
         if (!expert_cache_.init(ec_cfg, err_out)) {
             release();
             return false;
+        }
+
+        if (prefill_pipeline_.is_initialized() &&
+            prefill_pipeline_.config().defer_streamer_vram_bind) {
+            const uint32_t need_slots = prefill_pipeline_.moe_streamer().total_vram_expert_slots();
+            if (expert_cache_.total_slots() <= need_slots + 32U) {
+                release();
+                return set_err(err_out, "ExpertCache too small to alias PrefillMoeStreamer VRAM");
+            }
+            streamer_alias_slots_ = need_slots;
+            streamer_alias_start_slot_ = expert_cache_.total_slots() - need_slots;
+            auto* alias_base = static_cast<uint8_t*>(
+                expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(streamer_alias_start_slot_)));
+            const std::size_t alias_bytes =
+                static_cast<std::size_t>(need_slots) * kTrunkExpertStrideBytes;
+            if (!prefill_pipeline_.bind_external_streamer_vram(alias_base, alias_bytes)) {
+                release();
+                return set_err(err_out, "Failed to bind aliased PrefillMoeStreamer VRAM onto ExpertCache");
+            }
         }
 
         h_slot_gate_up_views_.resize(expert_cache_.total_slots());
@@ -4434,7 +4677,8 @@ struct Engine::Impl {
                                bool allow_lfu_update,
                                DecodeOutputs* out,
                                std::string* err_out,
-                               PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32) {
+                               PrefillGemmMode pmode = PrefillGemmMode::kDecodeExactFp32,
+                               bool need_cold_kv_sync = false) {
         const uint64_t t0_ns = monotonic_raw_ns();
         const uint32_t start_pos = state_mgr_.seq_len();
         const uint32_t end_pos = start_pos + n_tokens;
@@ -4447,6 +4691,7 @@ struct Engine::Impl {
         const QsaGraphBucketSpec bspec = qsa_bucket_for_end_pos(end_pos);
 
         const bool can_use_graph =
+            !need_cold_kv_sync &&
             compute_lm_head && !head_last_token_only &&
             (pmode == PrefillGemmMode::kDecodeExactFp32) &&
             (hc_prec == HcPrecisionMode::kAutoLlamaCpp) &&
@@ -4509,72 +4754,7 @@ struct Engine::Impl {
 
         const uint64_t step_base = doorbells_.host_step_base_seq();
 
-        // 2. Launch GPU pipeline IMMEDIATELY so blk.0 runs concurrently with CPU shard2 PLE gather!
-        if (can_use_graph && mode == SchedMode::kZeroSyncGraph) {
-            if (hipGraphLaunch(full_graphs_[bspec.bucket_id][n_tokens - 1U], stream_compute_) !=
-                hipSuccess) {
-                return set_err(err_out, "hipGraphLaunch failed for Full-40L Graph");
-            }
-            ++telemetry_.full_graph_launches;
-        } else if (can_use_graph && mode == SchedMode::kZeroSyncSegmented) {
-            const SegmentedGraphSet& sg = seg_graphs_[bspec.bucket_id][n_tokens - 1U];
-            if (hipGraphLaunch(sg.prolog, stream_compute_) != hipSuccess) {
-                return set_err(err_out, "hipGraphLaunch failed on Segmented prolog");
-            }
-            for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
-                if (hipGraphLaunch(sg.layers[il], stream_compute_) != hipSuccess) {
-                    return set_err(err_out, "hipGraphLaunch failed on Segmented layer");
-                }
-            }
-            if (hipGraphLaunch(sg.epilog, stream_compute_) != hipSuccess) {
-                return set_err(err_out, "hipGraphLaunch failed on Segmented epilog");
-            }
-            ++telemetry_.segmented_graph_launches;
-        } else {
-            hipError_t st = hc_init_from_embd_gpu(
-                d_rebar_tok_embd_, n_tokens, d_res_ping_[0], stream_compute_);
-            for (uint32_t il = 0; il < kNumBackboneLayers && st == hipSuccess; ++il) {
-                st = emit_zerosync_layer_gpu(
-                    il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
-                    hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
-            }
-            if (st == hipSuccess) {
-                if (compute_lm_head) {
-                    const uint32_t head_toks = head_last_token_only ? 1U : n_tokens;
-                    const float* d_head_in =
-                        head_last_token_only
-                            ? (d_res_ping_[0] +
-                               static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth)
-                            : d_res_ping_[0];
-                    st = emit_head_epilog_gpu(d_head_in, head_toks, true, stream_compute_);
-                } else {
-                    k_doorbell_advance_step<<<dim3(1), dim3(32), 0, stream_compute_>>>(
-                        doorbells_.device_step_base_seq(), kDoorbellStepStride);
-                    st = hipGetLastError();
-                }
-            }
-            if (st != hipSuccess) {
-                return set_err(err_out, "ZeroSync Eager GPU launch failed");
-            }
-            if (compute_lm_head && !head_last_token_only) {
-                ++telemetry_.eager_steps;
-            }
-        }
-
-        // 3. Overlapped CPU 0 + 13-worker shard2 16-head PLE lookup + ReBAR MOVDIR64B post!
-        const uint64_t ple_t0 = monotonic_raw_ns();
-        if (!host_embd_.dispatch_ple_async(
-                tokens, n_tokens, prev_m2, prev_m1, h_pinned_ple_staging_, cpu_pool_)) {
-            return set_err(err_out, "dispatch_ple_async failed");
-        }
-        host_embd_.wait_ple_async(cpu_pool_);
-        doorbell_cpu_post_reply_auto(
-            h_rebar_ple_box_, h_pinned_ple_staging_, emb_bytes,
-            doorbell_make_seq(step_base, 0U), use_rebar_io_);
-        telemetry_.total_cpu_ple_ms += static_cast<double>(monotonic_raw_ns() - ple_t0) * 1e-6;
-
-        // 4. Zero-Sync 40-Layer Doorbell Loop (WAITPKG _umwait + 5P+8E AVX-VNNI + ReBAR MOVDIR64B)
-        for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
+        auto service_doorbell_layer = [&](uint32_t il) -> bool {
             const uint64_t seq = doorbell_make_seq(step_base, il);
             LayerDoorbell* bell = doorbells_.host_bell(il);
 
@@ -4588,9 +4768,8 @@ struct Engine::Impl {
 
             const uint32_t n_miss = bell->n_miss_unique;
             if (n_miss == 0U) {
-                // Fast-path bypass: 100% VRAM hot-expert hit! GPU already bypassed cpu_done_seq!
                 ++telemetry_.fastpath_zero_miss_layers;
-                continue;
+                return true;
             }
 
             ++telemetry_.cold_miss_layers;
@@ -4628,6 +4807,190 @@ struct Engine::Impl {
                 doorbells_.uses_rebar_replies());
             telemetry_.total_rebar_post_ms +=
                 static_cast<double>(monotonic_raw_ns() - c1_ns) * 1e-6;
+            return true;
+        };
+
+        if (need_cold_kv_sync) {
+            uint8_t* dma_base = static_cast<uint8_t*>(shared_dma_ring_.host_base());
+            const std::size_t vis_bytes =
+                static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells * sizeof(int32_t);
+            const std::size_t cnt_bytes = static_cast<std::size_t>(n_tokens) * sizeof(uint32_t);
+            int32_t* h_vis_pin =
+                dma_base ? reinterpret_cast<int32_t*>(dma_base + align_up(kTrunkExpertStrideBytes, 256U))
+                         : nullptr;
+            uint32_t* h_cnt_pin =
+                h_vis_pin ? reinterpret_cast<uint32_t*>(
+                                reinterpret_cast<uint8_t*>(h_vis_pin) + align_up(vis_bytes, 256U))
+                          : nullptr;
+
+            auto enqueue_qsa_partA_and_d2h = [&](uint32_t q_il) -> hipError_t {
+                const uint32_t qs = static_cast<uint32_t>(qsa_slot_for_layer(q_il));
+                XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_partA_graph_gpu(
+                    d_res_ping_[q_il & 1U], n_tokens, qsa_weights_[qs], qsa_kv_views_[qs],
+                    qsa_ws_, d_rebar_step_ctl_, bspec, hc_prec, stream_compute_,
+                    d_prefill_round_tmp_, pmode));
+                if (bspec.is_sparse && h_vis_pin != nullptr && h_cnt_pin != nullptr) {
+                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                        h_vis_pin, qsa_ws_.d_vis_cells, vis_bytes,
+                        hipMemcpyDeviceToHost, stream_compute_));
+                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                        h_cnt_pin, qsa_ws_.d_vis_counts, cnt_bytes,
+                        hipMemcpyDeviceToHost, stream_compute_));
+                }
+                return hipSuccess;
+            };
+
+            hipError_t st = hc_init_from_embd_gpu(
+                d_rebar_tok_embd_, n_tokens, d_res_ping_[0], stream_compute_);
+            for (uint32_t il = 0; il < 3U && st == hipSuccess; ++il) {
+                st = emit_zerosync_layer_gpu(
+                    il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
+                    hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
+            }
+            if (st == hipSuccess) {
+                st = enqueue_qsa_partA_and_d2h(3U);
+            }
+            if (st != hipSuccess) {
+                return set_err(err_out, "Long-ctx ZeroSync Segment 0 launch failed");
+            }
+
+            const uint64_t ple_t0 = monotonic_raw_ns();
+            if (!host_embd_.dispatch_ple_async(
+                    tokens, n_tokens, prev_m2, prev_m1, h_pinned_ple_staging_, cpu_pool_)) {
+                return set_err(err_out, "dispatch_ple_async failed");
+            }
+            host_embd_.wait_ple_async(cpu_pool_);
+            doorbell_cpu_post_reply_auto(
+                h_rebar_ple_box_, h_pinned_ple_staging_, emb_bytes,
+                doorbell_make_seq(step_base, 0U), use_rebar_io_);
+            telemetry_.total_cpu_ple_ms += static_cast<double>(monotonic_raw_ns() - ple_t0) * 1e-6;
+
+            for (uint32_t il = 0; il < 3U; ++il) {
+                if (!service_doorbell_layer(il)) {
+                    return false;
+                }
+            }
+
+            for (uint32_t qs = 0; qs < kNumBackboneQsaLayers; ++qs) {
+                const uint32_t q_il = qs * 4U + 3U;
+                if (hipStreamSynchronize(stream_compute_) != hipSuccess) {
+                    return set_err(err_out, "Long-ctx ZeroSync sync failed before cold KV gather");
+                }
+                const fp16_t* eff_k = nullptr;
+                const fp16_t* eff_v = nullptr;
+                st = stage_qsa_cold_kv_host_fast(
+                    n_tokens, qsa_kv_views_[qs], qsa_ws_, bspec, start_pos,
+                    /*vis_already_in_pinned=*/(h_vis_pin != nullptr && h_cnt_pin != nullptr),
+                    h_vis_pin, h_cnt_pin, &cpu_pool_, &h_cold_kv_stage_scratch_,
+                    &eff_k, &eff_v, stream_compute_);
+                if (st == hipSuccess) {
+                    st = emit_qsa_layer_partB_and_ffn_zerosync_gpu(
+                        q_il, d_res_ping_[q_il & 1U], n_tokens, bspec, eff_k, eff_v,
+                        d_res_ping_[(q_il + 1U) & 1U], hc_prec, stream_compute_, pmode);
+                }
+                const uint32_t seg_end = (qs + 1U < kNumBackboneQsaLayers) ? (q_il + 4U) : kNumBackboneLayers;
+                for (uint32_t il = q_il + 1U; il < seg_end && st == hipSuccess; ++il) {
+                    st = emit_zerosync_layer_gpu(
+                        il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
+                        hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
+                }
+                if (st == hipSuccess) {
+                    if (qs + 1U < kNumBackboneQsaLayers) {
+                        st = enqueue_qsa_partA_and_d2h(q_il + 4U);
+                    } else if (compute_lm_head) {
+                        const uint32_t head_toks = head_last_token_only ? 1U : n_tokens;
+                        const float* d_head_in =
+                            head_last_token_only
+                                ? (d_res_ping_[0] +
+                                   static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth)
+                                : d_res_ping_[0];
+                        st = emit_head_epilog_gpu(d_head_in, head_toks, true, stream_compute_);
+                    } else {
+                        k_doorbell_advance_step<<<dim3(1), dim3(32), 0, stream_compute_>>>(
+                            doorbells_.device_step_base_seq(), kDoorbellStepStride);
+                        st = hipGetLastError();
+                    }
+                }
+                if (st != hipSuccess) {
+                    return set_err(err_out, "Long-ctx ZeroSync segment launch failed");
+                }
+                for (uint32_t il = q_il; il < seg_end; ++il) {
+                    if (!service_doorbell_layer(il)) {
+                        return false;
+                    }
+                }
+            }
+            if (compute_lm_head && !head_last_token_only) {
+                ++telemetry_.eager_steps;
+            }
+        } else {
+            if (can_use_graph && mode == SchedMode::kZeroSyncGraph) {
+                if (hipGraphLaunch(full_graphs_[bspec.bucket_id][n_tokens - 1U], stream_compute_) !=
+                    hipSuccess) {
+                    return set_err(err_out, "hipGraphLaunch failed for Full-40L Graph");
+                }
+                ++telemetry_.full_graph_launches;
+            } else if (can_use_graph && mode == SchedMode::kZeroSyncSegmented) {
+                const SegmentedGraphSet& sg = seg_graphs_[bspec.bucket_id][n_tokens - 1U];
+                if (hipGraphLaunch(sg.prolog, stream_compute_) != hipSuccess) {
+                    return set_err(err_out, "hipGraphLaunch failed on Segmented prolog");
+                }
+                for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
+                    if (hipGraphLaunch(sg.layers[il], stream_compute_) != hipSuccess) {
+                        return set_err(err_out, "hipGraphLaunch failed on Segmented layer");
+                    }
+                }
+                if (hipGraphLaunch(sg.epilog, stream_compute_) != hipSuccess) {
+                    return set_err(err_out, "hipGraphLaunch failed on Segmented epilog");
+                }
+                ++telemetry_.segmented_graph_launches;
+            } else {
+                hipError_t st = hc_init_from_embd_gpu(
+                    d_rebar_tok_embd_, n_tokens, d_res_ping_[0], stream_compute_);
+                for (uint32_t il = 0; il < kNumBackboneLayers && st == hipSuccess; ++il) {
+                    st = emit_zerosync_layer_gpu(
+                        il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
+                        hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
+                }
+                if (st == hipSuccess) {
+                    if (compute_lm_head) {
+                        const uint32_t head_toks = head_last_token_only ? 1U : n_tokens;
+                        const float* d_head_in =
+                            head_last_token_only
+                                ? (d_res_ping_[0] +
+                                   static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth)
+                                : d_res_ping_[0];
+                        st = emit_head_epilog_gpu(d_head_in, head_toks, true, stream_compute_);
+                    } else {
+                        k_doorbell_advance_step<<<dim3(1), dim3(32), 0, stream_compute_>>>(
+                            doorbells_.device_step_base_seq(), kDoorbellStepStride);
+                        st = hipGetLastError();
+                    }
+                }
+                if (st != hipSuccess) {
+                    return set_err(err_out, "ZeroSync Eager GPU launch failed");
+                }
+                if (compute_lm_head && !head_last_token_only) {
+                    ++telemetry_.eager_steps;
+                }
+            }
+
+            const uint64_t ple_t0 = monotonic_raw_ns();
+            if (!host_embd_.dispatch_ple_async(
+                    tokens, n_tokens, prev_m2, prev_m1, h_pinned_ple_staging_, cpu_pool_)) {
+                return set_err(err_out, "dispatch_ple_async failed");
+            }
+            host_embd_.wait_ple_async(cpu_pool_);
+            doorbell_cpu_post_reply_auto(
+                h_rebar_ple_box_, h_pinned_ple_staging_, emb_bytes,
+                doorbell_make_seq(step_base, 0U), use_rebar_io_);
+            telemetry_.total_cpu_ple_ms += static_cast<double>(monotonic_raw_ns() - ple_t0) * 1e-6;
+
+            for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
+                if (!service_doorbell_layer(il)) {
+                    return false;
+                }
+            }
         }
 
         // 5. Update host state mirrors & record LFU EMA behind GPU's 510 MiB LM Head execution!
@@ -4900,37 +5263,50 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         req.d_last_logits_out = (last_token_out != nullptr) ? impl_->d_logits_ : nullptr;
         req.h_last_logits_out = (last_token_out != nullptr) ? last_token_out->h_logits : nullptr;
 
+        if (impl_->streamer_alias_slots_ > 0U) {
+            (void)impl_->expert_cache_.evict_slots_at_or_above(impl_->streamer_alias_start_slot_);
+        }
         PrefillResult pf_res{};
-        if (!impl_->prefill_pipeline_.prefill_sequence(impl_->prefill_views_,
-                                                       tokens,
-                                                       pos_start,
-                                                       n_tokens,
-                                                       req,
-                                                       &pf_res,
-                                                       nullptr,
-                                                       err_out)) {
+        const bool pf_ok = impl_->prefill_pipeline_.prefill_sequence(impl_->prefill_views_,
+                                                                     tokens,
+                                                                     pos_start,
+                                                                     n_tokens,
+                                                                     req,
+                                                                     &pf_res,
+                                                                     nullptr,
+                                                                     err_out);
+        (void)hipStreamSynchronize(stream);
+        if (impl_->prefill_pipeline_.moe_streamer().sdma_stream() != nullptr) {
+            (void)hipStreamSynchronize(impl_->prefill_pipeline_.moe_streamer().sdma_stream());
+        }
+        if (!pf_ok) {
+            if (impl_->streamer_alias_slots_ > 0U) {
+                (void)impl_->expert_cache_.refill_evicted_tail_slots(
+                    &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
+            }
             return false;
         }
         impl_->last_prefill_timing_ = pf_res.timings;
         impl_->host_kv_synced_len_ = pos_start + n_tokens;
-        bool used_macro_hist = false;
         {
             const auto& sc = impl_->prefill_pipeline_.scratch();
             const bool used_macro =
                 (n_tokens > impl_->prefill_pipeline_.config().max_chunk_tokens) &&
                 (sc.max_macro_tokens > impl_->prefill_pipeline_.config().max_chunk_tokens);
-            used_macro_hist = used_macro;
             impl_->last_prefill_h_nextn_dev_ =
                 (used_macro && n_tokens <= sc.max_macro_tokens) ? sc.d_res_hc_macro
                 : ((n_tokens <= sc.max_chunk_tokens) ? sc.d_res_hc : nullptr);
         }
-        if (used_macro_hist && impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
+        if (impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
             impl_->prefill_pipeline_.has_last_expert_counts()) {
             (void)impl_->expert_cache_.adapt_from_counts(
                 impl_->prefill_pipeline_.last_expert_counts(),
                 &impl_->pack_,
                 impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
                 400U);
+        } else if (impl_->streamer_alias_slots_ > 0U) {
+            (void)impl_->expert_cache_.refill_evicted_tail_slots(
+                &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
         }
 
         // Sync Prefill conv rings -> Engine decode conv banks (bank 0, slots 0..3 / 0..4)
@@ -5073,7 +5449,7 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
         return set_err(err_out, "forward_decode_tokens requires n_tokens in [1..5]");
     }
     impl_->prefill_rb1_valid_ = false;
-    (void)impl_->expert_cache_.flush_async_replacement();
+    (void)impl_->expert_cache_.poll_async_replacement();
     const uint32_t step_start_pos = impl_->state_mgr_.seq_len();
     const bool has_host_kv = (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
                               impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
@@ -5081,7 +5457,7 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
         has_host_kv && ((step_start_pos + n_tokens) > impl_->state_mgr_.vram_kv_window());
     const bool use_defer = defer_gdn_commit || (n_tokens > 1U);
     bool ok = false;
-    if (impl_->active_mode_ == SchedMode::kSync || need_cold_kv_sync) {
+    if (impl_->active_mode_ == SchedMode::kSync) {
         ok = impl_->forward_step_sync(
             tokens, n_tokens, /*compute_lm_head=*/true, /*head_last_token_only=*/false,
             use_defer, hc_prec, out, err_out,
@@ -5090,7 +5466,8 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
         ok = impl_->forward_step_zerosync(
             tokens, n_tokens, impl_->active_mode_, /*compute_lm_head=*/true,
             /*head_last_token_only=*/false, use_defer, hc_prec,
-            allow_lfu_update, out, err_out);
+            allow_lfu_update, out, err_out,
+            PrefillGemmMode::kDecodeExactFp32, need_cold_kv_sync);
     }
     if (ok && has_host_kv && (step_start_pos + n_tokens) > impl_->state_mgr_.vram_kv_window()) {
         const uint32_t kv_cap = impl_->state_mgr_.vram_kv_window();
@@ -5414,6 +5791,21 @@ StateManager& Engine::state_manager() noexcept { return impl_->state_mgr_; }
 const StateManager& Engine::state_manager() const noexcept { return impl_->state_mgr_; }
 ExpertCache& Engine::expert_cache() noexcept { return impl_->expert_cache_; }
 const ExpertCache& Engine::expert_cache() const noexcept { return impl_->expert_cache_; }
+
+void Engine::export_expert_ema(std::vector<uint32_t>* out) const {
+    if (impl_ != nullptr) {
+        impl_->expert_cache_.export_freq_ema(out);
+    }
+}
+
+uint32_t Engine::adapt_experts_from_counts(const uint32_t* counts_40x256,
+                                           uint32_t max_swaps) noexcept {
+    if (impl_ == nullptr || counts_40x256 == nullptr) return 0U;
+    return impl_->expert_cache_.adapt_from_counts(
+        counts_40x256, &impl_->pack_,
+        impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
+        max_swaps);
+}
 TrunkExpertArena& Engine::trunk_arena() noexcept { return impl_->trunk_arena_; }
 const TrunkExpertArena& Engine::trunk_arena() const noexcept { return impl_->trunk_arena_; }
 CpuThreadPool& Engine::cpu_pool() noexcept { return impl_->cpu_pool_; }
@@ -5631,14 +6023,14 @@ bool Engine::sync_state_to_state_manager() noexcept {
     const uint32_t tail_cnt = seq_len % kIndexerPoolStride;
     const uint32_t tail_base = seq_len - tail_cnt;
     const uint32_t num_qsa = impl_->state_mgr_.num_qsa_layers();
-    if (seq_len > impl_->host_kv_synced_len_ && seq_len <= impl_->state_mgr_.vram_kv_window() &&
+    if (seq_len > impl_->host_kv_synced_len_ &&
         impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
         impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr) {
-        const uint32_t from_pos = impl_->host_kv_synced_len_;
-        const uint32_t delta = seq_len - from_pos;
+        const uint32_t win = impl_->state_mgr_.vram_kv_window();
+        const uint32_t min_vram_pos = (seq_len > win) ? (seq_len - win) : 0U;
+        const uint32_t from_pos = std::max(impl_->host_kv_synced_len_, min_vram_pos);
         uint8_t* bounce = static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
-        const std::size_t total_b = static_cast<std::size_t>(delta) * kAttnKVWidth * sizeof(fp16_t);
-        auto sync_plane = [&](void* h_dst, const void* d_src) -> bool {
+        auto sync_plane = [&](void* h_dst, const void* d_src, std::size_t total_b) -> bool {
             if (bounce == nullptr) {
                 return hipMemcpy(h_dst, d_src, total_b, hipMemcpyDeviceToHost) == hipSuccess;
             }
@@ -5656,9 +6048,19 @@ bool Engine::sync_state_to_state_manager() noexcept {
             return true;
         };
         for (uint32_t q = 0; q < num_qsa; ++q) {
-            if (!sync_plane(impl_->state_mgr_.host_kv_k_by_slot(q, from_pos), impl_->state_mgr_.qsa_vram_k_by_slot(q, from_pos)) ||
-                !sync_plane(impl_->state_mgr_.host_kv_v_by_slot(q, from_pos), impl_->state_mgr_.qsa_vram_v_by_slot(q, from_pos))) {
-                return false;
+            uint32_t pos = from_pos;
+            while (pos < seq_len) {
+                const uint32_t slot = pos % win;
+                const uint32_t span = std::min<uint32_t>(seq_len - pos, win - slot);
+                const std::size_t span_b =
+                    static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+                if (!sync_plane(impl_->state_mgr_.host_kv_k_by_slot(q, pos),
+                                impl_->state_mgr_.qsa_vram_k_by_slot(q, slot), span_b) ||
+                    !sync_plane(impl_->state_mgr_.host_kv_v_by_slot(q, pos),
+                                impl_->state_mgr_.qsa_vram_v_by_slot(q, slot), span_b)) {
+                    return false;
+                }
+                pos += span;
             }
         }
         impl_->host_kv_synced_len_ = seq_len;

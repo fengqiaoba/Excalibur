@@ -432,9 +432,17 @@ bool StateManager::rollback_to(uint32_t target_pos,
         gdn_replay_pending_ = checkpoint_replay_pending_;
     }
 
-    // 3. Clean rejected QSA KV & invalidated 4-token pooled indexer blocks across all 11 layers
+    // 3. Clean rejected QSA KV & invalidated 4-token pooled indexer blocks across all 11 layers.
+    //    CRITICAL (>32K ring safety): when rolling back positions >= vram_kv_window, ring slots
+    //    `(pos) % vram_kv_window` belong to live historical positions `pos - vram_kv_window`!
+    //    Zeroing them would destroy live KV inside the 32K VRAM ring; restore them from host_kv instead.
     if (clean_rejected_vram_tail) {
-        const uint32_t kv_clear_count = std::min(rejected, cfg_.vram_kv_window);
+        const uint32_t win = cfg_.vram_kv_window;
+        const uint32_t kv_clear_count = std::min(rejected, win);
+        const bool has_host_kv = (h_kv_k_ != nullptr && h_kv_v_ != nullptr);
+        const uint32_t kv_zero_count =
+            (!has_host_kv) ? kv_clear_count
+                           : ((target_pos < win) ? std::min(kv_clear_count, win - target_pos) : 0U);
         const uint32_t pool_old = old_pos / kIndexerPoolStride;
         const uint32_t pool_new = target_pos / kIndexerPoolStride;
         const uint32_t pool_clear_count = (pool_old > pool_new) ? (pool_old - pool_new) : 0U;
@@ -442,14 +450,14 @@ bool StateManager::rollback_to(uint32_t target_pos,
             (cfg_.max_seq_len + kIndexerPoolStride - 1U) / kIndexerPoolStride;
 
 #if defined(__HIPCC__)
-        const uint32_t grid_x = std::max(kv_clear_count, pool_clear_count);
+        const uint32_t grid_x = std::max(kv_zero_count, pool_clear_count);
         if (grid_x > 0U) {
             k_clear_qsa_rejected_tail_u32<<<dim3(grid_x, num_qsa_layers_), dim3(256), 0, stream>>>(
                 reinterpret_cast<uint32_t*>(d_qsa_k_),
                 reinterpret_cast<uint32_t*>(d_qsa_v_),
-                cfg_.vram_kv_window,
+                win,
                 target_pos,
-                kv_clear_count,
+                kv_zero_count,
                 reinterpret_cast<uint32_t*>(d_qsa_idx_pool_),
                 max_pool_blocks,
                 pool_new,
@@ -460,8 +468,8 @@ bool StateManager::rollback_to(uint32_t target_pos,
         }
 #else
         for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
-            for (uint32_t i = 0; i < kv_clear_count; ++i) {
-                const uint32_t s = (target_pos + i) % cfg_.vram_kv_window;
+            for (uint32_t i = 0; i < kv_zero_count; ++i) {
+                const uint32_t s = (target_pos + i) % win;
                 (void)hipMemsetAsync(
                     qsa_vram_k_by_slot(q, s), 0, kAttnKVWidth * sizeof(fp16_t), stream);
                 (void)hipMemsetAsync(
@@ -475,6 +483,30 @@ bool StateManager::rollback_to(uint32_t target_pos,
             }
         }
 #endif
+        if (has_host_kv && kv_clear_count > kv_zero_count) {
+            const uint32_t restore_beg = target_pos + kv_zero_count;
+            const uint32_t restore_cnt = kv_clear_count - kv_zero_count;
+            for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
+                uint32_t done = 0U;
+                while (done < restore_cnt) {
+                    const uint32_t p_rej = restore_beg + done;
+                    const uint32_t p_hist = p_rej - win;
+                    const uint32_t slot = p_rej % win;
+                    const uint32_t span = std::min<uint32_t>(restore_cnt - done, win - slot);
+                    const std::size_t bytes =
+                        static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+                    if (hipMemcpyAsync(qsa_vram_k_by_slot(q, slot),
+                                       host_kv_k_by_slot(q, p_hist),
+                                       bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                        hipMemcpyAsync(qsa_vram_v_by_slot(q, slot),
+                                       host_kv_v_by_slot(q, p_hist),
+                                       bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return false;
+                    }
+                    done += span;
+                }
+            }
+        }
     }
 
     seq_len_ = target_pos;

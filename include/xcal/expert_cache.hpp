@@ -3,7 +3,11 @@
 #include <hip/hip_runtime_api.h>
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <mutex>
+#include <thread>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -139,6 +143,16 @@ public:
                                const TrunkExpertArena* arena,
                                uint32_t max_swaps) noexcept;
 
+    void export_freq_ema(std::vector<uint32_t>* out) const;
+    void reset_session_counts() noexcept;
+    void add_session_counts(const uint32_t* counts_40x256) noexcept;
+    void export_session_counts(std::vector<uint32_t>* out) const;
+
+    uint32_t evict_slots_at_or_above(uint32_t start_slot) noexcept;
+
+    uint32_t refill_evicted_tail_slots(const PackLoader* pack,
+                                       const TrunkExpertArena* arena) noexcept;
+
     // Waits synchronously for any in-flight `stream_sdma_` swap and commits it (for tests/teardown).
     bool flush_async_replacement() noexcept;
 
@@ -248,15 +262,39 @@ private:
 
     std::array<std::array<int16_t, kNumExperts>, kNumBackboneLayers> h_expert_to_slot_{};
     std::array<std::array<uint32_t, kNumExperts>, kNumBackboneLayers> freq_ema_{};
+    std::array<std::array<uint32_t, kNumExperts>, kNumBackboneLayers> session_counts_{};
+    uint64_t prev_step_queries_ = 0;
+    uint64_t prev_step_hits_ = 0;
+    uint64_t ema_recent_queries_ = 0;
+    uint64_t ema_recent_hits_ = 0;
     std::array<uint16_t, kNumBackboneLayers> layer_quotas_{};
     std::array<uint16_t, kNumBackboneLayers> layer_resident_counts_{};
 
     std::vector<SlotOwner> slot_owners_;
     std::vector<int32_t> free_active_slots_;
     std::vector<int32_t> spare_pool_;
+    std::vector<std::pair<uint16_t, uint16_t>> evicted_tail_owners_;
+
+    struct PendingBatchOp {
+        uint16_t nl = 0;
+        uint16_t ne = 0;
+        uint16_t vl = 0;
+        uint16_t ve = 0;
+        int32_t dst_slot = -1;
+        int32_t vic_slot = -1;
+        const void* src_host = nullptr;
+    };
+
+    void lfu_worker_loop() noexcept;
 
     PendingSwap pending_{};
-    bool pending_batch_sdma_ = false;
+    std::atomic<int> batch_state_{0};  // 0=Idle, 1=Running, 2=ReadyToCommit, 3=Failed
+    std::vector<PendingBatchOp> pending_batch_ops_;
+    std::thread lfu_worker_;
+    std::mutex lfu_mu_;
+    std::condition_variable lfu_cv_;
+    std::condition_variable lfu_done_cv_;
+    bool lfu_stop_ = false;
     ExpertCacheStats stats_{};
 };
 

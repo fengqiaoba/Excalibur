@@ -352,6 +352,7 @@ bool PrefillScratchLayout::bind_vram(void* dev_buf,
         macro_moe_ws.d_expert_counts = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
         macro_moe_ws.d_expert_offsets = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
         macro_moe_ws.d_expert_cursors = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
+        macro_moe_ws.d_moe_acc_i64 = static_cast<int64_t*>(mtake(m * kHiddenDim * sizeof(int64_t)));
         macro_moe_ws.max_tokens = eff_macro;
         macro_moe_ws.max_work_tiles = static_cast<uint32_t>(tiles);
     } else {
@@ -439,7 +440,8 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
             ? cfg_.streamer_experts_per_vbuf
             : kMaxExpertsPerPingPongBuf;
     if (!moe_streamer_.init(vram_arena, cfg_.streamer_ring_slots, ext_ring_base, ext_ring_bytes,
-                            n_vbufs, cfg_.use_direct_hugetlb_dma, exp_per_b)) {
+                            n_vbufs, cfg_.use_direct_hugetlb_dma, exp_per_b,
+                            cfg_.defer_streamer_vram_bind)) {
         return set_err(err_out, "PrefillPipeline: PrefillMoeStreamer::init failed");
     }
 
@@ -1046,7 +1048,9 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
                                                     nullptr,
                                                     cfg_.q8_scale_mode,
                                                     cfg_.bf16_rounding,
-                                                    stream),
+                                                    stream,
+                                                    last_expert_counts_.data() +
+                                                        static_cast<std::size_t>(il) * kNumExperts),
                            "moe_wmma_iu8_prefill_gpu", err_out) ||
             !check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_phase_end", err_out)) {
             return false;
@@ -1161,6 +1165,7 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
         res.has_last_argmax = true;
     }
 
+    has_last_expert_counts_ = true;
     const auto wall_t1 = std::chrono::steady_clock::now();
     tm.total_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
     tm.sdma_wait_est_ms = moe_streamer_.sdma_wait_ms();
@@ -1697,6 +1702,12 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                              scratch_.macro_moe_ws.d_expert_counts,
                              kNumExperts * sizeof(uint32_t),
                              hipMemcpyDeviceToHost, stream);
+        if (!check_hip_err(hipMemsetAsync(scratch_.macro_moe_ws.d_moe_acc_i64, 0,
+                                          static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int64_t),
+                                          stream),
+                           "memset(d_moe_acc_i64)", err_out)) {
+            return false;
+        }
         if (layer_has_hot[il]) {
             const DeviceExpertPtrs* d_hot_l =
                 scratch_.d_hot_layer_ptrs + static_cast<std::size_t>(il) * kNumExperts;
@@ -1704,7 +1715,8 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                                    scratch_.d_x_qs_macro, scratch_.d_x_d_macro,
                                    n_tokens, d_hot_l, scratch_.macro_moe_ws,
                                    scratch_.d_ffn_out_macro, /*zero_output_first=*/false,
-                                   moe_arm, cfg_.q8_scale_mode, stream),
+                                   moe_arm, cfg_.q8_scale_mode, stream, kNumExperts,
+                                   /*accumulate_only=*/true),
                                "moe_grouped_iu8(hot_macro)", err_out)) {
                 return false;
             }
@@ -1721,7 +1733,8 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                                    scratch_.d_x_qs_macro, scratch_.d_x_d_macro,
                                    n_tokens, d_cold_b, scratch_.macro_moe_ws,
                                    scratch_.d_ffn_out_macro, /*zero_output_first=*/false,
-                                   moe_arm, cfg_.q8_scale_mode, stream, cold_plans[gb].count),
+                                   moe_arm, cfg_.q8_scale_mode, stream, cold_plans[gb].count,
+                                   /*accumulate_only=*/true),
                                "moe_grouped_iu8(cold_macro)", err_out) ||
                 !check_hip_err(moe_streamer_.mark_consumed_on_compute(slot, stream),
                                "sdma_mark_consumed", err_out)) {
@@ -1732,6 +1745,12 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                     return set_err(err_out, "PrefillPipeline: SDMA cross-layer enqueue failed");
                 }
             }
+        }
+        if (!check_hip_err(moe_i64_finalize_gpu(scratch_.macro_moe_ws.d_moe_acc_i64,
+                                                n_tokens, scratch_.d_ffn_out_macro,
+                                                /*add_to_existing=*/true, stream),
+                           "moe_i64_finalize(macro)", err_out)) {
+            return false;
         }
         if (!check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_macro_end", err_out)) {
             return false;
@@ -1856,6 +1875,8 @@ bool PrefillPipeline::prefill_sequence(PrefillEngineViews& views,
 
     PrefillTimingBreakdown total_tm{};
     PrefillResult last_res{};
+    last_expert_counts_.fill(0U);
+    has_last_expert_counts_ = false;
 
     // Layer-major macro-batch fast path for long prompts (> max_chunk_tokens, text M-RoPE):
     // amortizes 23.4 GB cold-expert PCIe streaming across M <= max_macro_tokens (8192) with

@@ -247,6 +247,7 @@ struct PrefillMoeWorkspace {
     float* d_shexp_gu = nullptr;           // [max_tok, 1024]
     float* d_shexp_h = nullptr;            // [max_tok, 512]
     float* d_shexp_out = nullptr;          // [max_tok, 2048]
+    int64_t* d_moe_acc_i64 = nullptr;      // [max_tok, 2048] deterministic Q39.24 fixed-point MoE accumulator
     uint32_t max_tokens = 0;
     uint32_t max_work_tiles = 0;
 
@@ -269,7 +270,8 @@ struct PrefillMoeWorkspace {
                align_up(kNumExperts * sizeof(DeviceExpertPtrs), 128) +
                align_up(t * (2U * kSharedExpertFfnDim) * sizeof(float), 128) +
                align_up(t * kSharedExpertFfnDim * sizeof(float), 128) +
-               align_up(t * kHiddenDim * sizeof(float), 128);
+               align_up(t * kHiddenDim * sizeof(float), 128) +
+               align_up(t * kHiddenDim * sizeof(int64_t), 128);
     }
 
     bool bind(void* dev_buf, std::size_t buf_bytes, uint32_t max_tok = kPrefillChunkTokens) noexcept;
@@ -296,7 +298,10 @@ public:
               std::size_t external_pinned_bytes = 0,
               uint32_t num_vram_bufs = 2,
               bool direct_hugetlb_dma = false,
-              uint32_t experts_per_vbuf = kMaxExpertsPerPingPongBuf);
+              uint32_t experts_per_vbuf = kMaxExpertsPerPingPongBuf,
+              bool defer_vram_alloc = false);
+    bool bind_external_vram_bufs(uint8_t* base, std::size_t bytes) noexcept;
+    uint32_t total_vram_expert_slots() const noexcept { return num_vram_bufs_ * experts_per_vbuf_; }
     void release() noexcept;
     bool is_initialized() const noexcept { return stream_sdma_ != nullptr; }
 
@@ -404,7 +409,8 @@ hipError_t moe_grouped_iu8_on_ptrs_gpu(const int8_t* d_x_qs,
                                        int moe_arm_override = -1,
                                        Q8ScaleMode scale_mode = Q8ScaleMode::kRoundScaleFp16,
                                        hipStream_t stream = nullptr,
-                                       uint32_t max_active_experts = kNumExperts) noexcept;
+                                       uint32_t max_active_experts = kNumExperts,
+                                       bool accumulate_only = false) noexcept;
 
 // Once-per-layer parallel presort of all 256 experts (32-WG hist + 1-WG prefix + 32-WG scatter)
 hipError_t moe_presort_layer_gpu(const int32_t* d_topk_ids,
@@ -424,7 +430,14 @@ hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
                                             int moe_arm_override = -1,
                                             Q8ScaleMode scale_mode = Q8ScaleMode::kRoundScaleFp16,
                                             hipStream_t stream = nullptr,
-                                            uint32_t max_active_experts = kNumExperts) noexcept;
+                                            uint32_t max_active_experts = kNumExperts,
+                                            bool accumulate_only = false) noexcept;
+
+hipError_t moe_i64_finalize_gpu(const int64_t* d_acc_i64,
+                                uint32_t n_tokens,
+                                float* d_out_f32,
+                                bool add_to_existing,
+                                hipStream_t stream = nullptr) noexcept;
 
 hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     const float* d_x_f32,
@@ -444,7 +457,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     float* d_shexp_unscaled_out_f32 = nullptr,
                                     Q8ScaleMode q8_scale_mode = Q8ScaleMode::kRoundScaleFp16,
                                     Bf16OutRounding bf16_rounding = Bf16OutRounding::kMatchLlamaBf16Hpa,
-                                    hipStream_t stream_compute = nullptr) noexcept;
+                                    hipStream_t stream_compute = nullptr,
+                                    uint32_t* h_expert_counts_out_256 = nullptr) noexcept;
 
 // Fast WMMA Prefill Hyper-Connections (M > 8 -> replaces decode GEMV hc_mix_fused_gpu for 14x speedup!).
 // `d_gate_scratch` must hold at least `n_tokens * 8192` floats (32 MiB @ 1024; borrows dead overlay slab!).

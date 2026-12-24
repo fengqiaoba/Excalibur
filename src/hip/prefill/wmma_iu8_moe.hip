@@ -1259,7 +1259,7 @@ __global__ __launch_bounds__(256, 2) void k_wmma_iu8_grouped_down_scatter_v4(
     const float* __restrict__ sorted_weights,
     const MoeWorkTile* __restrict__ work_tiles,
     const uint32_t* __restrict__ num_work_tiles,
-    float* __restrict__ out_moe_f32) {           // [n_tokens, 2048]
+    int64_t* __restrict__ out_moe_i64) {         // [n_tokens, 2048] Q39.24 deterministic
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint32_t tile_idx = blockIdx.y;
     if (tile_idx >= *num_work_tiles) {
@@ -1439,13 +1439,15 @@ __global__ __launch_bounds__(256, 2) void k_wmma_iu8_grouped_down_scatter_v4(
             #pragma unroll
             for (uint32_t n = 0; n < 4U; ++n) {
                 const uint32_t gn = bn + wn + n * 16U + idx;
-                atomicAdd(&out_moe_f32[tok_base + gn], acc[n][i] * w_scale);
+                const int64_t qv = static_cast<int64_t>(__float2ll_rn((acc[n][i] * w_scale) * 16777216.0f));
+                atomicAdd(reinterpret_cast<unsigned long long*>(&out_moe_i64[tok_base + gn]),
+                          static_cast<unsigned long long>(qv));
             }
         }
     }
 #else
     (void)h_qs; (void)h_d; (void)ptrs; (void)sorted_tok_ids; (void)sorted_weights;
-    (void)work_tiles; (void)num_work_tiles; (void)out_moe_f32;
+    (void)work_tiles; (void)num_work_tiles; (void)out_moe_i64;
 #endif
 }
 
@@ -1459,7 +1461,7 @@ __global__ __launch_bounds__(Threads, MinWgs) void k_wmma_iu8_grouped_down_scatt
     const float* __restrict__ sorted_weights,
     const MoeWorkTile* __restrict__ work_tiles,
     const uint32_t* __restrict__ num_work_tiles,
-    float* __restrict__ out_moe_f32) {           // [n_tokens, 2048]
+    int64_t* __restrict__ out_moe_i64) {         // [n_tokens, 2048] Q39.24 deterministic
 #if defined(__HIP_DEVICE_COMPILE__)
     static_assert(BN == 128 && (BK == 32 || BK == 64));
     static_assert(Threads == (BM / 16) * 2 * 32);
@@ -1663,13 +1665,15 @@ __global__ __launch_bounds__(Threads, MinWgs) void k_wmma_iu8_grouped_down_scatt
             #pragma unroll
             for (uint32_t n = 0; n < 4U; ++n) {
                 const uint32_t gn = bn + wn + n * 16U + idx;
-                atomicAdd(&out_moe_f32[tok_base + gn], acc[n][i] * w_scale);
+                const int64_t qv = static_cast<int64_t>(__float2ll_rn((acc[n][i] * w_scale) * 16777216.0f));
+                atomicAdd(reinterpret_cast<unsigned long long*>(&out_moe_i64[tok_base + gn]),
+                          static_cast<unsigned long long>(qv));
             }
         }
     }
 #else
     (void)h_qs; (void)h_d; (void)ptrs; (void)sorted_tok_ids; (void)sorted_weights;
-    (void)work_tiles; (void)num_work_tiles; (void)out_moe_f32;
+    (void)work_tiles; (void)num_work_tiles; (void)out_moe_i64;
 #endif
 }
 
@@ -1686,6 +1690,29 @@ __global__ __launch_bounds__(256, 4) void k_add_tensors_f32(
     }
 #else
     (void)a; (void)b; (void)count; (void)out;
+#endif
+}
+
+
+template <bool AddToExisting>
+__global__ __launch_bounds__(256, 4) void k_moe_i64_to_f32_finalize(
+    const int64_t* __restrict__ acc_i64,
+    std::size_t count,
+    float* __restrict__ out_f32) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr float kInvScale = 1.0f / 16777216.0f;
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    for (std::size_t i = tid; i < count; i += stride) {
+        const float v = static_cast<float>(acc_i64[i]) * kInvScale;
+        if constexpr (AddToExisting) {
+            out_f32[i] += v;
+        } else {
+            out_f32[i] = v;
+        }
+    }
+#else
+    (void)acc_i64; (void)count; (void)out_f32;
 #endif
 }
 
@@ -1726,17 +1753,9 @@ void launch_iu8_dense_arm(int arm,
             break;
         case 4: {
             const uint32_t g2d = grid2d(64, 128);
-            if (g2d < 60U && K >= 2048U && (K % 512U) == 0U) {
-                const uint32_t sk = (K >= 4096U && g2d <= 32U) ? 4U : ((g2d * 2U >= 60U) ? 2U : 4U);
-                (void)hipMemsetAsync(d_out, 0, static_cast<std::size_t>(M) * N * sizeof(float), stream);
-                k_wmma_iu8_dense_xor<64, 128, 128, 256, 4, false, true, true>
-                    <<<dim3(g2d, sk), dim3(256), 0, stream>>>(
-                        d_x_qs, d_x_d, d_w.qs_plane, d_w.d_plane, d_out, M, N, K);
-            } else {
-                k_wmma_iu8_dense_xor<64, 128, 128, 256, 4, false, true, false>
-                    <<<dim3(g2d), dim3(256), 0, stream>>>(
-                        d_x_qs, d_x_d, d_w.qs_plane, d_w.d_plane, d_out, M, N, K);
-            }
+            k_wmma_iu8_dense_xor<64, 128, 128, 256, 4, false, true, false>
+                <<<dim3(g2d), dim3(256), 0, stream>>>(
+                    d_x_qs, d_x_d, d_w.qs_plane, d_w.d_plane, d_out, M, N, K);
             break;
         }
         case 5:
@@ -1757,7 +1776,7 @@ void launch_iu8_moe_arm(int arm,
                         uint32_t n_tokens,
                         const DeviceExpertPtrs* d_slot_ptrs,
                         PrefillMoeWorkspace& ws,
-                        float* d_moe_out_f32,
+                        int64_t* d_moe_acc_i64,
                         hipStream_t stream,
                         uint32_t max_active_experts = kNumExperts) noexcept {
     const uint32_t pairs = n_tokens * kNumExpertsUsed;
@@ -1779,7 +1798,7 @@ void launch_iu8_moe_arm(int arm,
                 <<<dim3(2048U / 128U, mt), dim3(64), 0, stream>>>(
                     ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs,
                     ws.d_sorted_tok_ids, ws.d_sorted_weights,
-                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_acc_i64);
             break;
         }
         case 2: {
@@ -1795,7 +1814,7 @@ void launch_iu8_moe_arm(int arm,
                 <<<dim3(2048U / 128U, mt), dim3(256), 0, stream>>>(
                     ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs,
                     ws.d_sorted_tok_ids, ws.d_sorted_weights,
-                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_acc_i64);
             break;
         }
         case 4: {
@@ -1811,7 +1830,7 @@ void launch_iu8_moe_arm(int arm,
                 <<<dim3(2048U / 128U, mt), dim3(256), 0, stream>>>(
                     ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs,
                     ws.d_sorted_tok_ids, ws.d_sorted_weights,
-                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_acc_i64);
             break;
         }
         case 3: {
@@ -1827,7 +1846,7 @@ void launch_iu8_moe_arm(int arm,
                 <<<dim3(2048U / 128U, mt), dim3(128), 0, stream>>>(
                     ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs,
                     ws.d_sorted_tok_ids, ws.d_sorted_weights,
-                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_acc_i64);
             break;
         }
         case 1:
@@ -1844,7 +1863,7 @@ void launch_iu8_moe_arm(int arm,
                 <<<dim3(2048U / 128U, mt), dim3(128), 0, stream>>>(
                     ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs,
                     ws.d_sorted_tok_ids, ws.d_sorted_weights,
-                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+                    ws.d_work_tiles, ws.d_num_work_tiles, d_moe_acc_i64);
             break;
         }
     }
@@ -1967,6 +1986,7 @@ bool PrefillMoeWorkspace::bind(void* dev_buf, std::size_t buf_bytes, uint32_t ma
     d_shexp_gu = static_cast<float*>(carve(t * (2U * kSharedExpertFfnDim) * sizeof(float)));
     d_shexp_h = static_cast<float*>(carve(t * kSharedExpertFfnDim * sizeof(float)));
     d_shexp_out = static_cast<float*>(carve(t * kHiddenDim * sizeof(float)));
+    d_moe_acc_i64 = static_cast<int64_t*>(carve(t * kHiddenDim * sizeof(int64_t)));
     max_tokens = max_tok;
     max_work_tiles = static_cast<uint32_t>(tiles);
     return true;
@@ -2119,7 +2139,9 @@ bool run_iu8_wmma_abba_screen(VramArena& arena,
     (void)hipMemcpy(mws.d_topk_w, h_topw.data(), h_topw.size() * sizeof(float), hipMemcpyHostToDevice);
 
     (void)hipMemset(d_ref, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
-    launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_ref, nullptr);
+    (void)hipMemset(mws.d_moe_acc_i64, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(int64_t));
+    launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, mws.d_moe_acc_i64, nullptr);
+    (void)moe_i64_finalize_gpu(mws.d_moe_acc_i64, M, d_ref, false, nullptr);
     (void)hipDeviceSynchronize();
     (void)hipMemcpy(h_ref.data(), d_ref, 4096 * sizeof(float), hipMemcpyDeviceToHost);
 
@@ -2130,7 +2152,9 @@ bool run_iu8_wmma_abba_screen(VramArena& arena,
 
     for (int arm = 0; arm < 4; ++arm) {
         (void)hipMemset(d_cand, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
-        launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_cand, nullptr);
+        (void)hipMemset(mws.d_moe_acc_i64, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(int64_t));
+        launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, mws.d_moe_acc_i64, nullptr);
+        (void)moe_i64_finalize_gpu(mws.d_moe_acc_i64, M, d_cand, false, nullptr);
         (void)hipDeviceSynchronize();
         (void)hipMemcpy(h_cand.data(), d_cand, 4096 * sizeof(float), hipMemcpyDeviceToHost);
         bool ok = true;
@@ -2145,19 +2169,19 @@ bool run_iu8_wmma_abba_screen(VramArena& arena,
         for (int r = 0; r < 6; ++r) {
             base_ms.push_back(time_once([&]() {
                 (void)hipMemsetAsync(d_ref, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
-                launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_ref, nullptr);
+                launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, mws.d_moe_acc_i64, nullptr);
             }));
             cand_ms.push_back(time_once([&]() {
                 (void)hipMemsetAsync(d_cand, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
-                launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_cand, nullptr);
+                launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, mws.d_moe_acc_i64, nullptr);
             }));
             cand_ms.push_back(time_once([&]() {
                 (void)hipMemsetAsync(d_cand, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
-                launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_cand, nullptr);
+                launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, mws.d_moe_acc_i64, nullptr);
             }));
             base_ms.push_back(time_once([&]() {
                 (void)hipMemsetAsync(d_ref, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
-                launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_ref, nullptr);
+                launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, mws.d_moe_acc_i64, nullptr);
             }));
         }
 
@@ -2213,7 +2237,8 @@ bool PrefillMoeStreamer::init(VramArena& arena,
                               std::size_t external_pinned_bytes,
                               uint32_t num_vram_bufs,
                               bool direct_hugetlb_dma,
-                              uint32_t experts_per_vbuf) {
+                              uint32_t experts_per_vbuf,
+                              bool defer_vram_alloc) {
     release();
     if (num_vram_bufs < 2U || num_vram_bufs > kMaxVramBufs ||
         experts_per_vbuf == 0U || experts_per_vbuf > kMaxExpertsPerVbufCap) {
@@ -2228,11 +2253,17 @@ bool PrefillMoeStreamer::init(VramArena& arena,
     direct_hugetlb_dma_ = direct_hugetlb_dma;
     const std::size_t vbuf_bytes =
         static_cast<std::size_t>(experts_per_vbuf_) * kTrunkExpertStrideBytes;
-    for (uint32_t i = 0; i < num_vram_bufs_; ++i) {
-        d_ping_pong_[i] = static_cast<uint8_t*>(arena.suballoc(vbuf_bytes, 256));
-        if (!d_ping_pong_[i]) {
-            release();
-            return false;
+    if (defer_vram_alloc) {
+        for (uint32_t i = 0; i < num_vram_bufs_; ++i) {
+            d_ping_pong_[i] = nullptr;
+        }
+    } else {
+        for (uint32_t i = 0; i < num_vram_bufs_; ++i) {
+            d_ping_pong_[i] = static_cast<uint8_t*>(arena.suballoc(vbuf_bytes, 256));
+            if (!d_ping_pong_[i]) {
+                release();
+                return false;
+            }
         }
     }
 
@@ -2303,6 +2334,21 @@ bool PrefillMoeStreamer::init(VramArena& arena,
         }
     }
     worker_ = std::thread(&PrefillMoeStreamer::worker_loop, this);
+    return true;
+}
+
+bool PrefillMoeStreamer::bind_external_vram_bufs(uint8_t* base, std::size_t bytes) noexcept {
+    if (base == nullptr || num_vram_bufs_ == 0U || experts_per_vbuf_ == 0U) {
+        return false;
+    }
+    const std::size_t vbuf_bytes =
+        static_cast<std::size_t>(experts_per_vbuf_) * kTrunkExpertStrideBytes;
+    if (bytes < static_cast<std::size_t>(num_vram_bufs_) * vbuf_bytes) {
+        return false;
+    }
+    for (uint32_t i = 0; i < num_vram_bufs_; ++i) {
+        d_ping_pong_[i] = base + static_cast<std::size_t>(i) * vbuf_bytes;
+    }
     return true;
 }
 
@@ -2562,6 +2608,23 @@ hipError_t PrefillMoeStreamer::mark_consumed_on_compute(uint32_t buf_idx,
 // 6. Grouped MoE Execution (VRAM Hot Cache + stream_sdma 2x96 MiB Streaming)
 // ============================================================================
 
+hipError_t moe_i64_finalize_gpu(const int64_t* d_acc_i64,
+                                uint32_t n_tokens,
+                                float* d_out_f32,
+                                bool add_to_existing,
+                                hipStream_t stream) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    if (!d_acc_i64 || !d_out_f32) return hipErrorInvalidValue;
+    const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 960U));
+    if (add_to_existing) {
+        k_moe_i64_to_f32_finalize<true><<<dim3(grid), dim3(256), 0, stream>>>(d_acc_i64, cnt, d_out_f32);
+    } else {
+        k_moe_i64_to_f32_finalize<false><<<dim3(grid), dim3(256), 0, stream>>>(d_acc_i64, cnt, d_out_f32);
+    }
+    return hipGetLastError();
+}
+
 hipError_t moe_grouped_iu8_on_ptrs_gpu(const int8_t* d_x_qs,
                                        const float* d_x_d,
                                        const int32_t* d_topk_ids,
@@ -2574,26 +2637,32 @@ hipError_t moe_grouped_iu8_on_ptrs_gpu(const int8_t* d_x_qs,
                                        int moe_arm_override,
                                        Q8ScaleMode scale_mode,
                                        hipStream_t stream,
-                                       uint32_t max_active_experts) noexcept {
+                                       uint32_t max_active_experts,
+                                       bool accumulate_only) noexcept {
     if (n_tokens == 0) return hipSuccess;
     if (!d_x_qs || !d_x_d || !d_topk_ids || !d_topk_weights || !d_slot_ptrs_256 ||
-        !d_moe_out_f32 || n_tokens > ws.max_tokens) {
+        !ws.d_moe_acc_i64 || (!accumulate_only && !d_moe_out_f32) || n_tokens > ws.max_tokens) {
         return hipErrorInvalidValue;
     }
     if (zero_output_first) {
         XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
-            d_moe_out_f32, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float), stream));
+            ws.d_moe_acc_i64, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int64_t), stream));
     }
     int arm = (moe_arm_override >= 0) ? moe_arm_override : g_best_iu8_moe_arm.load(std::memory_order_relaxed);
     if (moe_arm_override < 0 && arm == 4 && n_tokens < 128U) arm = 1;
     if (scale_mode == Q8ScaleMode::kFullScaleFp32) {
         launch_iu8_moe_arm<false>(arm, d_x_qs, d_x_d, d_topk_ids, d_topk_weights, n_tokens,
-                                  d_slot_ptrs_256, ws, d_moe_out_f32, stream, max_active_experts);
+                                  d_slot_ptrs_256, ws, ws.d_moe_acc_i64, stream, max_active_experts);
     } else {
         launch_iu8_moe_arm<true>(arm, d_x_qs, d_x_d, d_topk_ids, d_topk_weights, n_tokens,
-                                 d_slot_ptrs_256, ws, d_moe_out_f32, stream, max_active_experts);
+                                 d_slot_ptrs_256, ws, ws.d_moe_acc_i64, stream, max_active_experts);
     }
-    return hipGetLastError();
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    if (!accumulate_only) {
+        return moe_i64_finalize_gpu(ws.d_moe_acc_i64, n_tokens, d_moe_out_f32,
+                                    /*add_to_existing=*/(!zero_output_first), stream);
+    }
+    return hipSuccess;
 }
 
 
@@ -2632,15 +2701,17 @@ hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
                                             int moe_arm_override,
                                             Q8ScaleMode scale_mode,
                                             hipStream_t stream,
-                                            uint32_t max_active_experts) noexcept {
+                                            uint32_t max_active_experts,
+                                            bool accumulate_only) noexcept {
     if (n_tokens == 0U) return hipSuccess;
-    if (!d_x_qs || !d_x_d || !d_slot_ptrs_256 || !d_moe_out_f32 ||
+    if (!d_x_qs || !d_x_d || !d_slot_ptrs_256 || !ws.d_moe_acc_i64 ||
+        (!accumulate_only && !d_moe_out_f32) ||
         !ws.d_expert_counts || !ws.d_expert_offsets || n_tokens > ws.max_tokens) {
         return hipErrorInvalidValue;
     }
     if (zero_output_first) {
         XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
-            d_moe_out_f32, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float), stream));
+            ws.d_moe_acc_i64, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int64_t), stream));
     }
     int arm = (moe_arm_override >= 0) ? moe_arm_override : g_best_iu8_moe_arm.load(std::memory_order_relaxed);
     if (moe_arm_override < 0 && arm == 4 && n_tokens < 128U) arm = 1;
@@ -2666,7 +2737,7 @@ hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
         k_wmma_iu8_grouped_down_scatter_v4<<<dim3(2048U / 128U, mt), dim3(256), 0, stream>>>(
             ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs_256,
             ws.d_sorted_tok_ids, ws.d_sorted_weights,
-            ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+            ws.d_work_tiles, ws.d_num_work_tiles, ws.d_moe_acc_i64);
     } else {
         const uint32_t mt = max_tiles_for(32U);
         k_moe_emit_tiles_from_presort<32><<<dim3(1), dim3(256), 0, stream>>>(
@@ -2686,9 +2757,14 @@ hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
             <<<dim3(2048U / 128U, mt), dim3(128), 0, stream>>>(
                 ws.d_h_sorted_qs, ws.d_h_sorted_d, d_slot_ptrs_256,
                 ws.d_sorted_tok_ids, ws.d_sorted_weights,
-                ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
+                ws.d_work_tiles, ws.d_num_work_tiles, ws.d_moe_acc_i64);
     }
-    return hipGetLastError();
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    if (!accumulate_only) {
+        return moe_i64_finalize_gpu(ws.d_moe_acc_i64, n_tokens, d_moe_out_f32,
+                                    /*add_to_existing=*/(!zero_output_first), stream);
+    }
+    return hipSuccess;
 }
 
 hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
@@ -2709,7 +2785,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     float* d_shexp_unscaled_out_f32,
                                     Q8ScaleMode q8_scale_mode,
                                     Bf16OutRounding bf16_rounding,
-                                    hipStream_t stream_compute) noexcept {
+                                    hipStream_t stream_compute,
+                                    uint32_t* h_expert_counts_out_256) noexcept {
     if (n_tokens == 0) return hipSuccess;
     if (!d_x_f32 || !d_moe_out_f32) return hipErrorInvalidValue;
 
@@ -2737,7 +2814,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                 d_shexp_unscaled_out_f32 ? (d_shexp_unscaled_out_f32 + static_cast<std::size_t>(t0) * kHiddenDim) : nullptr,
                 q8_scale_mode,
                 bf16_rounding,
-                stream_compute));
+                stream_compute,
+                h_expert_counts_out_256));
         }
         return hipSuccess;
     }
@@ -2802,7 +2880,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                 hipMemcpyHostToDevice, stream_compute));
             XCAL_HIP_RETURN_IF_ERR(moe_grouped_iu8_on_ptrs_gpu(
                 ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
-                d_moe_out_f32, /*zero_output_first=*/true, -1, q8_scale_mode, stream_compute));
+                d_moe_out_f32, /*zero_output_first=*/true, -1, q8_scale_mode, stream_compute,
+                kNumExperts, /*accumulate_only=*/true));
             zeroed = true;
         }
 
@@ -2813,12 +2892,17 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
         cold_eids.reserve(kNumExperts);
         for (int32_t raw_id : h_ids) {
             const uint32_t e = static_cast<uint32_t>(raw_id);
-            if (e < kNumExperts && !seen_cold[e]) {
-                const bool in_vram = (vram_hot_ptrs_256 != nullptr &&
-                                      vram_hot_ptrs_256[e].gu_qs != nullptr);
-                if (!in_vram && host_raw_slots_256[e] != nullptr) {
-                    seen_cold[e] = 1U;
-                    cold_eids.push_back(e);
+            if (e < kNumExperts) {
+                if (h_expert_counts_out_256 != nullptr) {
+                    ++h_expert_counts_out_256[e];
+                }
+                if (!seen_cold[e]) {
+                    const bool in_vram = (vram_hot_ptrs_256 != nullptr &&
+                                          vram_hot_ptrs_256[e].gu_qs != nullptr);
+                    if (!in_vram && host_raw_slots_256[e] != nullptr) {
+                        seen_cold[e] = 1U;
+                        cold_eids.push_back(e);
+                    }
                 }
             }
         }
@@ -2867,7 +2951,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                 hipMemcpyHostToDevice, stream_compute));
             XCAL_HIP_RETURN_IF_ERR(moe_grouped_iu8_on_ptrs_gpu(
                 ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
-                d_moe_out_f32, /*zero_output_first=*/(!zeroed), -1, q8_scale_mode, stream_compute));
+                d_moe_out_f32, /*zero_output_first=*/(!zeroed), -1, q8_scale_mode, stream_compute,
+                std::min<uint32_t>(kMaxExpertsPerPingPongBuf, n_cold - b * kMaxExpertsPerPingPongBuf), /*accumulate_only=*/true));
             XCAL_HIP_RETURN_IF_ERR(streamer->mark_consumed_on_compute(slot, stream_compute));
             zeroed = true;
         }
@@ -2876,6 +2961,13 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
                 d_moe_out_f32, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float),
                 stream_compute));
+        } else {
+            XCAL_HIP_RETURN_IF_ERR(moe_i64_finalize_gpu(
+                ws.d_moe_acc_i64, n_tokens, d_moe_out_f32, /*add_to_existing=*/false, stream_compute));
+        }
+        if (n_batches > 0U) {
+            // Ensure hipMemcpyAsync from stack-local stage_ptrs completed before returning
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream_compute));
         }
 
         if (d_ffn_out_f32 != nullptr) {

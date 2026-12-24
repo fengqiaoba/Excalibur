@@ -103,10 +103,14 @@ int main(int argc, char** argv) {
                 cfg.config_file_path.empty() ? "<defaults/cli>" : cfg.config_file_path.c_str());
     std::fflush(stdout);
 
-    // 1. Initialize 40-layer Trunk Engine with headroom for lean MtpDrafter
-    if (cfg.enable_mtp && cfg.mtp.max_draft_steps > 0U &&
-        cfg.engine.extra_vram_reserve_bytes < 64ULL * 1024ULL * 1024ULL) {
-        cfg.engine.extra_vram_reserve_bytes = 64ULL * 1024ULL * 1024ULL;
+    // 1. Initialize 40-layer Trunk Engine with headroom for MtpDrafter + blk.40 GPU BF16 slots
+    if (cfg.enable_mtp && cfg.mtp.max_draft_steps > 0U) {
+        const std::size_t mtp_reserve =
+            64ULL * 1024ULL * 1024ULL +
+            static_cast<std::size_t>(cfg.mtp.num_gpu_expert_slots) * xcal::kMtpExpertBf16StrideBytes;
+        if (cfg.engine.extra_vram_reserve_bytes < mtp_reserve) {
+            cfg.engine.extra_vram_reserve_bytes = mtp_reserve;
+        }
     }
     xcal::Engine engine;
     if (!engine.init(cfg.engine, &err)) {

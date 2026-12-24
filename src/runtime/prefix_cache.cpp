@@ -966,7 +966,8 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                                      hipStream_t stream,
                                      std::string* nvme_path_out,
                                      std::string* err_out,
-                                     const float* opt_last_h_nextn) {
+                                     const float* opt_last_h_nextn,
+                                     const uint32_t* opt_expert_counts) {
     if (!sm.is_initialized() || sm.seq_len() == 0 ||
         sm.token_history().size() != sm.seq_len()) {
         return set_err(err_out, "StateManager uninitialized or empty seq_len for checkpoint");
@@ -1063,6 +1064,9 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     if (opt_last_h_nextn != nullptr) {
         c.last_h_nextn.assign(opt_last_h_nextn, opt_last_h_nextn + kHcTotalWidth);
     }
+    if (opt_expert_counts != nullptr) {
+        c.expert_counts.assign(opt_expert_counts, opt_expert_counts + (kNumBackboneLayers * kNumExperts));
+    }
 
     const bool want_nvme =
         persist_to_nvme ||
@@ -1077,6 +1081,30 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
             sm, nvme_path_out, false, stream, nullptr, err_out, opt_last_h_nextn);
     }
     return true;
+}
+
+void PrefixCache::update_ram_expert_counts(std::span<const int32_t> prefix_tokens,
+                                           const uint32_t* counts_40x256,
+                                           const uint32_t* mtp_counts_256) noexcept {
+    if (counts_40x256 == nullptr || prefix_tokens.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!initialized_) return;
+    const std::size_t n = prefix_tokens.size();
+    PrefixCheckpoint* best = nullptr;
+    for (auto& s : ram_slots_) {
+        if (s.seq_len > 0U && s.seq_len <= n && s.tokens.size() == s.seq_len &&
+            std::memcmp(s.tokens.data(), prefix_tokens.data(), s.seq_len * sizeof(int32_t)) == 0) {
+            if (best == nullptr || s.seq_len > best->seq_len) {
+                best = &s;
+            }
+        }
+    }
+    if (best != nullptr) {
+        best->expert_counts.assign(counts_40x256, counts_40x256 + (kNumBackboneLayers * kNumExperts));
+        if (mtp_counts_256 != nullptr) {
+            best->mtp_expert_counts.assign(mtp_counts_256, mtp_counts_256 + kNumExperts);
+        }
+    }
 }
 
 PrefixMatchResult PrefixCache::match_longest_prefix(std::span<const int32_t> query_tokens,
@@ -1281,6 +1309,8 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
         stats_out->bandwidth_gbps = (ms > 0.0) ? (static_cast<double>(bytes) / (ms * 1e6)) : 0.0;
         stats_out->source_path = "ram_slot_" + std::to_string(slot_idx);
         stats_out->last_h_nextn = c.last_h_nextn;
+        stats_out->expert_counts = c.expert_counts;
+        stats_out->mtp_expert_counts = c.mtp_expert_counts;
     }
     return true;
 }

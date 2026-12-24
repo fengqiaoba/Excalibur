@@ -87,6 +87,7 @@ struct PrefillPipelineConfig {
     uint32_t streamer_vram_bufs = 3;                  // 3 x 60 experts = 574 MiB VRAM ring -> 2x fewer MoE launches + 100% overlap!
     uint32_t streamer_experts_per_vbuf = 60;          // 60 x 3.19 MiB = 191.25 MiB per buffer
     bool use_direct_hugetlb_dma = true;               // Direct coalesced ROCm 10.2 Hugetlb DMA (~24-27.6 GB/s, 0 pinned ring!)
+    bool defer_streamer_vram_bind = false;            // Alias PrefillMoeStreamer onto ExpertCache tail slots
     // Optional caller-owned bounded pinned DMA ring shared across Engine / ExpertCache /
     // PrefillMoeStreamer / PrefixCache (0 B extra GTT!). Either pass `external_streamer_pinned_arena`
     // (must have >= streamer_ring_slots * kTrunkExpertStrideBytes capacity) or raw base+bytes.
@@ -229,7 +230,8 @@ struct PrefillScratchLayout {
                align_up(pairs * sizeof(float), 128) +
                align_up(tiles * sizeof(MoeWorkTile), 128) +
                128U +
-               3U * align_up(kNumExperts * sizeof(uint32_t), 128);
+               3U * align_up(kNumExperts * sizeof(uint32_t), 128) +
+               align_up(static_cast<std::size_t>(max_macro) * kHiddenDim * sizeof(int64_t), 128);
     }
 
     static constexpr std::size_t overlay_bytes(uint32_t max_chunk,
@@ -334,7 +336,9 @@ public:
                 ? cfg.streamer_experts_per_vbuf
                 : kMaxExpertsPerPingPongBuf;
         const std::size_t moe_pingpong =
-            static_cast<std::size_t>(n_vbufs) * exp_per_b * kTrunkExpertStrideBytes;
+            cfg.defer_streamer_vram_bind
+                ? 0ULL
+                : (static_cast<std::size_t>(n_vbufs) * exp_per_b * kTrunkExpertStrideBytes);
         const uint32_t eff_macro =
             (cfg.max_macro_tokens > cfg.max_chunk_tokens) ? cfg.max_macro_tokens : cfg.max_chunk_tokens;
         return align_up(PrefillScratchLayout::required_vram_bytes(
@@ -371,6 +375,9 @@ public:
     bool has_last_expert_counts() const noexcept { return has_last_expert_counts_; }
     const uint32_t* last_expert_counts() const noexcept { return last_expert_counts_.data(); }
     PrefillMoeStreamer& moe_streamer() noexcept { return moe_streamer_; }
+    bool bind_external_streamer_vram(uint8_t* base, std::size_t bytes) noexcept {
+        return moe_streamer_.bind_external_vram_bufs(base, bytes);
+    }
 
     // Runs exactly 1 chunk [pos_start, pos_start + n_tokens) with n_tokens <= cfg.max_chunk_tokens.
     // `views` is non-const because `views.ple_state.prev_tok_minus{2,1}` is advanced in place.

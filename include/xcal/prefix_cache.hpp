@@ -84,6 +84,8 @@ struct HydrationStats {
     double bandwidth_gbps = 0.0;
     std::string source_path;
     std::vector<float> last_h_nextn;  // Optional [8192] h_nextn of token seq_len-1 for MTP continuation
+    std::vector<uint32_t> expert_counts;      // Optional [40*256] session hot-expert counts (40 KiB RAM-only)
+    std::vector<uint32_t> mtp_expert_counts;  // Optional [256] blk.40 hot-expert counts (1 KiB RAM-only)
 };
 
 struct PrefixMatchResult {
@@ -135,6 +137,8 @@ struct PrefixCheckpoint {
     std::vector<fp16_t> host_kv_k;        // [num_qsa, seq_len, 512] (optional Tier-512K)
     std::vector<fp16_t> host_kv_v;        // [num_qsa, seq_len, 512] (optional Tier-512K)
     std::vector<float> last_h_nextn;      // [8192] trunk h_nextn of token (seq_len - 1) (32 KiB)
+    std::vector<uint32_t> expert_counts;      // [40*256] session hot-expert counts (40 KiB RAM-only)
+    std::vector<uint32_t> mtp_expert_counts;  // [256] blk.40 hot-expert counts (1 KiB RAM-only)
 
     std::size_t memory_bytes() const noexcept;
     StateSnapshot to_state_snapshot() const;
@@ -171,7 +175,12 @@ public:
                             hipStream_t stream = nullptr,
                             std::string* nvme_path_out = nullptr,
                             std::string* err_out = nullptr,
-                            const float* opt_last_h_nextn = nullptr);
+                            const float* opt_last_h_nextn = nullptr,
+                            const uint32_t* opt_expert_counts = nullptr);
+
+    void update_ram_expert_counts(std::span<const int32_t> prefix_tokens,
+                                  const uint32_t* counts_40x256,
+                                  const uint32_t* mtp_counts_256 = nullptr) noexcept;
 
     // Inserts an already-built `PrefixCheckpoint` (or `StateSnapshot`) into the 8-slot RAM LRU.
     bool insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out = nullptr);

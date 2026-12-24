@@ -88,6 +88,7 @@ struct PrefillPipelineConfig {
     uint32_t streamer_experts_per_vbuf = 60;          // 60 x 3.19 MiB = 191.25 MiB per buffer
     bool use_direct_hugetlb_dma = true;               // Direct coalesced ROCm 10.2 Hugetlb DMA (~24-27.6 GB/s, 0 pinned ring!)
     bool defer_streamer_vram_bind = false;            // Alias PrefillMoeStreamer onto ExpertCache tail slots
+    bool defer_scratch_vram_bind = false;             // Alias PrefillScratchLayout onto ExpertCache tail slots (8K macro @ 0 VRAM!)
     // Optional caller-owned bounded pinned DMA ring shared across Engine / ExpertCache /
     // PrefillMoeStreamer / PrefixCache (0 B extra GTT!). Either pass `external_streamer_pinned_arena`
     // (must have >= streamer_ring_slots * kTrunkExpertStrideBytes capacity) or raw base+bytes.
@@ -209,6 +210,7 @@ struct PrefillScratchLayout {
     float* d_topk_w_macro = nullptr;          // [max_macro, 8] F32
     DeviceExpertPtrs* d_hot_layer_ptrs = nullptr;   // [40 * 256] pre-uploaded VRAM hot table
     DeviceExpertPtrs* d_cold_batch_ptrs = nullptr;  // [kMaxTotalColdBatches * 256] pre-uploaded cold tables
+    uint32_t* d_all_expert_counts = nullptr;        // [40 * 256] zero-sync D2D expert counts
 
     HcMixWorkspaceGpu hc_ws{};
     PlePrefillWorkspaceGpu ple_ws{};
@@ -230,8 +232,7 @@ struct PrefillScratchLayout {
                align_up(pairs * sizeof(float), 128) +
                align_up(tiles * sizeof(MoeWorkTile), 128) +
                128U +
-               3U * align_up(kNumExperts * sizeof(uint32_t), 128) +
-               align_up(static_cast<std::size_t>(max_macro) * kHiddenDim * sizeof(int64_t), 128);
+               3U * align_up(kNumExperts * sizeof(uint32_t), 128);
     }
 
     static constexpr std::size_t overlay_bytes(uint32_t max_chunk,
@@ -267,7 +268,9 @@ struct PrefillScratchLayout {
                align_up(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts *
                             sizeof(DeviceExpertPtrs), 128) +                  // d_hot_layer_ptrs
                align_up(static_cast<std::size_t>(kMaxTotalColdBatches) * kNumExperts *
-                            sizeof(DeviceExpertPtrs), 128);                   // d_cold_batch_ptrs
+                            sizeof(DeviceExpertPtrs), 128) +                  // d_cold_batch_ptrs
+               align_up(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts *
+                            sizeof(uint32_t), 128);                           // d_all_expert_counts
     }
 
     static constexpr std::size_t required_vram_bytes(uint32_t max_chunk,
@@ -341,9 +344,13 @@ public:
                 : (static_cast<std::size_t>(n_vbufs) * exp_per_b * kTrunkExpertStrideBytes);
         const uint32_t eff_macro =
             (cfg.max_macro_tokens > cfg.max_chunk_tokens) ? cfg.max_macro_tokens : cfg.max_chunk_tokens;
-        return align_up(PrefillScratchLayout::required_vram_bytes(
-                            cfg.max_chunk_tokens, cfg.max_ctx, eff_macro),
-                        128) +
+        const std::size_t scratch_b =
+            cfg.defer_scratch_vram_bind
+                ? 0ULL
+                : align_up(PrefillScratchLayout::required_vram_bytes(
+                               cfg.max_chunk_tokens, cfg.max_ctx, eff_macro),
+                           128);
+        return scratch_b +
                align_up(bf16_scratch, 128) +
                align_up(moe_pingpong, 128) +
                1024ULL * 1024ULL;  // 1 MiB alignment slack
@@ -375,8 +382,22 @@ public:
     bool has_last_expert_counts() const noexcept { return has_last_expert_counts_; }
     const uint32_t* last_expert_counts() const noexcept { return last_expert_counts_.data(); }
     PrefillMoeStreamer& moe_streamer() noexcept { return moe_streamer_; }
-    bool bind_external_streamer_vram(uint8_t* base, std::size_t bytes) noexcept {
-        return moe_streamer_.bind_external_vram_bufs(base, bytes);
+    bool bind_external_streamer_vram(uint8_t* base, std::size_t bytes,
+                                     uint32_t opt_experts_per_vbuf = 0U) noexcept {
+        return moe_streamer_.bind_external_vram_bufs(base, bytes, opt_experts_per_vbuf);
+    }
+    bool bind_external_scratch_vram(void* base, std::size_t bytes,
+                                    uint32_t opt_eff_macro = 0U) noexcept {
+        const uint32_t default_macro =
+            (cfg_.max_macro_tokens > cfg_.max_chunk_tokens) ? cfg_.max_macro_tokens : cfg_.max_chunk_tokens;
+        const uint32_t eff_macro =
+            (opt_eff_macro >= cfg_.max_chunk_tokens) ? opt_eff_macro : default_macro;
+        return scratch_.bind_vram(base, bytes, cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro);
+    }
+    void bind_external_cold_kv_slab(void* base, std::size_t bytes, CpuThreadPool* cpu_pool) noexcept {
+        cold_kv_ctx_.d_ext_cold_slab = base;
+        cold_kv_ctx_.ext_cold_slab_bytes = bytes;
+        cold_kv_ctx_.cpu_pool = cpu_pool;
     }
 
     // Runs exactly 1 chunk [pos_start, pos_start + n_tokens) with n_tokens <= cfg.max_chunk_tokens.
@@ -429,6 +450,7 @@ private:
     PrefillScratchLayout scratch_{};
     PrefillBf16Context bf16_ctx_{};
     PrefillMoeStreamer moe_streamer_{};
+    QsaColdKvContext cold_kv_ctx_{};
 
     // Pageable host IO staging buffers (used when `cfg_.use_pinned_io_staging == false`, 0 B GTT).
     std::vector<float> h_tok_embd_buf_;

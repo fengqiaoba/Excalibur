@@ -334,11 +334,8 @@ bool StateManager::reset(hipStream_t stream) noexcept {
             return false;
         }
     }
-    if (h_kv_k_ != nullptr && h_kv_v_ != nullptr) {
-        const std::size_t plane_bytes = budget_.host_kv_backing_bytes / 2ULL;
-        std::memset(h_kv_k_, 0, plane_bytes);
-        std::memset(h_kv_v_, 0, plane_bytes);
-    }
+    // Host KV backing (11 GiB for Tier-512K) is always written at [pos_start, pos_end) before read;
+    // avoid single-thread 11 GiB memset (~1,100 ms) on every cold session reset.
 
     seq_len_ = 0;
     mtp_kv_len_ = 0;

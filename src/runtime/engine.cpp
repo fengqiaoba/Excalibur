@@ -2919,6 +2919,14 @@ struct Engine::Impl {
     uint32_t host_kv_synced_len_ = 0;
     uint32_t streamer_alias_slots_ = 0;
     uint32_t streamer_alias_start_slot_ = 0;
+    uint32_t prefill_alias_start_slot_ = 0;
+    uint32_t prefill_cold_alias_start_slot_ = 0;
+    void* d_decode_cold_kv_slab_ = nullptr;
+    std::size_t decode_cold_kv_slab_bytes_ = 0;
+    bool in_prefill_session_ = false;
+    uint32_t active_evict_start_slot_ = 0xffffffffU;
+    bool prefill_session_has_counts_ = false;
+    std::array<uint32_t, kNumBackboneLayers * kNumExperts> prefill_session_expert_counts_{};
 
     uint8_t* d_dense_base_ = nullptr;
 
@@ -3919,9 +3927,11 @@ struct Engine::Impl {
                 static_cast<std::size_t>(kGdnConvHistoryRingSlots) * kGdnConvChannels * sizeof(float);
             constexpr std::size_t kPleConv16Bytes =
                 static_cast<std::size_t>(kPleConvHistoryRingSlots) * kHcTotalWidth * sizeof(float);
+            const std::size_t dec_cold_bytes =
+                (state_mgr_.host_kv_k_by_slot(0) != nullptr) ? (32ULL * 1024ULL * 1024ULL) : 0ULL;
             const std::size_t pf_state_bytes =
                 kNumGdnLayers * (align_up(kOneSsmBytes, 128U) + align_up(kGdnConv6Bytes, 128U)) +
-                align_up(kPleConv16Bytes, 128U) + 4096U;
+                align_up(kPleConv16Bytes, 128U) + align_up(dec_cold_bytes, 256U) + 4096U;
             if (!prefill_state_vram_.init(pf_state_bytes, VramAllocMode::kDeviceFast,
                                           cfg.vram_safety_margin_bytes)) {
                 release();
@@ -3943,20 +3953,29 @@ struct Engine::Impl {
                 release();
                 return set_err(err_out, "Failed to suballoc M6.2 PLE prefill state bridge");
             }
+            if (dec_cold_bytes > 0ULL) {
+                d_decode_cold_kv_slab_ = prefill_state_vram_.suballoc(dec_cold_bytes, 256U);
+                decode_cold_kv_slab_bytes_ = (d_decode_cold_kv_slab_ != nullptr) ? dec_cold_bytes : 0ULL;
+            }
 
             PrefillPipelineConfig pf_cfg{};
+            const uint32_t default_chunk =
+                (state_mgr_.max_seq_len() >= 32768U && std::getenv("XCAL_CHUNK_1024") == nullptr)
+                    ? 2048U : kPrefillChunkTokens;
             pf_cfg.max_chunk_tokens =
-                (cfg.prefill_chunk_tokens > 0U) ? cfg.prefill_chunk_tokens : kPrefillChunkTokens;
+                (cfg.prefill_chunk_tokens > 0U && cfg.prefill_chunk_tokens != kPrefillChunkTokens)
+                    ? cfg.prefill_chunk_tokens : default_chunk;
             pf_cfg.max_ctx = state_mgr_.max_seq_len();
             pf_cfg.streamer_vram_bufs = 3U;
-            pf_cfg.streamer_experts_per_vbuf = 62U;
+            pf_cfg.streamer_experts_per_vbuf = 68U;
             pf_cfg.use_direct_hugetlb_dma = true;
             pf_cfg.external_io_bounce_base =
                 static_cast<uint8_t*>(shared_dma_ring_.host_base());
             pf_cfg.external_io_bounce_bytes = 4ULL * 1024 * 1024;
-            pf_cfg.max_macro_tokens = std::min<uint32_t>(4096U, state_mgr_.max_seq_len());
+            pf_cfg.max_macro_tokens = std::min<uint32_t>(32768U, state_mgr_.max_seq_len());
             pf_cfg.use_pinned_io_staging = false;  // 0.00 MiB IO GTT (bounces via shared_dma_ring_)
             pf_cfg.defer_streamer_vram_bind = true;  // Alias 593 MiB ping-pong onto ExpertCache tail!
+            pf_cfg.defer_scratch_vram_bind = true;   // Alias 8K macro scratch onto ExpertCache tail (+87 Decode slots!)
             pf_cfg.enable_phase_timing = cfg.prefill_enable_phase_timing;
             pf_cfg.run_bf16_bakeoff_on_init = cfg.prefill_run_bf16_bakeoff;
             pf_cfg.vram_safety_margin_bytes = cfg.vram_safety_margin_bytes;
@@ -4003,14 +4022,8 @@ struct Engine::Impl {
             }
         }
         {
-            void* d_slab = prefill_pipeline_.is_initialized()
-                               ? static_cast<void*>(prefill_pipeline_.scratch().qsa_ws.d_idx_scores)
-                               : nullptr;
-            const std::size_t slab_b =
-                prefill_pipeline_.is_initialized()
-                    ? (static_cast<std::size_t>(prefill_pipeline_.scratch().qsa_ws.idx_score_tile_q) *
-                       prefill_pipeline_.scratch().qsa_ws.max_pools_padded * sizeof(float))
-                    : 0ULL;
+            void* d_slab = d_decode_cold_kv_slab_;
+            const std::size_t slab_b = decode_cold_kv_slab_bytes_;
             for (uint32_t q = 0; q < num_qsa_all; ++q) {
                 auto& ekv = qsa_kv_views_[q];
                 ekv.h_k_host_kv = state_mgr_.host_kv_k_by_slot(q);
@@ -4072,22 +4085,64 @@ struct Engine::Impl {
         }
 
         if (prefill_pipeline_.is_initialized() &&
-            prefill_pipeline_.config().defer_streamer_vram_bind) {
-            const uint32_t need_slots = prefill_pipeline_.moe_streamer().total_vram_expert_slots();
-            if (expert_cache_.total_slots() <= need_slots + 32U) {
-                release();
-                return set_err(err_out, "ExpertCache too small to alias PrefillMoeStreamer VRAM");
+            (prefill_pipeline_.config().defer_streamer_vram_bind ||
+             prefill_pipeline_.config().defer_scratch_vram_bind)) {
+            const uint32_t total_ec = expert_cache_.total_slots();
+            uint32_t cursor_slot = total_ec;
+            if (prefill_pipeline_.config().defer_streamer_vram_bind) {
+                const uint32_t need_st = prefill_pipeline_.moe_streamer().total_vram_expert_slots();
+                if (cursor_slot <= need_st + 32U) {
+                    release();
+                    return set_err(err_out, "ExpertCache too small to alias PrefillMoeStreamer VRAM");
+                }
+                cursor_slot -= need_st;
+                auto* st_base = static_cast<uint8_t*>(
+                    expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor_slot)));
+                if (!prefill_pipeline_.bind_external_streamer_vram(
+                        st_base, static_cast<std::size_t>(need_st) * kTrunkExpertStrideBytes)) {
+                    release();
+                    return set_err(err_out, "Failed to bind aliased PrefillMoeStreamer VRAM onto ExpertCache");
+                }
             }
-            streamer_alias_slots_ = need_slots;
-            streamer_alias_start_slot_ = expert_cache_.total_slots() - need_slots;
-            auto* alias_base = static_cast<uint8_t*>(
-                expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(streamer_alias_start_slot_)));
-            const std::size_t alias_bytes =
-                static_cast<std::size_t>(need_slots) * kTrunkExpertStrideBytes;
-            if (!prefill_pipeline_.bind_external_streamer_vram(alias_base, alias_bytes)) {
-                release();
-                return set_err(err_out, "Failed to bind aliased PrefillMoeStreamer VRAM onto ExpertCache");
+            if (prefill_pipeline_.config().defer_scratch_vram_bind) {
+                const auto& pfc = prefill_pipeline_.config();
+                const uint32_t eff_m = (pfc.max_macro_tokens > pfc.max_chunk_tokens)
+                                           ? pfc.max_macro_tokens : pfc.max_chunk_tokens;
+                const std::size_t sc_need_b =
+                    PrefillScratchLayout::required_vram_bytes(pfc.max_chunk_tokens, pfc.max_ctx, eff_m);
+                const uint32_t need_sc = static_cast<uint32_t>(
+                    (sc_need_b + kTrunkExpertStrideBytes - 1ULL) / kTrunkExpertStrideBytes);
+                if (cursor_slot <= need_sc + 64U) {
+                    release();
+                    return set_err(err_out, "ExpertCache too small to alias PrefillScratchLayout VRAM");
+                }
+                cursor_slot -= need_sc;
+                auto* sc_base = static_cast<uint8_t*>(
+                    expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor_slot)));
+                if (!prefill_pipeline_.bind_external_scratch_vram(
+                        sc_base, static_cast<std::size_t>(need_sc) * kTrunkExpertStrideBytes)) {
+                    release();
+                    return set_err(err_out, "Failed to bind aliased PrefillScratchLayout VRAM onto ExpertCache");
+                }
             }
+            prefill_alias_start_slot_ = cursor_slot;
+            streamer_alias_slots_ = total_ec - cursor_slot;
+            streamer_alias_start_slot_ = cursor_slot;
+
+            // Optional 536 MiB (168 slots = 68,608 cold KV blocks = 307K ctx in 1 pass!) >32K cold-KV slab
+            prefill_cold_alias_start_slot_ = cursor_slot;
+            if (state_mgr_.host_kv_k_by_slot(0) != nullptr && cursor_slot > 512U) {
+                const uint32_t cold_slots = std::min<uint32_t>(168U, cursor_slot - 512U);
+                if (cold_slots >= 32U) {
+                    prefill_cold_alias_start_slot_ = cursor_slot - cold_slots;
+                    auto* cold_base = static_cast<uint8_t*>(
+                        expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(prefill_cold_alias_start_slot_)));
+                    prefill_pipeline_.bind_external_cold_kv_slab(
+                        cold_base, static_cast<std::size_t>(cold_slots) * kTrunkExpertStrideBytes, &cpu_pool_);
+                }
+            }
+        } else if (prefill_pipeline_.is_initialized()) {
+            prefill_pipeline_.bind_external_cold_kv_slab(nullptr, 0ULL, &cpu_pool_);
         }
 
         h_slot_gate_up_views_.resize(expert_cache_.total_slots());
@@ -5177,6 +5232,99 @@ bool Engine::reload_static_expert_cache(std::string* err_out) {
     return impl_->reload_static_cache(err_out);
 }
 
+void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcept {
+    if (!impl_->initialized_ || impl_->in_prefill_session_) {
+        return;
+    }
+    impl_->in_prefill_session_ = true;
+    impl_->prefill_session_has_counts_ = false;
+    impl_->prefill_session_expert_counts_.fill(0U);
+    impl_->active_evict_start_slot_ = 0xffffffffU;
+    if (impl_->streamer_alias_slots_ > 0U &&
+        impl_->prefill_pipeline_.config().defer_streamer_vram_bind &&
+        impl_->prefill_pipeline_.config().defer_scratch_vram_bind) {
+        const auto& pfc = impl_->prefill_pipeline_.config();
+        const uint32_t total_ec = impl_->expert_cache_.total_slots();
+        const uint32_t eff_span = (span_len > 0U) ? span_len : pfc.max_macro_tokens;
+        uint32_t eff_macro = pfc.max_chunk_tokens;
+        if (eff_span > pfc.max_chunk_tokens) {
+            if (eff_span <= 4096U) eff_macro = 4096U;
+            else if (eff_span <= 12288U) eff_macro = 12288U;
+            else if (eff_span <= 24576U) eff_macro = 24576U;
+            else eff_macro = pfc.max_macro_tokens;
+            eff_macro = std::min<uint32_t>(eff_macro, pfc.max_macro_tokens);
+        }
+        const uint32_t epv = (eff_span <= 256U) ? 12U : ((eff_span <= pfc.max_chunk_tokens) ? 24U : pfc.streamer_experts_per_vbuf);
+        const uint32_t n_vbufs = impl_->prefill_pipeline_.moe_streamer().num_vram_bufs();
+        const uint32_t need_st = n_vbufs * epv;
+        const std::size_t sc_need_b =
+            PrefillScratchLayout::required_vram_bytes(pfc.max_chunk_tokens, pfc.max_ctx, eff_macro);
+        const uint32_t need_sc = static_cast<uint32_t>(
+            (sc_need_b + kTrunkExpertStrideBytes - 1ULL) / kTrunkExpertStrideBytes);
+        uint32_t cursor = total_ec;
+        if (cursor > need_st + need_sc + 64U) {
+            cursor -= need_st;
+            auto* st_base = static_cast<uint8_t*>(
+                impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
+            (void)impl_->prefill_pipeline_.bind_external_streamer_vram(
+                st_base, static_cast<std::size_t>(need_st) * kTrunkExpertStrideBytes, epv);
+
+            cursor -= need_sc;
+            auto* sc_base = static_cast<uint8_t*>(
+                impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
+            (void)impl_->prefill_pipeline_.bind_external_scratch_vram(
+                sc_base, static_cast<std::size_t>(need_sc) * kTrunkExpertStrideBytes, eff_macro);
+
+            if (need_cold_kv && impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr && cursor > 512U) {
+                const uint32_t want_cold = (eff_span <= 256U) ? 16U : ((eff_span <= pfc.max_chunk_tokens) ? 24U : 168U);
+                const uint32_t cold_slots = std::min<uint32_t>(want_cold, cursor - 512U);
+                if (cold_slots >= 16U) {
+                    cursor -= cold_slots;
+                    auto* cold_base = static_cast<uint8_t*>(
+                        impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
+                    impl_->prefill_pipeline_.bind_external_cold_kv_slab(
+                        cold_base, static_cast<std::size_t>(cold_slots) * kTrunkExpertStrideBytes,
+                        &impl_->cpu_pool_);
+                }
+            }
+            (void)impl_->expert_cache_.evict_slots_at_or_above(cursor);
+            impl_->active_evict_start_slot_ = cursor;
+        } else {
+            const uint32_t target = need_cold_kv
+                                        ? impl_->prefill_cold_alias_start_slot_
+                                        : impl_->prefill_alias_start_slot_;
+            (void)impl_->expert_cache_.evict_slots_at_or_above(target);
+            impl_->active_evict_start_slot_ = target;
+        }
+    } else if (impl_->streamer_alias_slots_ > 0U) {
+        const uint32_t target = need_cold_kv
+                                    ? impl_->prefill_cold_alias_start_slot_
+                                    : impl_->prefill_alias_start_slot_;
+        (void)impl_->expert_cache_.evict_slots_at_or_above(target);
+        impl_->active_evict_start_slot_ = target;
+    }
+}
+
+void Engine::end_prefill_session(bool adapt_experts) noexcept {
+    if (!impl_->initialized_ || !impl_->in_prefill_session_) {
+        return;
+    }
+    impl_->in_prefill_session_ = false;
+    if (adapt_experts && impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
+        impl_->prefill_session_has_counts_) {
+        (void)impl_->expert_cache_.adapt_from_counts(
+            impl_->prefill_session_expert_counts_.data(),
+            &impl_->pack_,
+            impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
+            64U);
+    } else if (impl_->active_evict_start_slot_ != 0xffffffffU) {
+        (void)impl_->expert_cache_.refill_evicted_tail_slots(
+            &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
+    }
+    impl_->active_evict_start_slot_ = 0xffffffffU;
+    impl_->prefill_session_has_counts_ = false;
+}
+
 bool Engine::prefill_tokens(const int32_t* tokens,
                             uint32_t n_tokens,
                             DecodeOutputs* last_token_out,
@@ -5190,7 +5338,8 @@ bool Engine::prefill_tokens(const int32_t* tokens,
     }
 
     // M6.2 Fast Chunked Prefill Path (chunk = 1024, WY Chunk-64 GDN + Wave32 FA-2 QSA + iu8 WMMA MoE)
-    if (impl_->prefill_pipeline_.is_initialized() && n_tokens >= 64U) {
+    if (impl_->prefill_pipeline_.is_initialized() &&
+        (n_tokens >= 64U || (impl_->state_mgr_.seq_len() > 0U && n_tokens >= 32U))) {
         const uint32_t pos_start = impl_->state_mgr_.seq_len();
         if (pos_start + n_tokens > impl_->state_mgr_.max_seq_len()) {
             return set_err(err_out, "prefill_tokens: sequence exceeds configured max_seq_len");
@@ -5263,8 +5412,24 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         req.d_last_logits_out = (last_token_out != nullptr) ? impl_->d_logits_ : nullptr;
         req.h_last_logits_out = (last_token_out != nullptr) ? last_token_out->h_logits : nullptr;
 
-        if (impl_->streamer_alias_slots_ > 0U) {
-            (void)impl_->expert_cache_.evict_slots_at_or_above(impl_->streamer_alias_start_slot_);
+        const bool has_host_kv_pf =
+            (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
+             impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
+        const uint32_t win_pf = impl_->state_mgr_.vram_kv_window();
+        const bool need_cold_slab = has_host_kv_pf && ((pos_start + n_tokens) > win_pf);
+        if (need_cold_slab && impl_->host_kv_synced_len_ < pos_start) {
+            const uint32_t from_p = impl_->host_kv_synced_len_;
+            const uint32_t span_p = pos_start - from_p;
+            for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
+                if (qsa_mirror_host_kv_range_gpu(impl_->prefill_views_.qsa_kv[q], from_p, span_p, stream) != hipSuccess) {
+                    return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
+                }
+            }
+            impl_->host_kv_synced_len_ = pos_start;
+        }
+        const bool own_temp_session = !impl_->in_prefill_session_;
+        if (own_temp_session && impl_->streamer_alias_slots_ > 0U) {
+            begin_prefill_session(need_cold_slab, n_tokens);
         }
         PrefillResult pf_res{};
         const bool pf_ok = impl_->prefill_pipeline_.prefill_sequence(impl_->prefill_views_,
@@ -5280,14 +5445,15 @@ bool Engine::prefill_tokens(const int32_t* tokens,
             (void)hipStreamSynchronize(impl_->prefill_pipeline_.moe_streamer().sdma_stream());
         }
         if (!pf_ok) {
-            if (impl_->streamer_alias_slots_ > 0U) {
-                (void)impl_->expert_cache_.refill_evicted_tail_slots(
-                    &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
+            if (own_temp_session && impl_->in_prefill_session_) {
+                end_prefill_session(/*adapt_experts=*/false);
             }
             return false;
         }
         impl_->last_prefill_timing_ = pf_res.timings;
-        impl_->host_kv_synced_len_ = pos_start + n_tokens;
+        if (!has_host_kv_pf || (pos_start + n_tokens) > win_pf) {
+            impl_->host_kv_synced_len_ = pos_start + n_tokens;
+        }
         {
             const auto& sc = impl_->prefill_pipeline_.scratch();
             const bool used_macro =
@@ -5297,16 +5463,29 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                 (used_macro && n_tokens <= sc.max_macro_tokens) ? sc.d_res_hc_macro
                 : ((n_tokens <= sc.max_chunk_tokens) ? sc.d_res_hc : nullptr);
         }
-        if (impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
-            impl_->prefill_pipeline_.has_last_expert_counts()) {
+        if (impl_->in_prefill_session_) {
+            if (impl_->prefill_pipeline_.has_last_expert_counts()) {
+                const uint32_t* cnt = impl_->prefill_pipeline_.last_expert_counts();
+                for (std::size_t i = 0; i < impl_->prefill_session_expert_counts_.size(); ++i) {
+                    impl_->prefill_session_expert_counts_[i] += cnt[i];
+                }
+                impl_->prefill_session_has_counts_ = true;
+            }
+            if (own_temp_session) {
+                end_prefill_session(/*adapt_experts=*/true);
+            }
+        } else if (impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
+                   impl_->prefill_pipeline_.has_last_expert_counts()) {
             (void)impl_->expert_cache_.adapt_from_counts(
                 impl_->prefill_pipeline_.last_expert_counts(),
                 &impl_->pack_,
                 impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
                 400U);
+            impl_->active_evict_start_slot_ = 0xffffffffU;
         } else if (impl_->streamer_alias_slots_ > 0U) {
             (void)impl_->expert_cache_.refill_evicted_tail_slots(
                 &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
+            impl_->active_evict_start_slot_ = 0xffffffffU;
         }
 
         // Sync Prefill conv rings -> Engine decode conv banks (bank 0, slots 0..3 / 0..4)
@@ -5405,9 +5584,14 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                    : ((n_tokens < 512U) ? PrefillGemmMode::kLlamaBf16HpaGt32
                                         : PrefillGemmMode::kLlamaDenseF16));
 
+    const bool use_zs = (impl_->active_mode_ != SchedMode::kSync) && !impl_->in_prefill_session_;
+    const bool has_host_kv = (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
+                              impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
+    const uint32_t kv_cap = impl_->state_mgr_.vram_kv_window();
     uint32_t t0 = 0U;
     while (t0 < n_tokens) {
-        uint32_t kt = std::min<uint32_t>(kMaxVerifyTokens, n_tokens - t0);
+        const uint32_t max_kt = (use_zs && n_tokens <= 8U) ? 4U : kMaxVerifyTokens;
+        uint32_t kt = std::min<uint32_t>(max_kt, n_tokens - t0);
         const uint32_t cur_pos = impl_->state_mgr_.seq_len();
         if (cur_pos < kQsaShortDenseMaxTokens && (cur_pos + kt) > kQsaShortDenseMaxTokens) {
             kt = kQsaShortDenseMaxTokens - cur_pos;
@@ -5416,10 +5600,70 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         const bool need_head = is_last_chunk && (last_token_out != nullptr);
         DecodeOutputs* chunk_out = is_last_chunk ? last_token_out : nullptr;
 
-        if (!impl_->forward_step_sync(
-                tokens + t0, kt, need_head, /*head_last_token_only=*/true,
-                /*defer_gdn_commit=*/false, trunk_prec, chunk_out, err_out, pmode)) {
-            return false;
+        if (use_zs) {
+            const bool need_cold_kv = has_host_kv && ((cur_pos + kt) > kv_cap);
+            const bool hit_full_graph =
+                !need_cold_kv && (kt <= 4U) &&
+                (pmode == PrefillGemmMode::kDecodeExactFp32) &&
+                (trunk_prec == HcPrecisionMode::kAutoLlamaCpp);
+            if (hit_full_graph) {
+                if (!impl_->forward_step_zerosync(
+                        tokens + t0, kt, impl_->active_mode_, /*compute_lm_head=*/true,
+                        /*head_last_token_only=*/false, /*defer_gdn_commit=*/false,
+                        trunk_prec, /*allow_lfu_update=*/false, nullptr, err_out, pmode, false)) {
+                    return false;
+                }
+                if (chunk_out != nullptr) {
+                    const uint32_t last_i = kt - 1U;
+                    chunk_out->d_h_nextn =
+                        impl_->d_res_ping_[0] + static_cast<std::size_t>(last_i) * kHcTotalWidth;
+                    chunk_out->d_result_norm =
+                        impl_->d_result_norm_ + static_cast<std::size_t>(last_i) * kHiddenDim;
+                    chunk_out->d_logits =
+                        impl_->d_logits_ + static_cast<std::size_t>(last_i) * kVocabSize;
+                    chunk_out->d_greedy_tokens = impl_->d_pinned_greedy_toks_ + last_i;
+                    if (chunk_out->h_nextn != nullptr &&
+                        hipMemcpy(chunk_out->h_nextn, chunk_out->d_h_nextn,
+                                  kHcTotalWidth * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                        return set_err(err_out, "Failed copying last h_nextn from ZeroSync graph prefill");
+                    }
+                    if (chunk_out->h_result_norm != nullptr &&
+                        hipMemcpy(chunk_out->h_result_norm, chunk_out->d_result_norm,
+                                  kHiddenDim * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                        return set_err(err_out, "Failed copying last result_norm from ZeroSync graph prefill");
+                    }
+                    if (chunk_out->h_logits != nullptr &&
+                        hipMemcpy(chunk_out->h_logits, chunk_out->d_logits,
+                                  kVocabSize * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+                        return set_err(err_out, "Failed copying last logits from ZeroSync graph prefill");
+                    }
+                    if (chunk_out->h_greedy_tokens != nullptr) {
+                        chunk_out->h_greedy_tokens[0] = impl_->h_pinned_greedy_toks_[last_i];
+                    }
+                }
+            } else {
+                if (!impl_->forward_step_zerosync(
+                        tokens + t0, kt, impl_->active_mode_, need_head,
+                        /*head_last_token_only=*/true, /*defer_gdn_commit=*/false,
+                        trunk_prec, /*allow_lfu_update=*/false, chunk_out, err_out, pmode, need_cold_kv)) {
+                    return false;
+                }
+            }
+            if (has_host_kv && (cur_pos + kt) > kv_cap) {
+                for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
+                    if (mirror_qsa_kv_range_to_host(
+                            impl_->qsa_kv_views_[q], cur_pos, kt, impl_->stream_compute_) != hipSuccess) {
+                        return set_err(err_out, "Failed mirroring short-prefill KV to host");
+                    }
+                }
+                impl_->host_kv_synced_len_ = cur_pos + kt;
+            }
+        } else {
+            if (!impl_->forward_step_sync(
+                    tokens + t0, kt, need_head, /*head_last_token_only=*/true,
+                    /*defer_gdn_commit=*/false, trunk_prec, chunk_out, err_out, pmode)) {
+                return false;
+            }
         }
 
         if (h_all_nextn_out != nullptr) {
@@ -5959,17 +6203,11 @@ std::size_t Engine::shared_dma_ring_bytes() const noexcept {
 }
 
 void* Engine::decode_cold_kv_slab_dev() noexcept {
-    return impl_->prefill_pipeline_.is_initialized()
-               ? static_cast<void*>(impl_->prefill_pipeline_.scratch().qsa_ws.d_idx_scores)
-               : nullptr;
+    return impl_->d_decode_cold_kv_slab_;
 }
 
 std::size_t Engine::decode_cold_kv_slab_bytes() const noexcept {
-    return impl_->prefill_pipeline_.is_initialized()
-               ? (static_cast<std::size_t>(
-                      impl_->prefill_pipeline_.scratch().qsa_ws.idx_score_tile_q) *
-                  impl_->prefill_pipeline_.scratch().qsa_ws.max_pools_padded * sizeof(float))
-               : 0ULL;
+    return impl_->decode_cold_kv_slab_bytes_;
 }
 
 PrefillBf16Context& Engine::prefill_bf16_ctx() noexcept {
@@ -5982,7 +6220,7 @@ const PrefillScratchLayout& Engine::prefill_scratch() const noexcept {
 
 uint32_t Engine::prefill_max_macro_tokens() const noexcept {
     return impl_->prefill_pipeline_.is_initialized()
-               ? impl_->prefill_pipeline_.scratch().max_macro_tokens
+               ? impl_->prefill_pipeline_.config().max_macro_tokens
                : 0U;
 }
 

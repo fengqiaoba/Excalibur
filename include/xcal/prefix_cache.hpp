@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <thread>
 #include <span>
 #include <string>
 #include <string_view>
@@ -252,6 +253,7 @@ private:
     void enforce_ram_budget_locked(std::size_t incoming_bytes);
     void enforce_nvme_budget_locked();
     uint64_t resolve_fingerprint_locked(const StateManagerConfig& sm_cfg) const noexcept;
+    void wait_bg_kv_locked() const noexcept;
 
     mutable std::mutex mu_;
     PrefixCacheConfig cfg_{};
@@ -270,6 +272,7 @@ private:
     bool dma_external_ = false;
     bool dma_ready_ = false;
 
+    mutable std::thread bg_kv_thread_;
     mutable PrefixCacheStats stats_{};
 };
 

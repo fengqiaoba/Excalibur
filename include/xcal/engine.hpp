@@ -168,6 +168,12 @@ public:
     //   and `kAutoLlamaCpp` on the cropped final token (`T_out = 1`) to match `llama.cpp` ubatch!
     // - Skips the 510 MiB `[248320, 2048]` LM head on all non-final chunks for 3-4x faster prefill.
     // - Optionally writes all `[n_tokens, 8192]` pre-output-HC `h_nextn` states to `h_all_nextn_out`.
+    // Optional multi-chunk prefill session bracket: evicts aliased tail slots ONCE at
+    // start (including 536 MiB >32K cold-KV slab when needed), accumulates expert counts
+    // across all 8K macro chunks, and refills/adapts ExpertCache ONCE at end!
+    void begin_prefill_session(bool need_cold_kv = false, uint32_t span_len = 0U) noexcept;
+    void end_prefill_session(bool adapt_experts = true) noexcept;
+
     bool prefill_tokens(const int32_t* tokens,
                         uint32_t n_tokens,
                         DecodeOutputs* last_token_out = nullptr,

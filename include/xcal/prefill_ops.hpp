@@ -247,7 +247,6 @@ struct PrefillMoeWorkspace {
     float* d_shexp_gu = nullptr;           // [max_tok, 1024]
     float* d_shexp_h = nullptr;            // [max_tok, 512]
     float* d_shexp_out = nullptr;          // [max_tok, 2048]
-    int64_t* d_moe_acc_i64 = nullptr;      // [max_tok, 2048] deterministic Q39.24 fixed-point MoE accumulator
     uint32_t max_tokens = 0;
     uint32_t max_work_tiles = 0;
 
@@ -270,8 +269,7 @@ struct PrefillMoeWorkspace {
                align_up(kNumExperts * sizeof(DeviceExpertPtrs), 128) +
                align_up(t * (2U * kSharedExpertFfnDim) * sizeof(float), 128) +
                align_up(t * kSharedExpertFfnDim * sizeof(float), 128) +
-               align_up(t * kHiddenDim * sizeof(float), 128) +
-               align_up(t * kHiddenDim * sizeof(int64_t), 128);
+               align_up(t * kHiddenDim * sizeof(float), 128);
     }
 
     bool bind(void* dev_buf, std::size_t buf_bytes, uint32_t max_tok = kPrefillChunkTokens) noexcept;
@@ -300,7 +298,7 @@ public:
               bool direct_hugetlb_dma = false,
               uint32_t experts_per_vbuf = kMaxExpertsPerPingPongBuf,
               bool defer_vram_alloc = false);
-    bool bind_external_vram_bufs(uint8_t* base, std::size_t bytes) noexcept;
+    bool bind_external_vram_bufs(uint8_t* base, std::size_t bytes, uint32_t opt_experts_per_vbuf = 0U) noexcept;
     uint32_t total_vram_expert_slots() const noexcept { return num_vram_bufs_ * experts_per_vbuf_; }
     void release() noexcept;
     bool is_initialized() const noexcept { return stream_sdma_ != nullptr; }

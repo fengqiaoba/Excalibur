@@ -306,6 +306,19 @@ void sha256_transform(uint32_t state[8], const uint8_t block[64]) noexcept {
     state[7] += h;
 }
 
+uint64_t compute_ram_meta_crc(const PrefixCheckpoint& c) noexcept {
+    uint64_t crc = 0;
+    crc = crc64_ecma(&c.seq_len, sizeof(c.seq_len), crc);
+    crc = crc64_ecma(&c.mtp_kv_len, sizeof(c.mtp_kv_len), crc);
+    crc = crc64_ecma(&c.num_qsa_layers, sizeof(c.num_qsa_layers), crc);
+    crc = crc64_ecma(&c.gdn_conv_channels, sizeof(c.gdn_conv_channels), crc);
+    crc = crc64_ecma(&c.ple_conv_channels, sizeof(c.ple_conv_channels), crc);
+    if (!c.tokens.empty()) {
+        crc = crc64_ecma(c.tokens.data(), c.tokens.size() * sizeof(int32_t), crc);
+    }
+    return crc;
+}
+
 uint64_t compute_checkpoint_crc(const PrefixCheckpoint& c) noexcept {
     uint64_t crc = 0;
     crc = crc64_ecma(&c.seq_len, sizeof(c.seq_len), crc);
@@ -593,6 +606,7 @@ bool PrefixCache::init(const PrefixCacheConfig& cfg, std::string* err_out) {
 
 void PrefixCache::release() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
     for (hipEvent_t& ev : dma_events_) {
         if (ev != nullptr) {
             (void)hipEventDestroy(ev);
@@ -617,6 +631,7 @@ void PrefixCache::release() noexcept {
 
 void PrefixCache::clear_ram() noexcept {
     std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
     ram_slots_.clear();
     ram_used_bytes_ = 0;
 }
@@ -791,7 +806,14 @@ bool PrefixCache::download_vram_via_dma_ring_locked(void* h_dst,
     return true;
 }
 
+void PrefixCache::wait_bg_kv_locked() const noexcept {
+    if (bg_kv_thread_.joinable()) {
+        bg_kv_thread_.join();
+    }
+}
+
 void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes) {
+    wait_bg_kv_locked();
     if (cfg_.max_ram_slots == 0U) {
         ram_slots_.clear();
         ram_used_bytes_ = 0;
@@ -921,6 +943,7 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
 
 bool PrefixCache::insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out) {
     std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
     if (!initialized_) {
         return set_err(err_out, "PrefixCache not initialized");
     }
@@ -928,7 +951,7 @@ bool PrefixCache::insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out)
         return set_err(err_out, "Invalid PrefixCheckpoint token length");
     }
     ckpt.prefix_sha256 = compute_tokens_sha256(ckpt.tokens);
-    ckpt.payload_crc64 = compute_checkpoint_crc(ckpt);
+    ckpt.payload_crc64 = compute_ram_meta_crc(ckpt);
     ckpt.lru_tick = ++tick_counter_;
 
     if (cfg_.max_ram_slots == 0U) {
@@ -976,6 +999,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     PrefixCheckpoint c{};
     {
         std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
         if (!initialized_) {
             return set_err(err_out, "PrefixCache not initialized");
         }
@@ -991,33 +1015,139 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     c.tokens = sm.token_history();
     c.mtp_pending = sm.mtp_refresh_queue();
 
-    c.gdn_s.resize(kNumGdnLayers * kGdnMatrixElemsPerLayer);
+    auto resize_thp = [](auto& vec, std::size_t n) {
+        vec.reserve(n);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        const std::size_t bytes = n * sizeof(typename std::decay_t<decltype(vec)>::value_type);
+        if (bytes >= (4ULL * 1024ULL * 1024ULL) && vec.data() != nullptr) {
+            (void)::madvise(vec.data(), bytes, MADV_HUGEPAGE);
+        }
+#endif
+        vec.resize(n);
+    };
+    const uint32_t active_kv = std::min(c.seq_len, c.vram_kv_window);
+    const uint32_t active_pool = sm.pooled_indexer_blocks();
+    const std::size_t kv_total_el =
+        static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth;
+    const std::size_t pool_total_el =
+        static_cast<std::size_t>(c.num_qsa_layers) * active_pool * kIndexerDim;
+
+    const bool want_nvme_early =
+        persist_to_nvme ||
+        (!cfg_.nvme_hydration_dir.empty() && cfg_.auto_persist_long_checkpoints &&
+         c.seq_len >= cfg_.auto_persist_min_tokens);
+    bool defer_ram_kv = (!want_nvme_early && active_kv > 0U && active_kv == c.vram_kv_window &&
+                         c.seq_len > c.vram_kv_window && !cfg_.store_host_kv_in_ram &&
+                         read_only_host_kv_k(sm, 0, 0) != nullptr &&
+                         read_only_host_kv_v(sm, 0, 0) != nullptr);
+    if (defer_ram_kv) {
+        for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+            if (read_only_host_kv_k(sm, q, 0) == nullptr ||
+                read_only_host_kv_v(sm, q, 0) == nullptr ||
+                (q >= kNumBackboneQsaLayers && c.mtp_kv_len != c.seq_len)) {
+                defer_ram_kv = false;
+                break;
+            }
+        }
+    }
+
+    // Overlap parallel THP allocation/zero-fault of QSA vectors with GDN/PLE DMA export!
+    std::thread th_k, th_v, th_p;
+    if (!defer_ram_kv) {
+        if (kv_total_el >= (4ULL * 1024ULL * 1024ULL)) {
+            th_k = std::thread([&]() { resize_thp(c.qsa_vram_k, kv_total_el); });
+            th_v = std::thread([&]() { resize_thp(c.qsa_vram_v, kv_total_el); });
+        } else {
+            resize_thp(c.qsa_vram_k, kv_total_el);
+            resize_thp(c.qsa_vram_v, kv_total_el);
+        }
+    }
+    if (pool_total_el >= (2ULL * 1024ULL * 1024ULL)) {
+        th_p = std::thread([&]() { resize_thp(c.qsa_idx_pool, pool_total_el); });
+    } else {
+        resize_thp(c.qsa_idx_pool, pool_total_el);
+    }
+
+    resize_thp(c.gdn_s, kNumGdnLayers * kGdnMatrixElemsPerLayer);
     c.gdn_conv_ring.resize(static_cast<std::size_t>(kNumGdnLayers) * kConvHistoryRingSlots *
                            c.gdn_conv_channels);
     c.ple_conv_ring.resize(static_cast<std::size_t>(kConvHistoryRingSlots) * c.ple_conv_channels);
-
-    const uint32_t active_kv = std::min(c.seq_len, c.vram_kv_window);
-    const uint32_t active_pool = sm.pooled_indexer_blocks();
-    c.qsa_vram_k.resize(static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth);
-    c.qsa_vram_v.resize(static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth);
-    c.qsa_idx_pool.resize(static_cast<std::size_t>(c.num_qsa_layers) * active_pool * kIndexerDim);
     c.qsa_idx_tail.resize(
         static_cast<std::size_t>(c.num_qsa_layers) * kIndexerTailSlots * kIndexerDim);
 
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!download_vram_via_dma_ring_locked(c.gdn_s.data(), sm.gdn_state_s_by_slot(0),
-                                               c.gdn_s.size() * sizeof(float), stream) ||
-            !download_vram_via_dma_ring_locked(c.gdn_conv_ring.data(), sm.gdn_conv_ring_by_slot(0, 0),
-                                               c.gdn_conv_ring.size() * sizeof(float), stream) ||
-            !download_vram_via_dma_ring_locked(c.ple_conv_ring.data(), sm.ple_conv_ring(0),
-                                               c.ple_conv_ring.size() * sizeof(float), stream) ||
-            !download_vram_via_dma_ring_locked(c.qsa_idx_tail.data(), sm.qsa_indexer_tail_by_slot(0, 0),
-                                               c.qsa_idx_tail.size() * sizeof(fp16_t), stream)) {
+        const bool gdn_ok =
+            download_vram_via_dma_ring_locked(c.gdn_s.data(), sm.gdn_state_s_by_slot(0),
+                                              c.gdn_s.size() * sizeof(float), stream) &&
+            download_vram_via_dma_ring_locked(c.gdn_conv_ring.data(), sm.gdn_conv_ring_by_slot(0, 0),
+                                              c.gdn_conv_ring.size() * sizeof(float), stream) &&
+            download_vram_via_dma_ring_locked(c.ple_conv_ring.data(), sm.ple_conv_ring(0),
+                                              c.ple_conv_ring.size() * sizeof(float), stream) &&
+            download_vram_via_dma_ring_locked(c.qsa_idx_tail.data(), sm.qsa_indexer_tail_by_slot(0, 0),
+                                              c.qsa_idx_tail.size() * sizeof(fp16_t), stream);
+        if (th_k.joinable()) th_k.join();
+        if (th_v.joinable()) th_v.join();
+        if (th_p.joinable()) th_p.join();
+        if (!gdn_ok) {
             return set_err(err_out, "DMA ring export failed for GDN/PLE/tail state");
         }
-        for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-            if (active_kv > 0U) {
+        bool can_ram_kv = (active_kv > 0U && active_kv == c.vram_kv_window &&
+                           c.seq_len > c.vram_kv_window &&
+                           read_only_host_kv_k(sm, 0, 0) != nullptr &&
+                           read_only_host_kv_v(sm, 0, 0) != nullptr);
+        if (defer_ram_kv) {
+            can_ram_kv = false;
+        } else if (can_ram_kv) {
+            for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+                if (read_only_host_kv_k(sm, q, 0) == nullptr ||
+                    read_only_host_kv_v(sm, q, 0) == nullptr ||
+                    (q >= kNumBackboneQsaLayers && c.mtp_kv_len != c.seq_len)) {
+                    can_ram_kv = false;
+                    break;
+                }
+            }
+        }
+        if (defer_ram_kv) {
+            // Populated asynchronously from immutable host_kv during Decode!
+        } else if (can_ram_kv) {
+            const uint32_t W = c.vram_kv_window;
+            const uint32_t win_start = c.seq_len - W;
+            const uint32_t r0 = win_start % W;
+            const uint32_t tail_n = W - r0;
+            const std::size_t layer_el = static_cast<std::size_t>(W) * kAttnKVWidth;
+            auto copy_plane = [&](bool is_k, uint32_t q_beg, uint32_t q_end) {
+                fp16_t* dst_all = is_k ? c.qsa_vram_k.data() : c.qsa_vram_v.data();
+                for (uint32_t q = q_beg; q < q_end; ++q) {
+                    const fp16_t* src = is_k ? read_only_host_kv_k(sm, q, 0) : read_only_host_kv_v(sm, q, 0);
+                    fp16_t* dst = dst_all + static_cast<std::size_t>(q) * layer_el;
+                    std::memcpy(dst + static_cast<std::size_t>(r0) * kAttnKVWidth,
+                                src + static_cast<std::size_t>(win_start) * kAttnKVWidth,
+                                static_cast<std::size_t>(tail_n) * kAttnKVWidth * sizeof(fp16_t));
+                    if (r0 > 0U) {
+                        std::memcpy(dst,
+                                    src + static_cast<std::size_t>(win_start + tail_n) * kAttnKVWidth,
+                                    static_cast<std::size_t>(r0) * kAttnKVWidth * sizeof(fp16_t));
+                    }
+                }
+            };
+            const uint32_t mid_q = c.num_qsa_layers / 2U;
+            std::thread tk0(copy_plane, true, 0U, mid_q);
+            std::thread tk1(copy_plane, true, mid_q, c.num_qsa_layers);
+            std::thread tv0(copy_plane, false, 0U, mid_q);
+            copy_plane(false, mid_q, c.num_qsa_layers);
+            tk0.join(); tk1.join(); tv0.join();
+        } else if (active_kv > 0U && active_kv == c.vram_kv_window) {
+            const std::size_t total_kv_bytes =
+                static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth * sizeof(fp16_t);
+            if (!download_vram_via_dma_ring_locked(c.qsa_vram_k.data(), sm.qsa_vram_k_by_slot(0, 0),
+                                                   total_kv_bytes, stream) ||
+                !download_vram_via_dma_ring_locked(c.qsa_vram_v.data(), sm.qsa_vram_v_by_slot(0, 0),
+                                                   total_kv_bytes, stream)) {
+                return set_err(err_out, "DMA ring export failed for bulk QSA VRAM KV");
+            }
+        } else if (active_kv > 0U) {
+            for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
                 const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
                 if (!download_vram_via_dma_ring_locked(c.qsa_vram_k.data() + q * kv_elems,
                                                        sm.qsa_vram_k_by_slot(q, 0),
@@ -1028,7 +1158,9 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                     return set_err(err_out, "DMA ring export failed for QSA VRAM KV");
                 }
             }
-            if (active_pool > 0U) {
+        }
+        if (active_pool > 0U) {
+            for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
                 const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
                 if (!download_vram_via_dma_ring_locked(c.qsa_idx_pool.data() + q * p_elems,
                                                        sm.qsa_indexer_pool_by_slot(q, 0),
@@ -1073,8 +1205,76 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         (!cfg_.nvme_hydration_dir.empty() && cfg_.auto_persist_long_checkpoints &&
          c.seq_len >= cfg_.auto_persist_min_tokens);
 
+    const uint32_t cap_seq_len = c.seq_len;
+    const uint32_t cap_W = c.vram_kv_window;
+    const uint32_t cap_nq = c.num_qsa_layers;
     if (!insert_checkpoint(std::move(c), err_out)) {
         return false;
+    }
+    if (defer_ram_kv) {
+        std::lock_guard<std::mutex> lk(mu_);
+        wait_bg_kv_locked();
+        const std::size_t extra_kv_bytes = 2ULL * kv_total_el * sizeof(fp16_t);
+        PrefixCheckpoint* slot_ptr = nullptr;
+        for (auto it = ram_slots_.rbegin(); it != ram_slots_.rend(); ++it) {
+            if (it->seq_len == cap_seq_len && it->qsa_vram_k.empty()) {
+                slot_ptr = &(*it);
+                break;
+            }
+        }
+        if (slot_ptr != nullptr) {
+            ram_used_bytes_ += extra_kv_bytes;
+            const uint32_t win_start = cap_seq_len - cap_W;
+            const uint32_t r0 = win_start % cap_W;
+            const uint32_t tail_n = cap_W - r0;
+            std::vector<const fp16_t*> src_k(cap_nq), src_v(cap_nq);
+            for (uint32_t q = 0; q < cap_nq; ++q) {
+                src_k[q] = read_only_host_kv_k(sm, q, 0);
+                src_v[q] = read_only_host_kv_v(sm, q, 0);
+            }
+            bg_kv_thread_ = std::thread(
+                [slot_ptr, kv_total_el, cap_W, win_start, r0, tail_n, cap_nq,
+                 sk = std::move(src_k), sv = std::move(src_v)]() {
+                    auto alloc_thp = [](std::vector<fp16_t>& vec, std::size_t n) {
+                        vec.reserve(n);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+                        const std::size_t b = n * sizeof(fp16_t);
+                        if (b >= (4ULL * 1024ULL * 1024ULL) && vec.data() != nullptr) {
+                            (void)::madvise(vec.data(), b, MADV_HUGEPAGE);
+                        }
+#endif
+                        vec.resize(n);
+                    };
+                    const std::size_t layer_el = static_cast<std::size_t>(cap_W) * kAttnKVWidth;
+                    std::thread tk([&]() {
+                        alloc_thp(slot_ptr->qsa_vram_k, kv_total_el);
+                        for (uint32_t q = 0; q < cap_nq; ++q) {
+                            fp16_t* dst = slot_ptr->qsa_vram_k.data() + static_cast<std::size_t>(q) * layer_el;
+                            std::memcpy(dst + static_cast<std::size_t>(r0) * kAttnKVWidth,
+                                        sk[q] + static_cast<std::size_t>(win_start) * kAttnKVWidth,
+                                        static_cast<std::size_t>(tail_n) * kAttnKVWidth * sizeof(fp16_t));
+                            if (r0 > 0U) {
+                                std::memcpy(dst,
+                                            sk[q] + static_cast<std::size_t>(win_start + tail_n) * kAttnKVWidth,
+                                            static_cast<std::size_t>(r0) * kAttnKVWidth * sizeof(fp16_t));
+                            }
+                        }
+                    });
+                    alloc_thp(slot_ptr->qsa_vram_v, kv_total_el);
+                    for (uint32_t q = 0; q < cap_nq; ++q) {
+                        fp16_t* dst = slot_ptr->qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_el;
+                        std::memcpy(dst + static_cast<std::size_t>(r0) * kAttnKVWidth,
+                                    sv[q] + static_cast<std::size_t>(win_start) * kAttnKVWidth,
+                                    static_cast<std::size_t>(tail_n) * kAttnKVWidth * sizeof(fp16_t));
+                        if (r0 > 0U) {
+                            std::memcpy(dst,
+                                        sv[q] + static_cast<std::size_t>(win_start + tail_n) * kAttnKVWidth,
+                                        static_cast<std::size_t>(r0) * kAttnKVWidth * sizeof(fp16_t));
+                        }
+                    }
+                    tk.join();
+                });
+        }
     }
     if (want_nvme) {
         return persist_session_to_nvme(
@@ -1088,6 +1288,7 @@ void PrefixCache::update_ram_expert_counts(std::span<const int32_t> prefix_token
                                            const uint32_t* mtp_counts_256) noexcept {
     if (counts_40x256 == nullptr || prefix_tokens.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
     if (!initialized_) return;
     const std::size_t n = prefix_tokens.size();
     PrefixCheckpoint* best = nullptr;
@@ -1111,6 +1312,7 @@ PrefixMatchResult PrefixCache::match_longest_prefix(std::span<const int32_t> que
                                                     uint32_t min_tail_tokens_to_eval,
                                                     uint64_t expected_fingerprint) const {
     std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
     PrefixMatchResult best{};
     if (!initialized_ || query_tokens.size() <= min_tail_tokens_to_eval) {
         return best;
@@ -1175,6 +1377,7 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
     const uint64_t t0 = monotonic_raw_ns();
 
     std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
     if (!initialized_ || slot_idx >= ram_slots_.size()) {
         return set_err(err_out, "RAM slot index out of range");
     }
@@ -1184,21 +1387,23 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
         c.ple_conv_channels != sm->config().ple_conv_channels) {
         return set_err(err_out, "PrefixCheckpoint incompatible with target StateManager");
     }
-    if (compute_checkpoint_crc(c) != c.payload_crc64) {
+    if (compute_ram_meta_crc(c) != c.payload_crc64) {
         return set_err(err_out, "PrefixCheckpoint RAM CRC64 mismatch");
     }
-    const bool live_host_kv_matches =
-        (!c.has_host_kv && c.seq_len > sm->vram_kv_window() &&
-         sm->host_kv_k_by_slot(0, 0) != nullptr &&
-         sm->seq_len() >= c.seq_len &&
+    const bool live_prefix_matches =
+        (sm->seq_len() >= c.seq_len &&
          sm->token_history().size() >= c.seq_len &&
          std::memcmp(sm->token_history().data(), c.tokens.data(), c.seq_len * sizeof(int32_t)) == 0);
+    const bool live_host_kv_matches =
+        (!c.has_host_kv && c.seq_len > sm->vram_kv_window() &&
+         sm->host_kv_k_by_slot(0, 0) != nullptr && live_prefix_matches);
     if (c.seq_len > sm->vram_kv_window() &&
         (sm->host_kv_k_by_slot(0, 0) == nullptr || (!c.has_host_kv && !live_host_kv_matches))) {
         return set_err(err_out, "Checkpoint > vram_kv_window requires Tier-512K host KV backing");
     }
 
     const uint32_t old_seq_len = sm->seq_len();
+    const uint32_t old_mtp_kv_len = sm->mtp_kv_len();
     (void)sm->rollback_to(0, /*clean_rejected_vram_tail=*/false, stream);
     sm->clear_gdn_replay_pending();
     sm->set_mtp_kv_len(0);
@@ -1215,41 +1420,100 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
         return set_err(err_out, "Failed uploading GDN/PLE/tail from RAM checkpoint");
     }
 
-    const uint32_t active_kv = std::min(c.seq_len, sm->vram_kv_window());
+    const uint32_t win = sm->vram_kv_window();
+    const uint32_t active_kv = std::min(c.seq_len, win);
     const uint32_t active_pool = c.seq_len / kIndexerPoolStride;
     const uint32_t max_pool = (sm->max_seq_len() + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+    const uint32_t old_pool =
+        std::min<uint32_t>(max_pool, (old_seq_len + kIndexerPoolStride) / kIndexerPoolStride);
+    const bool mtp_live_intact = (c.num_qsa_layers <= kNumBackboneQsaLayers) ||
+                                 (old_mtp_kv_len >= c.mtp_kv_len && c.mtp_kv_len == c.seq_len);
+    const bool can_reuse_linear_vram =
+        live_prefix_matches && mtp_live_intact && (old_seq_len <= win) && (c.seq_len <= win);
+    const uint32_t ring_overwritten = (old_seq_len > c.seq_len) ? (old_seq_len - c.seq_len) : 0U;
+    const bool can_reuse_ring_vram =
+        live_prefix_matches && mtp_live_intact && (c.seq_len > win) && (ring_overwritten < win);
 
-    for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-        if (active_kv > 0U) {
-            const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
-            if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(q, 0),
-                                                 c.qsa_vram_k.data() + q * kv_elems,
-                                                 kv_elems * sizeof(fp16_t), stream) ||
-                !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(q, 0),
-                                                 c.qsa_vram_v.data() + q * kv_elems,
-                                                 kv_elems * sizeof(fp16_t), stream)) {
-                return set_err(err_out, "Failed uploading QSA VRAM KV from RAM checkpoint");
+    if (can_reuse_linear_vram) {
+        for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+            if (old_seq_len > active_kv) {
+                const std::size_t rem_bytes =
+                    static_cast<std::size_t>(old_seq_len - active_kv) * kAttnKVWidth * sizeof(fp16_t);
+                (void)hipMemsetAsync(sm->qsa_vram_k_by_slot(q, active_kv), 0, rem_bytes, stream);
+                (void)hipMemsetAsync(sm->qsa_vram_v_by_slot(q, active_kv), 0, rem_bytes, stream);
             }
-        }
-        if (old_seq_len > 0U && active_kv < sm->vram_kv_window()) {
-            const std::size_t rem_bytes =
-                static_cast<std::size_t>(sm->vram_kv_window() - active_kv) * kAttnKVWidth *
-                sizeof(fp16_t);
-            (void)hipMemsetAsync(sm->qsa_vram_k_by_slot(q, active_kv), 0, rem_bytes, stream);
-            (void)hipMemsetAsync(sm->qsa_vram_v_by_slot(q, active_kv), 0, rem_bytes, stream);
-        }
-        if (active_pool > 0U) {
-            const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
-            if (!upload_vram_via_dma_ring_locked(sm->qsa_indexer_pool_by_slot(q, 0),
-                                                 c.qsa_idx_pool.data() + q * p_elems,
-                                                 p_elems * sizeof(fp16_t), stream)) {
-                return set_err(err_out, "Failed uploading QSA pooled indexer from RAM checkpoint");
-            }
-        }
-        if (old_seq_len > 0U && active_pool < max_pool) {
-            const uint32_t old_pool =
-                std::min<uint32_t>(max_pool, (old_seq_len + kIndexerPoolStride) / kIndexerPoolStride);
             if (old_pool > active_pool) {
+                const std::size_t rem_p_bytes =
+                    static_cast<std::size_t>(old_pool - active_pool) * kIndexerDim * sizeof(fp16_t);
+                (void)hipMemsetAsync(sm->qsa_indexer_pool_by_slot(q, active_pool), 0, rem_p_bytes, stream);
+            }
+        }
+    } else if (can_reuse_ring_vram) {
+        const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+        for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+            uint32_t done_ov = 0U;
+            while (done_ov < ring_overwritten) {
+                const uint32_t slot = (c.seq_len + done_ov) % win;
+                const uint32_t span = std::min<uint32_t>(ring_overwritten - done_ov, win - slot);
+                const std::size_t off_el = static_cast<std::size_t>(slot) * kAttnKVWidth;
+                const std::size_t bytes = static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+                if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(q, slot),
+                                                     c.qsa_vram_k.data() + q * kv_elems + off_el,
+                                                     bytes, stream) ||
+                    !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(q, slot),
+                                                     c.qsa_vram_v.data() + q * kv_elems + off_el,
+                                                     bytes, stream)) {
+                    return set_err(err_out, "Failed restoring wrapped ring KV slots from RAM checkpoint");
+                }
+                done_ov += span;
+            }
+            if (old_pool > active_pool) {
+                const std::size_t rem_p_bytes =
+                    static_cast<std::size_t>(old_pool - active_pool) * kIndexerDim * sizeof(fp16_t);
+                (void)hipMemsetAsync(sm->qsa_indexer_pool_by_slot(q, active_pool), 0, rem_p_bytes, stream);
+            }
+        }
+    } else {
+        if (active_kv > 0U && active_kv == win) {
+            const std::size_t total_kv_bytes =
+                static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth * sizeof(fp16_t);
+            if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(0, 0),
+                                                 c.qsa_vram_k.data(),
+                                                 total_kv_bytes, stream) ||
+                !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(0, 0),
+                                                 c.qsa_vram_v.data(),
+                                                 total_kv_bytes, stream)) {
+                return set_err(err_out, "Failed bulk uploading QSA VRAM KV from RAM checkpoint");
+            }
+        } else if (active_kv > 0U) {
+            for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+                const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+                if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(q, 0),
+                                                     c.qsa_vram_k.data() + q * kv_elems,
+                                                     kv_elems * sizeof(fp16_t), stream) ||
+                    !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(q, 0),
+                                                     c.qsa_vram_v.data() + q * kv_elems,
+                                                     kv_elems * sizeof(fp16_t), stream)) {
+                    return set_err(err_out, "Failed uploading QSA VRAM KV from RAM checkpoint");
+                }
+            }
+        }
+        for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+            if (old_seq_len > 0U && active_kv < win) {
+                const std::size_t rem_bytes =
+                    static_cast<std::size_t>(win - active_kv) * kAttnKVWidth * sizeof(fp16_t);
+                (void)hipMemsetAsync(sm->qsa_vram_k_by_slot(q, active_kv), 0, rem_bytes, stream);
+                (void)hipMemsetAsync(sm->qsa_vram_v_by_slot(q, active_kv), 0, rem_bytes, stream);
+            }
+            if (active_pool > 0U) {
+                const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
+                if (!upload_vram_via_dma_ring_locked(sm->qsa_indexer_pool_by_slot(q, 0),
+                                                     c.qsa_idx_pool.data() + q * p_elems,
+                                                     p_elems * sizeof(fp16_t), stream)) {
+                    return set_err(err_out, "Failed uploading QSA pooled indexer from RAM checkpoint");
+                }
+            }
+            if (old_seq_len > 0U && old_pool > active_pool) {
                 (void)hipMemsetAsync(sm->qsa_indexer_pool_by_slot(q, active_pool),
                                      0,
                                      static_cast<std::size_t>(old_pool - active_pool) * kIndexerDim *
@@ -1417,6 +1681,7 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
     uint64_t fp = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
         if (!initialized_ || cfg_.nvme_hydration_dir.empty()) {
             return set_err(err_out, "NVMe hydration directory not configured");
         }

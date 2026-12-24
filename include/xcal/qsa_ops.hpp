@@ -229,6 +229,11 @@ hipError_t qsa_populate_kv_from_mixed_gpu(const float* d_cur_mixed,
                                           hipStream_t stream = nullptr) noexcept;
 
 // Fast store-only KV + Indexer cache append from pre-projected [n_tokens, 512/512/128] buffers.
+hipError_t mirror_qsa_kv_range_to_host(const QsaKvCacheView& kv,
+                                       uint32_t start_pos,
+                                       uint32_t n_tokens,
+                                       hipStream_t stream) noexcept;
+
 hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
                                        const float* d_v_raw,
                                        const float* d_idx_k_raw_f32,
@@ -237,7 +242,8 @@ hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
                                        const QsaAttnWeightsGpu& weights,
                                        QsaKvCacheView& kv_cache,
                                        float eps = kRmsNormEps,
-                                       hipStream_t stream = nullptr) noexcept;
+                                       hipStream_t stream = nullptr,
+                                       bool mirror_host_kv = true) noexcept;
 
 // Rebuilds `num_pools` 4-token mean-pooled + RMSNorm + first-member IMRoPE indexer pools
 // [first_pool .. first_pool + num_pools - 1] from `kv_cache.d_idx_k_raw` into `kv_cache.d_idx_k_pool`.

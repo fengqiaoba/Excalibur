@@ -109,6 +109,7 @@ bool ExpertCache::init(const ExpertCacheConfig& cfg, std::string* err_out) {
         return set_err(err_out, "Failed to initialize empty expert_to_slot mappings");
     }
     batch_state_.store(0, std::memory_order_relaxed);
+    batch_commit_step_ = 0;
     pending_batch_ops_.clear();
     lfu_stop_ = false;
     lfu_worker_ = std::thread(&ExpertCache::lfu_worker_loop, this);
@@ -185,6 +186,7 @@ void ExpertCache::release() noexcept {
     max_active_slots_ = 0;
     active_count_ = 0;
     step_clock_ = 0;
+    batch_commit_step_ = 0;
     d_slots_base_ = nullptr;
     d_expert_to_slot_ = nullptr;
     h_rebar_expert_to_slot_ = nullptr;
@@ -604,51 +606,71 @@ bool ExpertCache::enqueue_async_swap(uint32_t layer,
     pending_.victim_layer = victim_layer;
     pending_.victim_expert = victim_expert_id;
     pending_.victim_slot = vic_slot;
+    pending_.commit_step = step_clock_ + 2ULL;
     ++stats_.async_swaps_enqueued;
     return true;
 }
 
 bool ExpertCache::poll_async_replacement() noexcept {
-    const int bst = batch_state_.load(std::memory_order_acquire);
-    if (bst == 1) {
-        return false;  // Background SDMA worker still running; 2 ns fast path, 0.00 ms stall!
-    }
-    if (bst == 3) {
-        for (const auto& op : pending_batch_ops_) {
-            if (op.dst_slot >= 0) spare_pool_.push_back(op.dst_slot);
+    int bst = batch_state_.load(std::memory_order_acquire);
+    if (bst != 0) {
+        // Deterministic enqueue_step + 2 double-buffered commit boundary:
+        // Never commit early even if lfu_worker_ finished ahead of schedule, eliminating
+        // any thread-timing race between lfu_worker_ (~3.8 ms) and MtpDrafter (~3.5 ms).
+        if (batch_commit_step_ > 0ULL && step_clock_ < batch_commit_step_) {
+            return false;
         }
-        pending_batch_ops_.clear();
-        batch_state_.store(0, std::memory_order_release);
-        return false;
-    }
-    if (bst == 2) {
-        for (const auto& op : pending_batch_ops_) {
-            h_expert_to_slot_[op.vl][op.ve] = -1;
-            if (layer_resident_counts_[op.vl] > 0U) {
-                --layer_resident_counts_[op.vl];
+        if (bst == 1) {
+            std::unique_lock<std::mutex> lk(lfu_mu_);
+            lfu_done_cv_.wait(lk, [&]() {
+                return batch_state_.load(std::memory_order_acquire) != 1;
+            });
+            bst = batch_state_.load(std::memory_order_acquire);
+        }
+        if (bst == 3) {
+            for (const auto& op : pending_batch_ops_) {
+                if (op.dst_slot >= 0) spare_pool_.push_back(op.dst_slot);
             }
-            slot_owners_[static_cast<std::size_t>(op.vic_slot)] =
-                SlotOwner{-1, -1, 0ULL, step_clock_};
-            spare_pool_.push_back(op.vic_slot);
+            pending_batch_ops_.clear();
+            batch_commit_step_ = 0;
+            batch_state_.store(0, std::memory_order_release);
+            return false;
+        }
+        if (bst == 2) {
+            for (const auto& op : pending_batch_ops_) {
+                h_expert_to_slot_[op.vl][op.ve] = -1;
+                if (layer_resident_counts_[op.vl] > 0U) {
+                    --layer_resident_counts_[op.vl];
+                }
+                slot_owners_[static_cast<std::size_t>(op.vic_slot)] =
+                    SlotOwner{-1, -1, 0ULL, step_clock_};
+                spare_pool_.push_back(op.vic_slot);
 
-            h_expert_to_slot_[op.nl][op.ne] = static_cast<int16_t>(op.dst_slot);
-            ++layer_resident_counts_[op.nl];
-            slot_owners_[static_cast<std::size_t>(op.dst_slot)] =
-                SlotOwner{static_cast<int16_t>(op.nl), static_cast<int16_t>(op.ne), step_clock_, 0ULL};
-            ++stats_.async_swaps_committed;
+                h_expert_to_slot_[op.nl][op.ne] = static_cast<int16_t>(op.dst_slot);
+                ++layer_resident_counts_[op.nl];
+                slot_owners_[static_cast<std::size_t>(op.dst_slot)] =
+                    SlotOwner{static_cast<int16_t>(op.nl), static_cast<int16_t>(op.ne), step_clock_, 0ULL};
+                ++stats_.async_swaps_committed;
+            }
+            const bool had_ops = !pending_batch_ops_.empty();
+            pending_batch_ops_.clear();
+            batch_commit_step_ = 0;
+            batch_state_.store(0, std::memory_order_release);
+            if (had_ops) {
+                mirror_all_maps_to_gpu();
+            }
+            return had_ops;
         }
-        const bool had_ops = !pending_batch_ops_.empty();
-        pending_batch_ops_.clear();
-        batch_state_.store(0, std::memory_order_release);
-        if (had_ops) {
-            mirror_all_maps_to_gpu();
-        }
-        return had_ops;
     }
     if (!pending_.active) {
         return false;
     }
-    const hipError_t st = hipEventQuery(ev_sdma_);
+    if (pending_.commit_step > 0ULL && step_clock_ < pending_.commit_step) {
+        return false;
+    }
+    const hipError_t st = (pending_.commit_step > 0ULL)
+                              ? hipEventSynchronize(ev_sdma_)
+                              : hipEventQuery(ev_sdma_);
     if (st == hipErrorNotReady) {
         return false;  // Non-blocking: keep old expert_to_slot mapping untouched!
     }
@@ -692,6 +714,7 @@ bool ExpertCache::poll_async_replacement() noexcept {
 }
 
 bool ExpertCache::flush_async_replacement() noexcept {
+    batch_commit_step_ = 0;
     if (batch_state_.load(std::memory_order_acquire) == 1) {
         std::unique_lock<std::mutex> lk(lfu_mu_);
         lfu_done_cv_.wait(lk, [&]() {
@@ -704,6 +727,7 @@ bool ExpertCache::flush_async_replacement() noexcept {
     if (!pending_.active) {
         return true;
     }
+    pending_.commit_step = 0;
     if (hipEventSynchronize(ev_sdma_) != hipSuccess) {
         return false;
     }
@@ -712,8 +736,8 @@ bool ExpertCache::flush_async_replacement() noexcept {
 
 bool ExpertCache::step_maintenance(const PackLoader* pack,
                                    const TrunkExpertArena* arena) noexcept {
-    (void)poll_async_replacement();
     ++step_clock_;
+    (void)poll_async_replacement();
 
     if (cfg_.lfu_check_window_steps == 0U ||
         (step_clock_ % cfg_.lfu_check_window_steps) != 0U) {
@@ -780,12 +804,18 @@ bool ExpertCache::step_maintenance(const PackLoader* pack,
         }
         const std::size_t k_lim = std::min<std::size_t>(max_this_batch, std::min(colds.size(), vics.size()));
         std::partial_sort(colds.begin(), colds.begin() + static_cast<std::ptrdiff_t>(k_lim), colds.end(),
-                          [](const Cand& a, const Cand& b) { return a.freq > b.freq; });
+                          [](const Cand& a, const Cand& b) {
+                              if (a.freq != b.freq) return a.freq > b.freq;
+                              return (a.l != b.l) ? (a.l < b.l) : (a.e < b.e);
+                          });
         const std::size_t v_sort = cfg_.preserve_layer_quotas_online
             ? vics.size()
             : std::min<std::size_t>(k_lim + 64U, vics.size());
         std::partial_sort(vics.begin(), vics.begin() + static_cast<std::ptrdiff_t>(v_sort), vics.end(),
-                          [](const Cand& a, const Cand& b) { return a.freq < b.freq; });
+                          [](const Cand& a, const Cand& b) {
+                              if (a.freq != b.freq) return a.freq < b.freq;
+                              return (a.l != b.l) ? (a.l < b.l) : (a.e < b.e);
+                          });
 
         struct SwapOp { uint16_t nl; uint16_t ne; uint16_t vl; uint16_t ve; int16_t slot; };
         std::vector<SwapOp> ops;
@@ -840,6 +870,7 @@ bool ExpertCache::step_maintenance(const PackLoader* pack,
             if (pending_batch_ops_.empty()) {
                 return false;
             }
+            batch_commit_step_ = step_clock_ + 2ULL;
             {
                 std::lock_guard<std::mutex> lk(lfu_mu_);
                 batch_state_.store(1, std::memory_order_release);
@@ -1135,7 +1166,10 @@ uint32_t ExpertCache::adapt_from_counts(const uint32_t* counts_40x256,
     if (k_sort > 0U) {
         std::partial_sort(colds.begin(), colds.begin() + static_cast<std::ptrdiff_t>(k_sort),
                           colds.end(),
-                          [](const Cand& a, const Cand& b) { return a.freq > b.freq; });
+                          [](const Cand& a, const Cand& b) {
+                              if (a.freq != b.freq) return a.freq > b.freq;
+                              return (a.l != b.l) ? (a.l < b.l) : (a.e < b.e);
+                          });
     }
 
     const bool direct_htlb = (arena != nullptr && arena->is_loaded());
@@ -1188,7 +1222,10 @@ uint32_t ExpertCache::adapt_from_counts(const uint32_t* counts_40x256,
 
     if (max_swaps > 0U && ci < k_sort && !vics.empty()) {
         std::sort(vics.begin(), vics.end(),
-                  [](const Cand& a, const Cand& b) { return a.freq < b.freq; });
+                  [](const Cand& a, const Cand& b) {
+                      if (a.freq != b.freq) return a.freq < b.freq;
+                      return (a.l != b.l) ? (a.l < b.l) : (a.e < b.e);
+                  });
 
         struct SwapOp { uint16_t nl; uint16_t ne; uint16_t vl; uint16_t ve; int16_t slot; };
         std::vector<SwapOp> ops;

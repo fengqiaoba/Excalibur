@@ -232,6 +232,7 @@ private:
         int32_t victim_layer = -1;
         int32_t victim_expert = -1;
         int32_t victim_slot = -1;
+        uint64_t commit_step = 0;
     };
 
     const void* resolve_host_expert_ptr(uint32_t layer,
@@ -289,6 +290,7 @@ private:
 
     PendingSwap pending_{};
     std::atomic<int> batch_state_{0};  // 0=Idle, 1=Running, 2=ReadyToCommit, 3=Failed
+    uint64_t batch_commit_step_ = 0;   // Deterministic enqueue_step + 2 commit boundary
     std::vector<PendingBatchOp> pending_batch_ops_;
     std::thread lfu_worker_;
     std::mutex lfu_mu_;

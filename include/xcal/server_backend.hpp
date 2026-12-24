@@ -38,6 +38,7 @@ struct ServerConfig {
     bool save_checkpoint_after_prefill = true;
     bool save_checkpoint_after_generation = false;
     bool allow_mtp_with_penalties = false;     // Keep false for exact unbiased penalty semantics
+    bool answer_room = true;                   // Strata-parity thinking budget (max_tokens/2 when >=512)
     std::string rocm_path = "/opt/rocm/core-10.2";
     std::string profile_key = "excalibur";
     std::string profile_name = "Excalibur · Qwen4-35B-A3B";
@@ -98,6 +99,7 @@ struct ExcaliburBackendConfig {
     bool save_checkpoint_after_generation = false;
     bool persist_on_shutdown = true;
     bool log_timings_stderr = true;
+    bool answer_room = true;
 };
 
 class ExcaliburBackend : public InferenceBackend {
@@ -143,6 +145,7 @@ private:
                            const std::vector<int32_t>& prompt_tokens,
                            const float* first_logits_d,
                            int32_t max_tokens,
+                           bool initial_in_thinking,
                            const StreamEmitSink& sink,
                            std::vector<int32_t>* all_tokens,
                            uint64_t* rng_state,
@@ -154,6 +157,7 @@ private:
                              const float* first_logits_d,
                              const float* first_h_nextn_d,
                              int32_t max_tokens,
+                             bool initial_in_thinking,
                              const StreamEmitSink& sink,
                              std::vector<int32_t>* all_tokens,
                              uint64_t* rng_state,

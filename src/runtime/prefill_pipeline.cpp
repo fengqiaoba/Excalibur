@@ -328,6 +328,8 @@ bool PrefillScratchLayout::bind_vram(void* dev_buf,
             take(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts * sizeof(DeviceExpertPtrs)));
         d_cold_batch_ptrs = static_cast<DeviceExpertPtrs*>(
             take(static_cast<std::size_t>(kMaxTotalColdBatches) * kNumExperts * sizeof(DeviceExpertPtrs)));
+        d_all_expert_counts = static_cast<uint32_t*>(
+            take(static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts * sizeof(uint32_t)));
 
         // Bind lightweight macro_moe_ws sort/tile buffers directly onto ov_buf (0 B extra VRAM!)
         auto* mp = static_cast<uint8_t*>(ov_buf);
@@ -352,7 +354,6 @@ bool PrefillScratchLayout::bind_vram(void* dev_buf,
         macro_moe_ws.d_expert_counts = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
         macro_moe_ws.d_expert_offsets = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
         macro_moe_ws.d_expert_cursors = static_cast<uint32_t*>(mtake(kNumExperts * sizeof(uint32_t)));
-        macro_moe_ws.d_moe_acc_i64 = static_cast<int64_t*>(mtake(m * kHiddenDim * sizeof(int64_t)));
         macro_moe_ws.max_tokens = eff_macro;
         macro_moe_ws.max_work_tiles = static_cast<uint32_t>(tiles);
     } else {
@@ -389,12 +390,14 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
 
     const uint32_t eff_macro =
         (cfg_.max_macro_tokens > cfg_.max_chunk_tokens) ? cfg_.max_macro_tokens : cfg_.max_chunk_tokens;
-    const std::size_t scratch_bytes =
-        PrefillScratchLayout::required_vram_bytes(cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro);
-    void* d_scratch = vram_arena.suballoc(scratch_bytes, 128);
-    if (d_scratch == nullptr ||
-        !scratch_.bind_vram(d_scratch, scratch_bytes, cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro)) {
-        return set_err(err_out, "PrefillPipeline: failed to bind VRAM scratch layout");
+    if (!cfg_.defer_scratch_vram_bind) {
+        const std::size_t scratch_bytes =
+            PrefillScratchLayout::required_vram_bytes(cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro);
+        void* d_scratch = vram_arena.suballoc(scratch_bytes, 128);
+        if (d_scratch == nullptr ||
+            !scratch_.bind_vram(d_scratch, scratch_bytes, cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro)) {
+            return set_err(err_out, "PrefillPipeline: failed to bind VRAM scratch layout");
+        }
     }
 
     const std::size_t c = cfg_.max_chunk_tokens;
@@ -445,7 +448,7 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
         return set_err(err_out, "PrefillPipeline: PrefillMoeStreamer::init failed");
     }
 
-    if (cfg_.enable_phase_timing) {
+    if (cfg_.enable_phase_timing || std::getenv("XCAL_PROF_DETAIL") != nullptr) {
         for (int i = 0; i < kNumTimingPhases; ++i) {
             if (!check_hip_err(hipEventCreate(&ev_start_[i]), "hipEventCreate(start)", err_out) ||
                 !check_hip_err(hipEventCreate(&ev_stop_[i]), "hipEventCreate(stop)", err_out)) {
@@ -456,6 +459,12 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
         events_ready_ = true;
     }
 
+    for (int i = 0; i < 2; ++i) {
+        if (hipEventCreateWithFlags(&cold_kv_ctx_.dma_ev[i], hipEventDisableTiming) != hipSuccess) {
+            release();
+            return set_err(err_out, "PrefillPipeline: failed creating cold_kv DMA events");
+        }
+    }
     initialized_ = true;
     return true;
 }
@@ -516,6 +525,14 @@ bool PrefillPipeline::init(const PrefillPipelineConfig& cfg, std::string* err_ou
 }
 
 void PrefillPipeline::release() noexcept {
+    for (int i = 0; i < 2; ++i) {
+        if (cold_kv_ctx_.dma_ev[i] != nullptr) {
+            (void)hipEventDestroy(cold_kv_ctx_.dma_ev[i]);
+            cold_kv_ctx_.dma_ev[i] = nullptr;
+        }
+    }
+    cold_kv_ctx_.pool_to_slot.clear();
+    cold_kv_ctx_.n_staged = 0;
     if (events_ready_) {
         for (int i = 0; i < kNumTimingPhases; ++i) {
             if (ev_start_[i] != nullptr) {
@@ -964,6 +981,9 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
 
             float* direct_attn_out =
                 cfg_.use_m61_dual_track_bf16_proj ? nullptr : scratch_.d_sublayer_out;
+            cold_kv_ctx_.defer_host_kv_mirror =
+                (kv_local.vram_ring_capacity > 0U && pos_end <= kv_local.vram_ring_capacity);
+            cold_kv_ctx_.persistent_layer_mode = false;
             if (!check_hip_err(qsa_prefill_fa2_gpu(pos_start,
                                                    n_tokens,
                                                    lw.qsa,
@@ -977,7 +997,10 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
                                                    nullptr,
                                                    cfg_.fa2_accum_mode,
                                                    eps,
-                                                   stream),
+                                                   stream,
+                                                   nullptr,
+                                                   nullptr,
+                                                   &cold_kv_ctx_),
                                "qsa_prefill_fa2_gpu", err_out)) {
                 return false;
             }
@@ -1385,6 +1408,20 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
     // 3. Layer-major 40-layer loop: micro-chunked PLE/HC/GDN/QSA/Router/Shexp + full-macro MoE!
     for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
         const PrefillLayerWeightsGpu& lw = views.layers[il];
+        const bool is_qsa_il = !is_gdn_layer(il);
+        if (is_qsa_il) {
+            const int32_t qslot = qsa_slot_index(il);
+            const auto& qkv = views.qsa_kv[qslot];
+            cold_kv_ctx_.defer_host_kv_mirror = true;
+            if (qkv.vram_ring_capacity > 0U && (pos_start + n_tokens) > qkv.vram_ring_capacity) {
+                const uint32_t max_evict = (pos_start + n_tokens) - qkv.vram_ring_capacity;
+                const uint32_t max_ep = (max_evict + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+                cold_kv_ctx_.persistent_layer_mode = true;
+                cold_kv_ctx_.reset_layer(max_ep);
+            } else {
+                cold_kv_ctx_.persistent_layer_mode = false;
+            }
+        }
 
         for (uint32_t off = 0U; off < n_tokens; off += cmax) {
             const uint32_t cn = std::min<uint32_t>(cmax, n_tokens - off);
@@ -1608,14 +1645,14 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                 const bool qsa_direct_out_bf16 =
                     (cfg_.use_m61_dual_track_bf16_proj &&
                      cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
-                     cn >= 64U && cn <= bf16_ctx_.max_tokens() &&
-                     !(kv_local.vram_ring_capacity > 0U && c_end > kv_local.vram_ring_capacity));
+                     cn >= 64U && cn <= bf16_ctx_.max_tokens());
                 bf16_t* d_qsa_out_bf16 = qsa_direct_out_bf16 ? bf16_ctx_.tmp_x_bf16() : nullptr;
                 if (!check_hip_err(qsa_prefill_fa2_gpu(c_pos, cn, lw.qsa, kv_local, scratch_.qsa_ws,
                                                        scratch_.d_attn_gated, scratch_.d_hc_mixed,
                                                        d_qg, d_k, d_v, d_ik, d_iq, nullptr,
                                                        direct_attn_out, nullptr,
-                                                       cfg_.fa2_accum_mode, eps, stream, d_qsa_out_bf16, d_qg_bf16),
+                                                       cfg_.fa2_accum_mode, eps, stream, d_qsa_out_bf16, d_qg_bf16,
+                                                       &cold_kv_ctx_),
                                    "qsa_prefill_fa2_gpu", err_out)) {
                     return false;
                 }
@@ -1691,6 +1728,25 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             }
         }  // end micro-chunk loop
 
+        // Batched once-per-layer double-buffered D2H host KV mirror (eliminates 20 pipeline stalls / 1K tok!)
+        if (is_qsa_il) {
+            const int32_t qslot = qsa_slot_index(il);
+            QsaKvCacheGpu kv_m = views.qsa_kv[qslot];
+            if (kv_m.h_spill_bounce_pinned == nullptr && h_bounce != nullptr) {
+                kv_m.h_spill_bounce_pinned = h_bounce;
+                kv_m.spill_bounce_bytes = bounce_cap;
+            }
+            const bool need_host_mirror =
+                (kv_m.h_k_host_kv != nullptr && kv_m.h_v_host_kv != nullptr) &&
+                (kv_m.vram_ring_capacity == 0U || (pos_start + n_tokens) > kv_m.vram_ring_capacity);
+            if (need_host_mirror) {
+                if (!check_hip_err(qsa_mirror_host_kv_range_gpu(kv_m, pos_start, n_tokens, stream, cold_kv_ctx_.dma_ev),
+                                   "qsa_mirror_host_kv_range_gpu", err_out)) {
+                    return false;
+                }
+            }
+        }
+
         // 3f. Full-Macro MoE (presort all 256 experts ONCE per layer -> ~2 us tile emit per batch!)
         if (!check_hip_err(run_phase_begin(4, stream), "moe_macro_begin", err_out) ||
             !check_hip_err(moe_presort_layer_gpu(scratch_.d_topk_ids_macro, scratch_.d_topk_w_macro,
@@ -1698,16 +1754,13 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                            "moe_presort_layer", err_out)) {
             return false;
         }
-        (void)hipMemcpyAsync(last_expert_counts_.data() + static_cast<std::size_t>(il) * kNumExperts,
-                             scratch_.macro_moe_ws.d_expert_counts,
-                             kNumExperts * sizeof(uint32_t),
-                             hipMemcpyDeviceToHost, stream);
-        if (!check_hip_err(hipMemsetAsync(scratch_.macro_moe_ws.d_moe_acc_i64, 0,
-                                          static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int64_t),
-                                          stream),
-                           "memset(d_moe_acc_i64)", err_out)) {
-            return false;
+        if (scratch_.d_all_expert_counts != nullptr) {
+            (void)hipMemcpyAsync(scratch_.d_all_expert_counts + static_cast<std::size_t>(il) * kNumExperts,
+                                 scratch_.macro_moe_ws.d_expert_counts,
+                                 kNumExperts * sizeof(uint32_t),
+                                 hipMemcpyDeviceToDevice, stream);
         }
+
         if (layer_has_hot[il]) {
             const DeviceExpertPtrs* d_hot_l =
                 scratch_.d_hot_layer_ptrs + static_cast<std::size_t>(il) * kNumExperts;
@@ -1746,12 +1799,7 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                 }
             }
         }
-        if (!check_hip_err(moe_i64_finalize_gpu(scratch_.macro_moe_ws.d_moe_acc_i64,
-                                                n_tokens, scratch_.d_ffn_out_macro,
-                                                /*add_to_existing=*/true, stream),
-                           "moe_i64_finalize(macro)", err_out)) {
-            return false;
-        }
+
         if (!check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_macro_end", err_out)) {
             return false;
         }
@@ -1769,6 +1817,12 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         }
     }  // end 40-layer loop
 
+    if (scratch_.d_all_expert_counts != nullptr) {
+        (void)hipMemcpyAsync(last_expert_counts_.data(),
+                             scratch_.d_all_expert_counts,
+                             static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts * sizeof(uint32_t),
+                             hipMemcpyDeviceToHost, stream);
+    }
     has_last_expert_counts_ = true;
     // Advance host-side PLE N-gram predecessor tokens for next macro-batch / Decode handoff
     ple_advance_token_history(views.ple_state, h_macro_tokens, n_tokens);
@@ -1849,6 +1903,13 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
     res.timings = tm;
     res.ok = true;
 
+    if (std::getenv("XCAL_PROF_DETAIL") != nullptr) {
+        std::fprintf(stderr,
+            "[macro-det] pos=%u n=%u | tot=%.1fms | embd=%.1f hc=%.1f gdn=%.1f qsa=%.1f moe=%.1f head=%.1f\n",
+            pos_start, n_tokens, res.timings.total_ms,
+            res.timings.embd_ple_ms, res.timings.hc_ms, res.timings.gdn_ms,
+            res.timings.qsa_ms, res.timings.moe_ms, res.timings.head_ms);
+    }
     if (out_result != nullptr) {
         *out_result = std::move(res);
     }

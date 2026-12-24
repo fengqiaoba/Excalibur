@@ -963,7 +963,8 @@ void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, 
         return;
     }
     const bool persist =
-        force_persist || (!prefix_cache_->config().nvme_hydration_dir.empty() &&
+        force_persist || (prefix_cache_->config().auto_persist_long_checkpoints &&
+                          !prefix_cache_->config().nvme_hydration_dir.empty() &&
                           prefix_cache_->config().auto_persist_min_tokens > 0U &&
                           seq_len >= prefix_cache_->config().auto_persist_min_tokens &&
                           new_tokens_since_ckpt >= prefix_cache_->config().auto_persist_min_tokens);
@@ -994,6 +995,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                                                      bool* out_mtp_kv_synced,
                                                      std::string* err_out) {
     const auto t0 = std::chrono::steady_clock::now();
+    const bool prof_pf = (std::getenv("XCAL_PROF_PREFILL") != nullptr);
+    double pf_restore_ms = 0.0, pf_adapt_rest_ms = 0.0, pf_reset_ms = 0.0;
+    double pf_evict_ms = 0.0, pf_eng_ms = 0.0, pf_mtp_ms = 0.0, pf_end_ms = 0.0, pf_ckpt_ms = 0.0;
     const uint32_t total_n = static_cast<uint32_t>(prompt_tokens.size());
     uint32_t cache_n = 0;
     bool mtp_kv_synced = false;
@@ -1019,6 +1023,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
         if (match.hit && match.matched_tokens > 0U) {
             HydrationStats hyd{};
             std::string cache_err;
+            const auto tr0 = std::chrono::steady_clock::now();
+            const bool prev_same_doc =
+                match_history_prefix(active_session_tokens_, prompt_tokens, match.matched_tokens);
             if (prefix_cache_->restore_longest_prefix(prompt_tokens,
                                                       &engine_->state_manager(),
                                                       /*min_tail_tokens_to_eval=*/1U,
@@ -1028,13 +1035,16 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                 if (!engine_->sync_state_from_state_manager()) {
                     return set_err(err_out, "Engine::sync_state_from_state_manager failed after restore");
                 }
+                const auto tr1 = std::chrono::steady_clock::now();
+                pf_restore_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
                 cache_n = hyd.matched_tokens;
                 active_session_tokens_.assign(prompt_tokens.begin(),
                                               prompt_tokens.begin() + cache_n);
                 active_last_h_nextn_ = std::move(hyd.last_h_nextn);
-                if (hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
+                if (!prev_same_doc && hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
                     (void)engine_->adapt_experts_from_counts(hyd.expert_counts.data(), 320U);
                 }
+                pf_adapt_rest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
                 if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
                     hyd.mtp_expert_counts.size() == kNumExperts) {
                     mtp_drafter_->adapt_gpu_hot_from_counts(hyd.mtp_expert_counts.data());
@@ -1051,6 +1061,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
     }
 
     if (cache_n == 0U) {
+        const auto tres0 = std::chrono::steady_clock::now();
         if (!engine_->reset_session()) {
             return set_err(err_out, "Engine::reset_session failed");
         }
@@ -1062,6 +1073,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
         }
         active_session_tokens_.clear();
         active_last_h_nextn_.clear();
+        pf_reset_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tres0).count();
     }
 
     const uint32_t prompt_n = total_n - cache_n;
@@ -1091,6 +1103,27 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
         const uint32_t n_parts = (span_len + step_cap - 1U) / step_cap;
         const uint32_t base_p = span_len / n_parts;
         const uint32_t rem_p = span_len % n_parts;
+        const bool use_pf_session = engine_->prefill_pipeline_enabled() && (base_p >= 64U || (cache_n > 0U && base_p >= 32U));
+        const bool span_needs_cold =
+            (cache_n + span_off + span_len) > engine_->state_manager().vram_kv_window();
+        if (use_pf_session) {
+            const auto te0 = std::chrono::steady_clock::now();
+            engine_->begin_prefill_session(span_needs_cold, span_len);
+            pf_evict_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+        }
+        struct PfSessionGuard {
+            Engine* eng;
+            bool active;
+            bool adapt;
+            double* end_ms;
+            ~PfSessionGuard() {
+                if (active && eng != nullptr) {
+                    const auto t = std::chrono::steady_clock::now();
+                    eng->end_prefill_session(adapt);
+                    *end_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+                }
+            }
+        } pf_guard{engine_, use_pf_session, /*adapt=*/(span_len > 1024U || cache_n == 0U), &pf_end_ms};
         uint32_t rel = 0U;
         for (uint32_t pi = 0U; pi < n_parts; ++pi) {
             const uint32_t chunk_n = base_p + ((pi < rem_p) ? 1U : 0U);
@@ -1098,16 +1131,20 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
             const int32_t* chunk_ptr = prompt_tokens.data() + cache_n + span_off + rel;
             DecodeOutputs* chunk_out = is_last ? out_last : nullptr;
 
-            const bool fast_chunk = feed_mtp && use_fast_gpu_mtp && (chunk_n >= 64U);
+            const bool fast_chunk = feed_mtp && use_fast_gpu_mtp && (chunk_n >= 64U || (cache_n > 0U && chunk_n >= 32U));
             float* chunk_nextn_ptr = nullptr;
             if (feed_mtp && !fast_chunk) {
                 out_all_nextn->resize(static_cast<std::size_t>(chunk_n) * kHcTotalWidth);
                 chunk_nextn_ptr = out_all_nextn->data();
             }
 
+            const auto t_ep0 = std::chrono::steady_clock::now();
             if (!engine_->prefill_tokens(chunk_ptr, chunk_n, chunk_out, chunk_nextn_ptr, err_out)) {
+                pf_guard.adapt = false;
                 return false;
             }
+            const auto t_ep1 = std::chrono::steady_clock::now();
+            pf_eng_ms += std::chrono::duration<double, std::milli>(t_ep1 - t_ep0).count();
 
             if (feed_mtp) {
                 const uint32_t abs_chunk_pos = cache_n + span_off + rel;
@@ -1151,6 +1188,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                     }
                 }
             }
+            if (feed_mtp) {
+                pf_mtp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ep1).count();
+            }
             rel += chunk_n;
         }
         return true;
@@ -1173,7 +1213,11 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                 active_last_h_nextn_ = carry_prev_h_nextn;
             }
             active_session_tokens_.assign(prompt_tokens.begin(), prompt_tokens.begin() + cache_n + first_len);
-            maybe_capture_checkpoint(first_len, /*force_persist=*/false);
+            {
+                const auto tck0 = std::chrono::steady_clock::now();
+                maybe_capture_checkpoint(first_len, /*force_persist=*/false);
+                pf_ckpt_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tck0).count();
+            }
             if (!run_span(first_len, prompt_n - first_len, /*span_is_final=*/true)) {
                 return false;
             }
@@ -1199,6 +1243,13 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
     *out_cache_n = cache_n;
     *out_prompt_n = prompt_n;
     *out_prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (prof_pf) {
+        std::fprintf(stderr,
+            "[pf-prof] total=%u cache=%u eval=%u | tot=%.1fms | rst=%.1f rest=%.1f adpR=%.1f ev=%.1f eng=%.1f mtp=%.1f end=%.1f ckpt=%.1f\n",
+            total_n, cache_n, prompt_n, *out_prompt_ms,
+            pf_reset_ms, pf_restore_ms, pf_adapt_rest_ms, pf_evict_ms,
+            pf_eng_ms, pf_mtp_ms, pf_end_ms, pf_ckpt_ms);
+    }
     *out_mtp_kv_synced = mtp_kv_synced;
 
     if (cfg_.save_checkpoint_after_prefill && !do_split_ckpt) {
@@ -1211,6 +1262,7 @@ bool ExcaliburBackend::run_decode_no_mtp(const RequestSamplerParams& sp,
                                          const std::vector<int32_t>& prompt_tokens,
                                          const float* first_logits_d,
                                          int32_t max_tokens,
+                                         bool initial_in_thinking,
                                          const StreamEmitSink& sink,
                                          std::vector<int32_t>* all_tokens,
                                          uint64_t* rng_state,
@@ -1221,6 +1273,14 @@ bool ExcaliburBackend::run_decode_no_mtp(const RequestSamplerParams& sp,
     }
     const auto t0 = std::chrono::steady_clock::now();
     bool stopped_by_sink = false;
+    const int32_t think_end_id =
+        engine_->tokenizer().is_initialized() ? engine_->tokenizer().think_end_id() : -1;
+    const uint32_t think_budget =
+        (cfg_.answer_room && initial_in_thinking && think_end_id >= 0 && max_tokens >= 512)
+            ? static_cast<uint32_t>(max_tokens / 2)
+            : 0U;
+    bool in_thinking = initial_in_thinking;
+    uint32_t think_tokens = 0U;
 
     if (!copy_logits_d2h(first_logits_d, &h_logits_scratch_, err_out)) {
         return false;
@@ -1229,6 +1289,16 @@ bool ExcaliburBackend::run_decode_no_mtp(const RequestSamplerParams& sp,
         h_logits_scratch_.data(), kVocabSize, sp, *all_tokens, rng_state);
 
     for (int32_t step = 0; step < max_tokens; ++step) {
+        if (think_budget > 0U && in_thinking) {
+            if (next_tok == think_end_id) {
+                in_thinking = false;
+            } else if (think_tokens >= think_budget) {
+                next_tok = think_end_id;
+                in_thinking = false;
+            } else {
+                ++think_tokens;
+            }
+        }
         all_tokens->push_back(next_tok);
         ++tm->predicted_n;
         if (!emit_token(sink, next_tok, &stopped_by_sink)) {
@@ -1268,6 +1338,7 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
                                            const float* first_logits_d,
                                            const float* first_h_nextn_d,
                                            int32_t max_tokens,
+                                           bool initial_in_thinking,
                                            const StreamEmitSink& sink,
                                            std::vector<int32_t>* all_tokens,
                                            uint64_t* rng_state,
@@ -1279,6 +1350,14 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
     const auto t0 = std::chrono::steady_clock::now();
     bool stopped_by_sink = false;
     const hipStream_t stream = engine_->compute_stream();
+    const int32_t think_end_id =
+        engine_->tokenizer().is_initialized() ? engine_->tokenizer().think_end_id() : -1;
+    const uint32_t think_budget =
+        (cfg_.answer_room && initial_in_thinking && think_end_id >= 0 && max_tokens >= 512)
+            ? static_cast<uint32_t>(max_tokens / 2)
+            : 0U;
+    bool in_thinking = initial_in_thinking;
+    uint32_t think_tokens = 0U;
 
     if (!copy_logits_d2h(first_logits_d, &h_logits_scratch_, err_out) ||
         !copy_h_nextn_d2h(first_h_nextn_d, &h_anchor_h_nextn_, err_out)) {
@@ -1290,6 +1369,13 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
         h_logits_scratch_.data(), kVocabSize, sp, *all_tokens, rng_state);
     uint32_t anchor_pos = static_cast<uint32_t>(prompt_tokens.size());
 
+    if (in_thinking) {
+        if (anchor_tok == think_end_id) {
+            in_thinking = false;
+        } else {
+            ++think_tokens;
+        }
+    }
     all_tokens->push_back(anchor_tok);
     ++tm->predicted_n;
     if (!emit_token(sink, anchor_tok, &stopped_by_sink) ||
@@ -1471,11 +1557,24 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
         sum_rb_ms += std::chrono::duration<double, std::milli>(ts4 - ts3).count();
         ++verify_steps;
 
+        int32_t next_anchor_tok = vres.bonus_token;
         for (uint32_t k = 0; k < vres.num_emitted; ++k) {
             if (tm->predicted_n >= static_cast<uint32_t>(max_tokens)) {
                 break;
             }
-            const int32_t tok = vres.emitted_tokens[k];
+            int32_t tok = vres.emitted_tokens[k];
+            if (in_thinking) {
+                if (tok == think_end_id) {
+                    in_thinking = false;
+                } else if (think_budget > 0U && (k + 1U == vres.num_emitted) &&
+                           think_tokens >= think_budget) {
+                    tok = think_end_id;
+                    next_anchor_tok = think_end_id;
+                    in_thinking = false;
+                } else {
+                    ++think_tokens;
+                }
+            }
             all_tokens->push_back(tok);
             ++tm->predicted_n;
             if (!emit_token(sink, tok, &stopped_by_sink)) {
@@ -1483,7 +1582,7 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
             }
         }
 
-        anchor_tok = vres.bonus_token;
+        anchor_tok = next_anchor_tok;
         anchor_pos = confirmed_pos;
     }
 
@@ -1593,12 +1692,13 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
     std::vector<int32_t> all_tokens = prompt_tokens;
     const int32_t max_new = std::max<int32_t>(0, req.max_tokens);
 
+    const bool init_thinking = (req.resolved_reasoning_effort != "off");
     const bool ok = (use_mtp && mtp_kv_synced)
                         ? run_decode_with_mtp(sp, prompt_tokens, prefill_out.d_logits,
-                                              prefill_out.d_h_nextn, max_new, sink,
+                                              prefill_out.d_h_nextn, max_new, init_thinking, sink,
                                               &all_tokens, &rng_state, &tm, err_out)
                         : run_decode_no_mtp(sp, prompt_tokens, prefill_out.d_logits,
-                                            max_new, sink, &all_tokens, &rng_state, &tm, err_out);
+                                            max_new, init_thinking, sink, &all_tokens, &rng_state, &tm, err_out);
     if (!ok) {
         return false;
     }

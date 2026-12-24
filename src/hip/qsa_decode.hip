@@ -1307,6 +1307,8 @@ hipError_t copy_h2d_bounced_qsa(void* d_dst,
     return hipSuccess;
 }
 
+}  // namespace
+
 hipError_t mirror_qsa_kv_range_to_host(const QsaKvCacheView& kv,
                                        uint32_t start_pos,
                                        uint32_t n_tokens,
@@ -1334,7 +1336,7 @@ hipError_t mirror_qsa_kv_range_to_host(const QsaKvCacheView& kv,
     return hipSuccess;
 }
 
-}  // namespace
+
 
 hipError_t qsa_populate_kv_from_mixed_gpu(const float* d_cur_mixed,
                                           uint32_t start_pos,
@@ -1400,7 +1402,8 @@ hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
                                        const QsaAttnWeightsGpu& weights,
                                        QsaKvCacheView& kv_cache,
                                        float eps,
-                                       hipStream_t stream) noexcept {
+                                       hipStream_t stream,
+                                       bool mirror_host_kv) noexcept {
     if (n_tokens == 0U) return hipSuccess;
     if (d_k_raw == nullptr || d_v_raw == nullptr || d_idx_k_raw_f32 == nullptr ||
         weights.w_k_norm_f32 == nullptr || weights.w_idx_k_norm_f32 == nullptr ||
@@ -1430,7 +1433,9 @@ hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
             kv_cache.d_idx_k_pool, nullptr);
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
-    XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
+    if (mirror_host_kv) {
+        XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
+    }
     return hipSuccess;
 }
 

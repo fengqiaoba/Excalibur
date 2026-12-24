@@ -1687,6 +1687,13 @@ bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
     if (base_pos + n_tokens > kv_cache_.max_seq) {
         return false;
     }
+    if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
+        kv_cache_.vram_kv_cap > 0U && base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap &&
+        (base_pos + n_tokens) > kv_cache_.vram_kv_cap) {
+        if (mirror_qsa_kv_range_to_host(kv_cache_, 0U, base_pos, stream) != hipSuccess) {
+            return false;
+        }
+    }
     if (base_pos > 0U && opt_prev_h_nextn == nullptr) {
         return false;
     }
@@ -1798,9 +1805,8 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
     if (base_pos > 0U && opt_h_prev_h_nextn == nullptr) {
         return false;
     }
-    // Use 512-token sub-chunks: [512*4, 4096] F32 = 32 MiB fits cleanly in scratch.qsa_ws.d_q_gate_proj!
-    constexpr uint32_t kSubMax = 512U;
-    const uint32_t sub_cap = std::min<uint32_t>(kSubMax, scratch.max_chunk_tokens);
+    // Use up to 1024-token sub-chunks when max_chunk >= 2048 ([1024*4, 4096] = 64 MiB fits in d_q_gate_proj!)
+    const uint32_t sub_cap = std::max<uint32_t>(1U, std::min<uint32_t>(1024U, scratch.max_chunk_tokens / 2U));
     float* d_eh_buf = scratch.qsa_ws.d_q_gate_proj;  // [max_chunk, 8192] = 32 MiB -> fits [512*4, 4096]
     // Pick non-aliasing output buffer for [sub_n, 8192] d_res_out
     float* d_res_out = (d_chunk_h_nextn == scratch.d_res_hc) ? scratch.d_res_hc_macro : scratch.d_res_hc;
@@ -1814,19 +1820,40 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
             return false;
         }
         const std::size_t emb_b = static_cast<std::size_t>(ct) * kHiddenDim * sizeof(float);
-        if (kv_cache_.h_bounce_pinned != nullptr && kv_cache_.bounce_bytes > 0U) {
+        if (kv_cache_.h_bounce_pinned != nullptr && kv_cache_.bounce_bytes >= 8192U) {
+            const std::size_t half_b = (kv_cache_.bounce_bytes / 2ULL) & ~4095ULL;
+            auto* pin0 = static_cast<uint8_t*>(kv_cache_.h_bounce_pinned);
+            uint8_t* pins[2] = {pin0, pin0 + half_b};
+            hipEvent_t evs[2] = {nullptr, nullptr};
+            (void)hipEventCreateWithFlags(&evs[0], hipEventDisableTiming);
+            (void)hipEventCreateWithFlags(&evs[1], hipEventDisableTiming);
+            bool in_flight[2] = {false, false};
+            uint32_t ping = 0U;
             std::size_t off = 0U;
+            bool ok_h2d = true;
             while (off < emb_b) {
-                const std::size_t step = std::min(kv_cache_.bounce_bytes, emb_b - off);
-                std::memcpy(kv_cache_.h_bounce_pinned,
-                            reinterpret_cast<const uint8_t*>(h_embd_tmp.data()) + off, step);
-                if (hipMemcpyAsync(reinterpret_cast<uint8_t*>(scratch.d_tok_embd) + off,
-                                   kv_cache_.h_bounce_pinned, step, hipMemcpyHostToDevice, stream) != hipSuccess ||
-                    hipStreamSynchronize(stream) != hipSuccess) {
-                    return false;
+                const uint32_t sl = ping & 1U;
+                if (in_flight[sl]) {
+                    if (hipEventSynchronize(evs[sl]) != hipSuccess) { ok_h2d = false; break; }
+                    in_flight[sl] = false;
                 }
+                const std::size_t step = std::min(half_b, emb_b - off);
+                std::memcpy(pins[sl], reinterpret_cast<const uint8_t*>(h_embd_tmp.data()) + off, step);
+                if (hipMemcpyAsync(reinterpret_cast<uint8_t*>(scratch.d_tok_embd) + off,
+                                   pins[sl], step, hipMemcpyHostToDevice, stream) != hipSuccess ||
+                    hipEventRecord(evs[sl], stream) != hipSuccess) {
+                    ok_h2d = false;
+                    break;
+                }
+                in_flight[sl] = true;
                 off += step;
+                ++ping;
             }
+            for (int i = 0; i < 2; ++i) {
+                if (in_flight[i]) (void)hipEventSynchronize(evs[i]);
+                if (evs[i] != nullptr) (void)hipEventDestroy(evs[i]);
+            }
+            if (!ok_h2d) return false;
         } else {
             if (hipMemcpyAsync(scratch.d_tok_embd, h_embd_tmp.data(), emb_b,
                                hipMemcpyHostToDevice, stream) != hipSuccess) {
@@ -1874,26 +1901,31 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
                                scratch.d_hc_gate_scratch, scratch.d_hc_mixed, scratch.d_hc_inject,
                                kRmsNormEps, Bf16GemmBackend::kAutoBest,
                                Bf16OutRounding::kMatchLlamaBf16Hpa, Q8ScaleMode::kRoundScaleFp16, stream) != hipSuccess ||
-            gemm_bf16_prefill_gpu(bf16_ctx, qsa_w_.attn.w_k_bf16,
-                                  kAttnKVWidth, kHiddenDim,
-                                  scratch.d_hc_mixed, ct, scratch.qsa_ws.d_k_proj,
-                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
-                                  stream) != hipSuccess ||
-            gemm_bf16_prefill_gpu(bf16_ctx, qsa_w_.attn.w_v_bf16,
-                                  kAttnKVWidth, kHiddenDim,
-                                  scratch.d_hc_mixed, ct, scratch.qsa_ws.d_v_proj,
-                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
-                                  stream) != hipSuccess ||
-            gemm_bf16_prefill_gpu(bf16_ctx, qsa_w_.attn.w_idx_k_bf16,
-                                  kIndexerDim, kHiddenDim,
-                                  scratch.d_hc_mixed, ct, scratch.qsa_ws.d_idx_k_proj,
-                                  Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
-                                  stream) != hipSuccess ||
+            cast_f32_to_bf16_gpu(scratch.d_hc_mixed, bf16_ctx.tmp_x_bf16(),
+                                 static_cast<std::size_t>(ct) * kHiddenDim, stream) != hipSuccess ||
+            gemm_bf16_prefill_precast_x_gpu(bf16_ctx, qsa_w_.attn.w_k_bf16,
+                                            kAttnKVWidth, kHiddenDim, ct, scratch.qsa_ws.d_k_proj,
+                                            Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                            stream) != hipSuccess ||
+            gemm_bf16_prefill_precast_x_gpu(bf16_ctx, qsa_w_.attn.w_v_bf16,
+                                            kAttnKVWidth, kHiddenDim, ct, scratch.qsa_ws.d_v_proj,
+                                            Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                            stream) != hipSuccess ||
+            gemm_bf16_prefill_precast_x_gpu(bf16_ctx, qsa_w_.attn.w_idx_k_bf16,
+                                            kIndexerDim, kHiddenDim, ct, scratch.qsa_ws.d_idx_k_proj,
+                                            Bf16GemmBackend::kAutoBest, Bf16OutRounding::kMatchLlamaBf16Hpa,
+                                            stream) != hipSuccess ||
             qsa_append_kv_from_proj_gpu(scratch.qsa_ws.d_k_proj,
                                         scratch.qsa_ws.d_v_proj,
                                         scratch.qsa_ws.d_idx_k_proj,
                                         base_pos + t0, ct, qsa_w_.attn, kv_cache_,
-                                        kRmsNormEps, stream) != hipSuccess) {
+                                        kRmsNormEps, stream, /*mirror_host_kv=*/false) != hipSuccess) {
+            return false;
+        }
+    }
+    if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
+        (kv_cache_.vram_kv_cap == 0U || (base_pos + n_tokens) > kv_cache_.vram_kv_cap)) {
+        if (mirror_qsa_kv_range_to_host(kv_cache_, base_pos, n_tokens, stream) != hipSuccess) {
             return false;
         }
     }

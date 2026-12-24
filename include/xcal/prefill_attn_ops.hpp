@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "xcal/config.hpp"
 #include "xcal/types.hpp"
@@ -22,7 +23,7 @@ inline constexpr uint32_t kGdnConvHistoryRingSlots = 6;   // hist(3) + 3-step MT
 inline constexpr uint32_t kPleConvHistoryRingSlots = 16;  // hist(9) + rollback power-of-2 window
 inline constexpr uint32_t kGdnMaxRollbackSlots = 4;       // n_rs_seq + 1 <= 4 (S_T, S_{T-1}, ...)
 inline constexpr uint32_t kQsaDenseThresholdLen = 2051;   // L <= 2051 (pos <= 2050) -> dense causal
-inline constexpr uint32_t kQsaIdxScoreTileQ = 64;         // Query tile size keeping d_idx_scores <= 32.02 MiB @ 512K
+inline constexpr uint32_t kQsaIdxScoreTileQ = 128;        // Query tile size (64 MiB inside ov_buf -> 0 extra VRAM, 2-4x fewer launches!)
 
 // ============================================================================
 // 1. Layer-1 PLE Multi-Token Chunked Prefill (docs/03 §2a.3)
@@ -362,6 +363,35 @@ struct QsaPrefillDebugOutGpu {
 //     exact Top-512 selection for queries with pos > 2050 (dense causal fast path when pos_end <= 2050
 //     unless debug score/topk dumps are requested), runs Wave32 WMMA FlashAttention-2 (head_dim=256,
 //     GQA 16:2) + sigmoid(gate) -> d_out_attn_gated [C, 4096] (+ optional d_out_attn_output [C, 2048]).
+class CpuThreadPool;
+
+// Optional Tier-512K >32K persistent cold-KV staging context (0 B extra VRAM/GTT):
+struct QsaColdKvContext {
+    void* d_ext_cold_slab = nullptr;
+    std::size_t ext_cold_slab_bytes = 0;
+    CpuThreadPool* cpu_pool = nullptr;
+    bool defer_host_kv_mirror = false;
+    bool persistent_layer_mode = false;
+    std::vector<int32_t> pool_to_slot;
+    std::vector<int32_t> h_top512_scratch;
+    std::vector<uint32_t> new_pools_scratch;
+    uint32_t n_staged = 0;
+    uint32_t p2s_synced_staged = 0;
+    hipEvent_t dma_ev[2] = {nullptr, nullptr};
+
+    void reset_layer(uint32_t max_evict_pools) {
+        pool_to_slot.assign(max_evict_pools, -1);
+        n_staged = 0;
+        p2s_synced_staged = 0;
+    }
+};
+
+hipError_t qsa_mirror_host_kv_range_gpu(QsaKvCacheGpu& kv_cache,
+                                        uint32_t pos_start,
+                                        uint32_t n_tokens,
+                                        hipStream_t stream,
+                                        hipEvent_t* opt_ev2 = nullptr) noexcept;
+
 hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                uint32_t n_tokens,
                                const QsaPrefillWeightsGpu& weights,
@@ -381,6 +411,7 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                float eps = kRmsNormEps,
                                hipStream_t stream = nullptr,
                                bf16_t* d_out_bf16_direct = nullptr,
-                               const bf16_t* d_q_gate_bf16 = nullptr) noexcept;
+                               const bf16_t* d_q_gate_bf16 = nullptr,
+                               QsaColdKvContext* cold_ctx = nullptr) noexcept;
 
 }  // namespace xcal

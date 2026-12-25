@@ -31,6 +31,13 @@ inline constexpr int32_t kQwen4VisionEndTokenId = 248054;    // <|vision_end|>
 inline constexpr int32_t kQwen4VisionPadTokenId = 248055;    // <|vision_pad|>
 inline constexpr int32_t kQwen4ImagePadTokenId = 248056;     // <|image_pad|> (also ple.image_token_id)
 
+// Safety bounds for HTTP/memory image decoding (prevent OOM / decompression bombs / int overflow)
+inline constexpr uint32_t kVisionMaxImagesPerRequest = 8U;
+inline constexpr std::size_t kVisionMaxHttpImageBytes = 16ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kVisionMaxDecodeInputBytes = 64ULL * 1024ULL * 1024ULL;
+inline constexpr uint32_t kVisionMaxImageDimension = 16384U;
+inline constexpr uint64_t kVisionMaxImagePixels = 64ULL * 1024ULL * 1024ULL;
+
 struct VisionModelHparams {
     std::string projector_type;
     uint32_t patch_size = 16;

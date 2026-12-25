@@ -1,5 +1,6 @@
 #include "xcal/vision.hpp"
 
+#include <dlfcn.h>
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -228,6 +230,74 @@ bool parse_vision_mode_str(const std::string& s, VisionMode* out) noexcept {
     return false;
 }
 
+namespace {
+
+struct LibWebpApi {
+    using GetInfoFn = int (*)(const uint8_t* data, std::size_t data_size, int* width, int* height);
+    using DecodeRgbIntoFn = uint8_t* (*)(const uint8_t* data,
+                                         std::size_t data_size,
+                                         uint8_t* output_buffer,
+                                         std::size_t output_buffer_size,
+                                         int output_stride);
+    void* handle = nullptr;
+    GetInfoFn get_info = nullptr;
+    DecodeRgbIntoFn decode_rgb_into = nullptr;
+    bool loaded = false;
+};
+
+const LibWebpApi& get_libwebp_api() noexcept {
+    static LibWebpApi api{};
+    static std::once_flag once;
+    std::call_once(once, []() {
+        const char* candidates[] = {
+            "libwebp.so.7",
+            "/usr/lib/x86_64-linux-gnu/libwebp.so.7",
+            "libwebp.so",
+        };
+        for (const char* soname : candidates) {
+            void* h = ::dlopen(soname, RTLD_LAZY | RTLD_LOCAL);
+            if (h == nullptr) continue;
+            auto fn_info = reinterpret_cast<LibWebpApi::GetInfoFn>(::dlsym(h, "WebPGetInfo"));
+            auto fn_dec = reinterpret_cast<LibWebpApi::DecodeRgbIntoFn>(::dlsym(h, "WebPDecodeRGBInto"));
+            if (fn_info != nullptr && fn_dec != nullptr) {
+                api.handle = h;
+                api.get_info = fn_info;
+                api.decode_rgb_into = fn_dec;
+                api.loaded = true;
+                return;
+            }
+            ::dlclose(h);
+        }
+    });
+    return api;
+}
+
+bool is_webp_magic(const uint8_t* data, std::size_t size) noexcept {
+    return (size >= 12U &&
+            data[0] == 0x52U && data[1] == 0x49U && data[2] == 0x46U && data[3] == 0x46U &&
+            data[8] == 0x57U && data[9] == 0x45U && data[10] == 0x42U && data[11] == 0x50U);
+}
+
+bool validate_decoded_image_dims(int w, int h, std::string* err_out) {
+    if (w <= 0 || h <= 0) {
+        return set_err(err_out, "vision_decode_image_memory: invalid non-positive image dimensions");
+    }
+    const uint64_t uw = static_cast<uint64_t>(w);
+    const uint64_t uh = static_cast<uint64_t>(h);
+    if (uw > kVisionMaxImageDimension || uh > kVisionMaxImageDimension) {
+        return set_err(err_out, "vision_decode_image_memory: image dimensions exceed limit (" +
+                                    std::to_string(w) + "x" + std::to_string(h) + " > " +
+                                    std::to_string(kVisionMaxImageDimension) + ")");
+    }
+    if (uw * uh > kVisionMaxImagePixels) {
+        return set_err(err_out, "vision_decode_image_memory: image pixel count exceeds limit (" +
+                                    std::to_string(w) + "x" + std::to_string(h) + ")");
+    }
+    return true;
+}
+
+}  // namespace
+
 bool vision_decode_image_memory(const uint8_t* data,
                                 std::size_t size,
                                 VisionRgbImage* out,
@@ -235,9 +305,53 @@ bool vision_decode_image_memory(const uint8_t* data,
     if (data == nullptr || size == 0U || out == nullptr) {
         return set_err(err_out, "vision_decode_image_memory: invalid arguments");
     }
-    if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    if (size > kVisionMaxDecodeInputBytes ||
+        size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         return set_err(err_out, "vision_decode_image_memory: image buffer too large");
     }
+
+    if (is_webp_magic(data, size)) {
+        const LibWebpApi& webp = get_libwebp_api();
+        if (!webp.loaded) {
+            return set_err(err_out, "vision_decode_image_memory: libwebp runtime library unavailable");
+        }
+        int w = 0;
+        int h = 0;
+        if (webp.get_info(data, size, &w, &h) == 0) {
+            return set_err(err_out, "vision_decode_image_memory: invalid or corrupted WebP header");
+        }
+        if (!validate_decoded_image_dims(w, h, err_out)) {
+            return false;
+        }
+        const std::size_t stride = static_cast<std::size_t>(w) * 3U;
+        if (stride > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            return set_err(err_out, "vision_decode_image_memory: WebP row stride overflow");
+        }
+        const std::size_t nbytes = stride * static_cast<std::size_t>(h);
+        out->width = static_cast<uint32_t>(w);
+        out->height = static_cast<uint32_t>(h);
+        out->rgb.resize(nbytes);
+        if (webp.decode_rgb_into(data, size, out->rgb.data(), nbytes, static_cast<int>(stride)) == nullptr) {
+            out->width = 0U;
+            out->height = 0U;
+            out->rgb.clear();
+            return set_err(err_out, "vision_decode_image_memory: WebPDecodeRGBInto failed (corrupted WebP)");
+        }
+        return true;
+    }
+
+    int info_w = 0;
+    int info_h = 0;
+    int info_comp = 0;
+    if (stbi_info_from_memory(data, static_cast<int>(size), &info_w, &info_h, &info_comp) == 0) {
+        const char* reason = stbi_failure_reason();
+        return set_err(err_out, std::string("stbi_info_from_memory failed: ") +
+                                    (reason ? reason : "unsupported or corrupted image"));
+    }
+    if (!validate_decoded_image_dims(info_w, info_h, err_out)) {
+        return false;
+    }
+
     int w = 0;
     int h = 0;
     int comp = 0;
@@ -247,6 +361,10 @@ bool vision_decode_image_memory(const uint8_t* data,
         const char* reason = stbi_failure_reason();
         return set_err(err_out, std::string("stbi_load_from_memory failed: ") +
                                     (reason ? reason : "unknown error"));
+    }
+    if (!validate_decoded_image_dims(w, h, err_out)) {
+        stbi_image_free(pixels);
+        return false;
     }
     out->width = static_cast<uint32_t>(w);
     out->height = static_cast<uint32_t>(h);

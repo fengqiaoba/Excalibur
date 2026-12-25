@@ -1362,4 +1362,128 @@ bool Tokenizer::encode_chat(std::span<const ChatMessage> messages,
     return true;
 }
 
+bool Tokenizer::encode_chat_multimodal(std::span<const ChatMessage> messages,
+                                       std::vector<std::vector<int32_t>>* out_text_chunks,
+                                       std::vector<uint32_t>* out_image_indices,
+                                       const ChatTemplateOptions& opts,
+                                       std::string* err_out) const {
+    if (!initialized_ || out_text_chunks == nullptr || out_image_indices == nullptr) {
+        return set_err(err_out, "Tokenizer uninitialized or null multimodal output");
+    }
+    std::string effort;
+    if (!resolve_qwen4_effort(opts, &effort, err_out)) {
+        return false;
+    }
+
+    const auto ordered = reorder_qwen4_tool_messages(messages);
+    int last_user_idx = -1;
+    if (!opts.preserve_thinking) {
+        for (std::size_t i = 0; i < ordered.size(); ++i) {
+            if (ordered[i]->role == "user") {
+                last_user_idx = static_cast<int>(i);
+            }
+        }
+    }
+
+    out_text_chunks->clear();
+    out_image_indices->clear();
+    out_text_chunks->emplace_back();
+
+    auto cur_vec = [&]() -> std::vector<int32_t>* { return &out_text_chunks->back(); };
+    auto push_tok = [&](int32_t tid) { cur_vec()->push_back(tid); };
+    auto push_raw = [&](std::string_view sv) {
+        if (!sv.empty()) {
+            encode_raw_segment(sv, cur_vec());
+        }
+    };
+
+    push_tok(im_start_id_);
+    std::string sys_pre = "system\nReasoning effort is set to " + effort + ".";
+    if (!opts.tools_json.empty()) {
+        sys_pre.append("\n\n");
+        sys_pre.append(build_tools_preamble(opts.tools_json));
+    }
+    push_raw(sys_pre);
+    push_tok(im_end_id_);
+    push_raw("\n");
+
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        const ChatMessage& m = *ordered[i];
+        const std::string_view role = (m.role == "developer") ? "system" : std::string_view(m.role);
+        if (role == "system" || role == "user") {
+            push_tok(im_start_id_);
+            std::string pending(role);
+            pending.push_back('\n');
+            if (!m.content_parts.empty()) {
+                for (const auto& part : m.content_parts) {
+                    if (part.is_image) {
+                        push_raw(pending);
+                        pending.clear();
+                        out_image_indices->push_back(part.image_index);
+                        out_text_chunks->emplace_back();
+                    } else {
+                        pending.append(part.text);
+                    }
+                }
+                push_raw(pending);
+            } else {
+                pending.append(m.content);
+                push_raw(pending);
+            }
+            push_tok(im_end_id_);
+            push_raw("\n");
+        } else if (role == "assistant") {
+            std::string_view reasoning;
+            if (opts.preserve_thinking || static_cast<int>(i) >= last_user_idx) {
+                reasoning = trim_ascii_ws(m.reasoning_content);
+            }
+            const std::string_view content = trim_ascii_ws(m.content);
+            push_tok(im_start_id_);
+            push_raw("assistant\n");
+            push_tok(think_start_id_);
+            if (!reasoning.empty()) {
+                push_raw(reasoning);
+            }
+            push_tok(think_end_id_);
+            if (!content.empty()) {
+                push_raw(content);
+            }
+            for (const auto& tc : m.tool_calls) {
+                push_tok(tool_call_start_id_);
+                std::string tc_body = "\n<function=" + tc.name + ">\n";
+                for (const auto& arg : tc.arguments) {
+                    tc_body.append("<parameter=");
+                    tc_body.append(arg.name);
+                    tc_body.append(">\n");
+                    tc_body.append(arg.value);
+                    tc_body.append("\n</parameter>\n");
+                }
+                tc_body.append("</function>\n");
+                push_raw(tc_body);
+                push_tok(tool_call_end_id_);
+            }
+            push_tok(im_end_id_);
+            push_raw("\n");
+        } else if (role == "tool") {
+            push_tok(im_start_id_);
+            std::string body = "tool\n" + m.content + "\n";
+            push_raw(body);
+            push_tok(im_end_id_);
+            push_raw("\n");
+        } else {
+            return set_err(err_out, "Unsupported chat message role: " + m.role);
+        }
+    }
+
+    if (opts.add_generation_prompt) {
+        push_tok(im_start_id_);
+        push_raw("assistant\n");
+        push_tok(think_start_id_);
+        if (effort == "off") {
+            push_tok(think_end_id_);
+        }
+    }
+    return true;
+}
+
 }  // namespace xcal

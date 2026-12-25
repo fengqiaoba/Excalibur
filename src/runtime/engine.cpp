@@ -6104,10 +6104,22 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         req.h_all_nextn_out = h_all_nextn_out;
         req.d_last_logits_out = (last_token_out != nullptr) ? impl_->d_logits_ : nullptr;
         req.h_last_logits_out = (last_token_out != nullptr) ? last_token_out->h_logits : nullptr;
+        std::vector<int32_t> shifted_pos_4d;
         if (mm_plan != nullptr) {
             req.h_pos_4d = mm_plan->pos_4d.data();
             req.image_spans = mm_plan->image_spans.empty() ? nullptr : mm_plan->image_spans.data();
             req.num_image_spans = static_cast<uint32_t>(mm_plan->image_spans.size());
+        } else if (impl_->rope_pos_delta_ != 0) {
+            shifted_pos_4d.resize(static_cast<std::size_t>(n_tokens) * 4U);
+            for (uint32_t t = 0U; t < n_tokens; ++t) {
+                const int32_t logical_pos =
+                    static_cast<int32_t>(pos_start + t) - impl_->rope_pos_delta_;
+                shifted_pos_4d[static_cast<std::size_t>(t) * 4U + 0U] = logical_pos;
+                shifted_pos_4d[static_cast<std::size_t>(t) * 4U + 1U] = logical_pos;
+                shifted_pos_4d[static_cast<std::size_t>(t) * 4U + 2U] = logical_pos;
+                shifted_pos_4d[static_cast<std::size_t>(t) * 4U + 3U] = logical_pos;
+            }
+            req.h_pos_4d = shifted_pos_4d.data();
         }
 
         const bool has_host_kv_pf =
@@ -7019,6 +7031,8 @@ bool Engine::sync_state_from_state_manager() noexcept {
     }
     (void)impl_->expert_cache_.flush_async_replacement();
     impl_->prefill_rb1_valid_ = false;
+    impl_->rope_pos_delta_ = 0;
+    impl_->session_has_vision_ = false;
     impl_->host_kv_synced_len_ = impl_->state_mgr_.seq_len();
     const hipStream_t stream = impl_->stream_compute_;
     for (uint32_t s = 0; s < kNumGdnLayers; ++s) {

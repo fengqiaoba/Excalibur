@@ -1573,12 +1573,205 @@ bool normalize_reasoning_options(const JsonValue& root,
     return true;
 }
 
+uint64_t fnv1a_64_bytes(const uint8_t* data, std::size_t len) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool has_supported_image_magic(const uint8_t* data, std::size_t len) noexcept {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (len >= 8U && data[0] == 0x89U && data[1] == 0x50U && data[2] == 0x4EU &&
+        data[3] == 0x47U && data[4] == 0x0DU && data[5] == 0x0AU && data[6] == 0x1AU &&
+        data[7] == 0x0AU) {
+        return true;
+    }
+    // JPEG: FF D8 FF
+    if (len >= 3U && data[0] == 0xFFU && data[1] == 0xD8U && data[2] == 0xFFU) {
+        return true;
+    }
+    // WebP: RIFF....WEBP
+    if (len >= 12U && data[0] == 0x52U && data[1] == 0x49U && data[2] == 0x46U &&
+        data[3] == 0x46U && data[8] == 0x57U && data[9] == 0x45U && data[10] == 0x42U &&
+        data[11] == 0x50U) {
+        return true;
+    }
+    return false;
+}
+
+int base64_char_value(unsigned char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return static_cast<int>(c - 'A');
+    if (c >= 'a' && c <= 'z') return static_cast<int>(c - 'a') + 26;
+    if (c >= '0' && c <= '9') return static_cast<int>(c - '0') + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+bool decode_base64_strict(std::string_view b64,
+                          std::size_t max_decoded_bytes,
+                          std::vector<uint8_t>* out,
+                          int* http_status_out,
+                          std::string* err_out) {
+    out->clear();
+    // Upper bound estimate before full decode to fail fast on oversized images.
+    std::size_t non_ws = 0U;
+    for (char ch : b64) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        ++non_ws;
+    }
+    if (non_ws == 0U) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(err_out, "Empty base64 image payload");
+    }
+    if ((non_ws % 4U) != 0U) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(err_out, "Invalid base64 image payload length");
+    }
+    const std::size_t max_possible = (non_ws / 4U) * 3U;
+    if (max_possible > max_decoded_bytes + 2U) {
+        if (http_status_out) *http_status_out = 413;
+        return set_err(err_out, "Encoded image exceeds single-image 16 MiB limit");
+    }
+
+    out->reserve(std::min(max_possible, max_decoded_bytes));
+    int quad[4] = {0, 0, 0, 0};
+    int qlen = 0;
+    bool seen_pad = false;
+
+    for (char ch : b64) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            continue;
+        }
+        if (ch == '=') {
+            if (qlen < 2) {
+                if (http_status_out) *http_status_out = 400;
+                return set_err(err_out, "Malformed base64 padding in image_url");
+            }
+            quad[qlen++] = -2;
+            seen_pad = true;
+        } else {
+            if (seen_pad) {
+                if (http_status_out) *http_status_out = 400;
+                return set_err(err_out, "Unexpected data after base64 padding in image_url");
+            }
+            const int v = base64_char_value(static_cast<unsigned char>(ch));
+            if (v < 0) {
+                if (http_status_out) *http_status_out = 400;
+                return set_err(err_out, "Invalid character in base64 image_url");
+            }
+            quad[qlen++] = v;
+        }
+
+        if (qlen == 4) {
+            if (quad[2] == -2 && quad[3] != -2) {
+                if (http_status_out) *http_status_out = 400;
+                return set_err(err_out, "Malformed base64 padding in image_url");
+            }
+            const std::size_t emit_n = (quad[2] == -2) ? 1U : ((quad[3] == -2) ? 2U : 3U);
+            if (out->size() + emit_n > max_decoded_bytes) {
+                if (http_status_out) *http_status_out = 413;
+                return set_err(err_out, "Decoded image exceeds single-image 16 MiB limit");
+            }
+            const uint32_t b0 = static_cast<uint32_t>(quad[0]);
+            const uint32_t b1 = static_cast<uint32_t>(quad[1]);
+            out->push_back(static_cast<uint8_t>((b0 << 2U) | (b1 >> 4U)));
+            if (emit_n >= 2U) {
+                const uint32_t b2 = static_cast<uint32_t>(quad[2]);
+                out->push_back(static_cast<uint8_t>(((b1 & 0x0FU) << 4U) | (b2 >> 2U)));
+                if (emit_n == 3U) {
+                    const uint32_t b3 = static_cast<uint32_t>(quad[3]);
+                    out->push_back(static_cast<uint8_t>(((b2 & 0x03U) << 6U) | b3));
+                }
+            }
+            qlen = 0;
+        }
+    }
+
+    if (qlen != 0 || out->empty()) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(err_out, "Truncated or empty base64 image_url payload");
+    }
+    return true;
+}
+
+bool parse_data_image_url(std::string_view raw_url,
+                          ChatImageInput* out_img,
+                          int* http_status_out,
+                          std::string* err_out) {
+    // Trim surrounding ASCII whitespace
+    while (!raw_url.empty() &&
+           (raw_url.front() == ' ' || raw_url.front() == '\t' ||
+            raw_url.front() == '\r' || raw_url.front() == '\n')) {
+        raw_url.remove_prefix(1U);
+    }
+    while (!raw_url.empty() &&
+           (raw_url.back() == ' ' || raw_url.back() == '\t' ||
+            raw_url.back() == '\r' || raw_url.back() == '\n')) {
+        raw_url.remove_suffix(1U);
+    }
+    if (raw_url.empty()) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(err_out, "Empty image_url.url");
+    }
+
+    const std::size_t comma = raw_url.find(',');
+    if (comma == std::string_view::npos || comma < 12U || comma > 128U) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(
+            err_out,
+            "Unsupported image_url scheme: only data:image/(png|jpeg|jpg|webp);base64,... is allowed");
+    }
+
+    std::string header(raw_url.substr(0, comma));
+    for (char& ch : header) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    std::string norm_mime;
+    if (header == "data:image/png;base64") {
+        norm_mime = "image/png";
+    } else if (header == "data:image/jpeg;base64" || header == "data:image/jpg;base64") {
+        norm_mime = "image/jpeg";
+    } else if (header == "data:image/webp;base64") {
+        norm_mime = "image/webp";
+    } else {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(
+            err_out,
+            "Unsupported image_url scheme or MIME type: only data:image/(png|jpeg|jpg|webp);base64,... is allowed");
+    }
+
+    const std::string_view b64_payload = raw_url.substr(comma + 1U);
+    std::vector<uint8_t> raw_bytes;
+    if (!decode_base64_strict(b64_payload, kHttpMaxSingleImageBytes, &raw_bytes, http_status_out, err_out)) {
+        return false;
+    }
+    if (!has_supported_image_magic(raw_bytes.data(), raw_bytes.size())) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(err_out, "Decoded image_url bytes do not match PNG, JPEG, or WebP magic header");
+    }
+
+    out_img->mime_type = std::move(norm_mime);
+    out_img->content_hash = fnv1a_64_bytes(raw_bytes.data(), raw_bytes.size());
+    out_img->bytes = std::move(raw_bytes);
+    return true;
+}
+
 bool parse_chat_completion_request(const JsonValue& root,
                                    const std::string& default_model,
                                    const Tokenizer* tokenizer,
                                    uint64_t seq_id,
                                    ChatGenerationRequest* out,
+                                   int* http_status_out,
                                    std::string* err_out) {
+    if (http_status_out != nullptr) {
+        *http_status_out = 400;
+    }
     if (!root.is_object()) {
         return set_err(err_out, "Request body must be a JSON object");
     }
@@ -1613,13 +1806,72 @@ bool parse_chat_completion_request(const JsonValue& root,
             if (cv->is_string()) {
                 m.content = cv->str_val;
             } else if (cv->is_array()) {
+                bool msg_has_image = false;
+                std::vector<ChatContentPart> parts;
+                parts.reserve(cv->arr_val.size());
                 for (const auto& part : cv->arr_val) {
-                    if (part.is_object() && part.get_string("type", "text") == "text") {
-                        m.content.append(part.get_string("text"));
-                    } else if (part.is_string()) {
+                    if (part.is_string()) {
                         m.content.append(part.str_val);
+                        ChatContentPart cp{};
+                        cp.is_image = false;
+                        cp.text = part.str_val;
+                        parts.push_back(std::move(cp));
+                        continue;
+                    }
+                    if (!part.is_object()) {
+                        return set_err(err_out, "Each content array item must be a string or object");
+                    }
+                    const std::string ptype = part.get_string("type", "text");
+                    if (ptype == "text") {
+                        const std::string txt = part.get_string("text");
+                        m.content.append(txt);
+                        ChatContentPart cp{};
+                        cp.is_image = false;
+                        cp.text = txt;
+                        parts.push_back(std::move(cp));
+                    } else if (ptype == "image_url") {
+                        if (m.role != "user" && m.role != "system" && m.role != "developer") {
+                            return set_err(err_out, "image_url parts are only allowed in user/system messages");
+                        }
+                        if (req.images.size() >= kHttpMaxImagesPerRequest) {
+                            return set_err(err_out, "Too many images in a single request (max 8)");
+                        }
+                        const JsonValue* iu = part.find("image_url");
+                        std::string url_str;
+                        if (iu == nullptr) {
+                            return set_err(err_out, "Missing image_url field in image_url content part");
+                        } else if (iu->is_string()) {
+                            url_str = iu->str_val;
+                        } else if (iu->is_object()) {
+                            const JsonValue* uv = iu->find("url");
+                            if (uv == nullptr || !uv->is_string()) {
+                                return set_err(err_out, "Missing string image_url.url field");
+                            }
+                            url_str = uv->str_val;
+                        } else {
+                            return set_err(err_out, "image_url must be a string or object with url");
+                        }
+
+                        ChatImageInput img_in{};
+                        if (!parse_data_image_url(url_str, &img_in, http_status_out, err_out)) {
+                            return false;
+                        }
+                        const uint32_t img_idx = static_cast<uint32_t>(req.images.size());
+                        req.images.push_back(std::move(img_in));
+                        ChatContentPart cp{};
+                        cp.is_image = true;
+                        cp.image_index = img_idx;
+                        parts.push_back(std::move(cp));
+                        msg_has_image = true;
+                    } else {
+                        return set_err(err_out, "Unsupported content part type: " + ptype);
                     }
                 }
+                if (msg_has_image) {
+                    m.content_parts = std::move(parts);
+                }
+            } else if (!cv->is_null()) {
+                return set_err(err_out, "Message content must be a string, array, or null");
             }
         }
         m.reasoning_content = mv.get_string("reasoning_content");
@@ -1751,8 +2003,18 @@ bool parse_chat_completion_request(const JsonValue& root,
     }
 
     if (tokenizer != nullptr && tokenizer->is_initialized()) {
-        if (!tokenizer->encode_chat(req.messages, &req.prompt_tokens, req.template_opts, err_out)) {
-            return false;
+        if (req.images.empty()) {
+            if (!tokenizer->encode_chat(req.messages, &req.prompt_tokens, req.template_opts, err_out)) {
+                return false;
+            }
+        } else {
+            if (!tokenizer->encode_chat_multimodal(req.messages,
+                                                   &req.multimodal_text_chunks,
+                                                   &req.multimodal_image_order,
+                                                   req.template_opts,
+                                                   err_out)) {
+                return false;
+            }
         }
     }
 
@@ -2200,18 +2462,39 @@ void HttpServer::handle_connection(int client_fd) {
 
             const uint64_t seq = req_seq_.fetch_add(1U, std::memory_order_relaxed) + 1U;
             ChatGenerationRequest chat_req;
+            int req_err_status = 400;
             if (!parse_chat_completion_request(
-                    root, cfg_.model_id, tokenizer_, seq, &chat_req, &jerr)) {
+                    root, cfg_.model_id, tokenizer_, seq, &chat_req, &req_err_status, &jerr)) {
+                const char* status_text =
+                    (req_err_status == 413) ? "Payload Too Large" : "Bad Request";
                 (void)send_openai_error(
-                    client_fd, 400, "Bad Request", jerr, "invalid_request_error", keep_alive);
+                    client_fd, req_err_status, status_text, jerr, "invalid_request_error", keep_alive);
                 if (!keep_alive) break;
                 continue;
             }
 
-            // Free multi-MB parsed DOM & raw body immediately before GPU inference!
+            // Free multi-MB parsed DOM & raw body immediately before image validation & GPU inference!
             root = JsonValue{};
             raw_req.body.clear();
             raw_req.body.shrink_to_fit();
+
+            // Pre-validate multimodal vision availability & image decoding BEFORE sending 200/SSE headers!
+            if (!chat_req.images.empty()) {
+                int val_status = 400;
+                std::string val_err;
+                if (!backend_->validate_multimodal_images(chat_req, &val_status, &val_err)) {
+                    const char* status_text =
+                        (val_status == 413) ? "Payload Too Large" : "Bad Request";
+                    (void)send_openai_error(client_fd,
+                                            val_status,
+                                            status_text,
+                                            val_err.empty() ? "Invalid multimodal image input" : val_err,
+                                            "invalid_request_error",
+                                            keep_alive);
+                    if (!keep_alive) break;
+                    continue;
+                }
+            }
 
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             const bool init_thinking = (chat_req.resolved_reasoning_effort != "off");

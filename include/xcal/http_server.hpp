@@ -191,13 +191,25 @@ private:
 // 3. Abstract InferenceBackend & Production POSIX HTTP/1.1 + SSE Server (:18080)
 // ============================================================================
 
+inline constexpr uint32_t kHttpMaxImagesPerRequest = 8U;
+inline constexpr std::size_t kHttpMaxSingleImageBytes = 16ULL * 1024ULL * 1024ULL;
+
+struct ChatImageInput {
+    std::string mime_type;         // Normalized lowercase: image/png, image/jpeg, image/webp
+    std::vector<uint8_t> bytes;    // Decoded raw PNG/JPEG/WebP payload (<= 16 MiB)
+    uint64_t content_hash = 0;     // FNV-1a 64-bit digest for active-session prefix reuse
+};
+
 struct ChatGenerationRequest {
     std::string request_id;
     std::string model;
     std::vector<ChatMessage> messages;
     ChatTemplateOptions template_opts;
     std::string resolved_reasoning_effort;  // "off", "low", "high", "xhigh"
-    std::vector<int32_t> prompt_tokens;     // Populated if Tokenizer is attached to HttpServer
+    std::vector<int32_t> prompt_tokens;     // Populated if Tokenizer is attached to HttpServer (text-only)
+    std::vector<ChatImageInput> images;     // Decoded OpenAI image_url payloads (empty for text-only)
+    std::vector<std::vector<int32_t>> multimodal_text_chunks;  // size == multimodal_image_order.size() + 1
+    std::vector<uint32_t> multimodal_image_order;              // indexes into `images`
 
     int32_t max_tokens = 4096;
     double temperature = 0.0;
@@ -255,6 +267,24 @@ public:
                           const StreamEmitSink& sink,
                           GenerationTimings* timings_out,
                           std::string* err_out) = 0;
+
+    // Optional vision capability & pre-stream image validation hook (called before sending 200/SSE).
+    virtual bool vision_enabled() const noexcept { return false; }
+
+    virtual bool validate_multimodal_images(const ChatGenerationRequest& req,
+                                            int* http_status_out,
+                                            std::string* err_out) const {
+        if (req.images.empty()) {
+            return true;
+        }
+        if (http_status_out != nullptr) {
+            *http_status_out = 400;
+        }
+        if (err_out != nullptr) {
+            *err_out = "Vision is disabled on this server (start with --mmproj <path> --vision dynamic)";
+        }
+        return false;
+    }
 
     // Optional hook for explicit NVMe session flush / cache telemetry (`POST /cache/flush`).
     virtual bool flush_session_cache(std::string* info_json_out, std::string* err_out) {

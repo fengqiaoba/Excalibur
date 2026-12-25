@@ -119,6 +119,11 @@ public:
                   GenerationTimings* timings_out,
                   std::string* err_out) override;
 
+    bool vision_enabled() const noexcept override;
+    bool validate_multimodal_images(const ChatGenerationRequest& req,
+                                    int* http_status_out,
+                                    std::string* err_out) const override;
+
     bool flush_session_cache(std::string* info_json_out, std::string* err_out) override;
 
     // Best-effort atomic NVMe session persistence invoked on SIGINT/SIGTERM teardown.
@@ -131,6 +136,23 @@ public:
     std::size_t active_session_len() const noexcept;
 
 private:
+    struct ActiveVisionImageSig {
+        uint32_t start_index = 0;
+        uint32_t n_tokens = 0;
+        uint32_t grid_x = 0;
+        uint32_t grid_y = 0;
+        std::size_t byte_size = 0;
+        uint64_t content_hash = 0;
+    };
+
+    bool run_prefill_multimodal(const ChatGenerationRequest& req,
+                                DecodeOutputs* out_last,
+                                std::vector<int32_t>* out_full_prompt_tokens,
+                                uint32_t* out_cache_n,
+                                uint32_t* out_prompt_n,
+                                double* out_prompt_ms,
+                                std::string* err_out);
+
     bool run_prefill_with_prefix_cache(const std::vector<int32_t>& prompt_tokens,
                                        bool need_all_nextn,
                                        DecodeOutputs* out_last,
@@ -176,6 +198,8 @@ private:
 
     mutable std::mutex state_mu_;
     std::vector<int32_t> active_session_tokens_;
+    bool active_session_has_vision_ = false;
+    std::vector<ActiveVisionImageSig> active_session_image_sigs_;
     std::vector<float> active_last_h_nextn_;  // [8192] h_nextn of active_session_tokens_.back() (32 KiB)
     std::vector<float> h_logits_scratch_;
     std::vector<float> h_anchor_h_nextn_;

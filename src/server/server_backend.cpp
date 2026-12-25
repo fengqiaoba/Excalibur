@@ -340,12 +340,12 @@ bool apply_config_kv(const std::string& raw_key,
     } else if (key == "XCAL_PERSIST_ON_SHUTDOWN") {
         if (!parse_bool_str(val, &b)) return set_err(err_out, "Invalid XCAL_PERSIST_ON_SHUTDOWN: " + val);
         cfg->persist_on_shutdown = b;
-    } else if (key == "XCAL_MMPROJ") {
+    } else if (key == "XCAL_MMPROJ" || key == "XCAL_MMPROJ_PATH" || key == "MMPROJ_PATH") {
         cfg->engine.mmproj_path = val;
-    } else if (key == "XCAL_VISION_MODE") {
+    } else if (key == "XCAL_VISION_MODE" || key == "VISION_MODE") {
         VisionMode vm = VisionMode::kDynamic;
         if (!parse_vision_mode_str(val, &vm)) {
-            return set_err(err_out, "Invalid XCAL_VISION_MODE (expected off|dynamic): " + val);
+            return set_err(err_out, "Invalid VISION_MODE/XCAL_VISION_MODE (expected off|dynamic): " + val);
         }
         cfg->engine.vision_mode = vm;
     } else if (key == "XCAL_LOG_REQUESTS") {
@@ -1074,8 +1074,10 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
 
     const hipStream_t stream = engine_->compute_stream();
 
-    // Fast path 1: strict in-place continuation of active resident session (always leaves >= 1 tail token!)
-    if (!active_session_tokens_.empty() &&
+    // Fast path 1: strict in-place continuation of active resident text-only session (always leaves >= 1 tail token!)
+    if (!active_session_has_vision_ &&
+        !engine_->session_has_vision() &&
+        !active_session_tokens_.empty() &&
         active_session_tokens_.size() < prompt_tokens.size() &&
         engine_->seq_len() == active_session_tokens_.size() &&
         match_history_prefix(active_session_tokens_, prompt_tokens,
@@ -1110,6 +1112,8 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                 cache_n = hyd.matched_tokens;
                 active_session_tokens_.assign(prompt_tokens.begin(),
                                               prompt_tokens.begin() + cache_n);
+                active_session_has_vision_ = false;
+                active_session_image_sigs_.clear();
                 active_last_h_nextn_ = std::move(hyd.last_h_nextn);
                 if (!prev_same_doc && hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
                     (void)engine_->adapt_experts_from_counts(hyd.expert_counts.data(), 320U, 64U);
@@ -1145,6 +1149,8 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
             mtp_kv_synced = true;
         }
         active_session_tokens_.clear();
+        active_session_has_vision_ = false;
+        active_session_image_sigs_.clear();
         active_last_h_nextn_.clear();
         pf_reset_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tres0).count();
     }
@@ -1702,6 +1708,361 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
     return true;
 }
 
+bool ExcaliburBackend::vision_enabled() const noexcept {
+    return (engine_ != nullptr && engine_->is_initialized() && engine_->vision_enabled());
+}
+
+bool ExcaliburBackend::validate_multimodal_images(const ChatGenerationRequest& req,
+                                                  int* http_status_out,
+                                                  std::string* err_out) const {
+    if (req.images.empty()) {
+        return true;
+    }
+    if (!vision_enabled()) {
+        if (http_status_out != nullptr) *http_status_out = 400;
+        return set_err(
+            err_out,
+            "Vision is disabled on this server (start with --mmproj <path> --vision dynamic)");
+    }
+    if (req.images.size() > kVisionMaxImagesPerRequest) {
+        if (http_status_out != nullptr) *http_status_out = 400;
+        return set_err(err_out, "Too many images in a single request (max 8)");
+    }
+    const VisionEncoder* venc = engine_->vision_encoder();
+    const uint32_t total_slots = engine_->expert_cache().total_slots();
+    for (std::size_t i = 0; i < req.images.size(); ++i) {
+        const auto& img = req.images[i];
+        if (img.bytes.empty()) {
+            if (http_status_out != nullptr) *http_status_out = 400;
+            return set_err(err_out, "Empty image payload at index " + std::to_string(i));
+        }
+        if (img.bytes.size() > kVisionMaxHttpImageBytes) {
+            if (http_status_out != nullptr) *http_status_out = 413;
+            return set_err(err_out, "Image payload exceeds 16 MiB limit at index " + std::to_string(i));
+        }
+        VisionRgbImage rgb{};
+        std::string dec_err;
+        if (!vision_decode_image_memory(img.bytes.data(), img.bytes.size(), &rgb, &dec_err)) {
+            if (http_status_out != nullptr) {
+                const bool too_big =
+                    (dec_err.find("exceed") != std::string::npos ||
+                     dec_err.find("too large") != std::string::npos);
+                *http_status_out = too_big ? 413 : 400;
+            }
+            return set_err(err_out, "Failed to decode image[" + std::to_string(i) + "]: " + dec_err);
+        }
+        if (venc != nullptr) {
+            const std::size_t req_vram = venc->required_vram_bytes_for_image(rgb.width, rgb.height);
+            const uint32_t need_slots = static_cast<uint32_t>(
+                (req_vram + kTrunkExpertStrideBytes - 1U) / kTrunkExpertStrideBytes);
+            if (req_vram == 0U || need_slots == 0U || need_slots >= total_slots) {
+                if (http_status_out != nullptr) *http_status_out = 413;
+                return set_err(err_out,
+                               "Image[" + std::to_string(i) + "] exceeds transient VRAM borrow capacity");
+            }
+        }
+    }
+    return true;
+}
+
+bool ExcaliburBackend::run_prefill_multimodal(const ChatGenerationRequest& req,
+                                              DecodeOutputs* out_last,
+                                              std::vector<int32_t>* out_full_prompt_tokens,
+                                              uint32_t* out_cache_n,
+                                              uint32_t* out_prompt_n,
+                                              double* out_prompt_ms,
+                                              std::string* err_out) {
+    if (!engine_->vision_enabled()) {
+        return set_err(err_out, "Vision is disabled on this server");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::vector<std::vector<int32_t>> local_chunks;
+    std::vector<uint32_t> local_order;
+    const std::vector<std::vector<int32_t>>* text_chunks_ptr = &req.multimodal_text_chunks;
+    const std::vector<uint32_t>* image_order_ptr = &req.multimodal_image_order;
+    if (text_chunks_ptr->empty() || text_chunks_ptr->size() != image_order_ptr->size() + 1U) {
+        if (!engine_->tokenizer().encode_chat_multimodal(
+                req.messages, &local_chunks, &local_order, req.template_opts, err_out)) {
+            return false;
+        }
+        text_chunks_ptr = &local_chunks;
+        image_order_ptr = &local_order;
+    }
+    const auto& text_chunks = *text_chunks_ptr;
+    const auto& image_order = *image_order_ptr;
+    if (text_chunks.size() != image_order.size() + 1U || image_order.empty()) {
+        return set_err(err_out, "run_prefill_multimodal: malformed multimodal chunks/image order");
+    }
+    for (uint32_t idx : image_order) {
+        if (idx >= req.images.size()) {
+            return set_err(err_out, "run_prefill_multimodal: image index out of bounds");
+        }
+    }
+
+    // Attempt live in-place continuation of active resident vision session (e.g., multi-turn follow-up).
+    // Strictly isolated from pure-text PrefixCache!
+    bool can_reuse_live = false;
+    std::size_t reuse_matched_images = 0U;
+    std::size_t reuse_tail_chunk = 0U;
+    std::size_t reuse_tail_offset = 0U;
+
+    if (active_session_has_vision_ &&
+        engine_->session_has_vision() &&
+        !active_session_tokens_.empty() &&
+        engine_->seq_len() == active_session_tokens_.size() &&
+        !active_session_image_sigs_.empty() &&
+        image_order.size() >= active_session_image_sigs_.size()) {
+        std::size_t cur_pos = 0U;
+        const std::size_t active_n = active_session_tokens_.size();
+        bool ok_walk = true;
+        for (std::size_t ci = 0U; ci < text_chunks.size() && ok_walk; ++ci) {
+            const auto& chunk = text_chunks[ci];
+            if (cur_pos + chunk.size() < active_n) {
+                for (std::size_t k = 0U; k < chunk.size(); ++k) {
+                    if (active_session_tokens_[cur_pos + k] != chunk[k]) {
+                        ok_walk = false;
+                        break;
+                    }
+                }
+                cur_pos += chunk.size();
+            } else {
+                const std::size_t need = active_n - cur_pos;
+                for (std::size_t k = 0U; k < need; ++k) {
+                    if (active_session_tokens_[cur_pos + k] != chunk[k]) {
+                        ok_walk = false;
+                        break;
+                    }
+                }
+                if (ok_walk && reuse_matched_images == active_session_image_sigs_.size()) {
+                    // Check that at least 1 token remains in suffix (text or new image)
+                    bool has_tail = (need < chunk.size()) || (ci < image_order.size());
+                    for (std::size_t cj = ci + 1U; !has_tail && cj < text_chunks.size(); ++cj) {
+                        if (!text_chunks[cj].empty()) has_tail = true;
+                    }
+                    if (has_tail) {
+                        can_reuse_live = true;
+                        reuse_tail_chunk = ci;
+                        reuse_tail_offset = need;
+                    }
+                }
+                break;
+            }
+            if (!ok_walk) break;
+
+            if (ci < image_order.size()) {
+                if (reuse_matched_images >= active_session_image_sigs_.size()) {
+                    ok_walk = false;
+                    break;
+                }
+                const auto& sig = active_session_image_sigs_[reuse_matched_images];
+                const auto& img_in = req.images[image_order[ci]];
+                const std::size_t span_total = 1U + static_cast<std::size_t>(sig.n_tokens) + 1U;
+                if (img_in.content_hash != sig.content_hash ||
+                    img_in.bytes.size() != sig.byte_size ||
+                    cur_pos + span_total > active_n ||
+                    sig.start_index != static_cast<uint32_t>(cur_pos + 1U) ||
+                    active_session_tokens_[cur_pos] != kQwen4VisionStartTokenId ||
+                    active_session_tokens_[cur_pos + 1U + sig.n_tokens] != kQwen4VisionEndTokenId) {
+                    ok_walk = false;
+                    break;
+                }
+                for (uint32_t p = 0U; p < sig.n_tokens; ++p) {
+                    if (active_session_tokens_[cur_pos + 1U + p] != kQwen4ImagePadTokenId) {
+                        ok_walk = false;
+                        break;
+                    }
+                }
+                if (!ok_walk) break;
+                cur_pos += span_total;
+                ++reuse_matched_images;
+                if (cur_pos == active_n && reuse_matched_images == active_session_image_sigs_.size()) {
+                    bool has_tail = (ci + 1U < image_order.size());
+                    for (std::size_t cj = ci + 1U; !has_tail && cj < text_chunks.size(); ++cj) {
+                        if (!text_chunks[cj].empty()) has_tail = true;
+                    }
+                    if (has_tail) {
+                        can_reuse_live = true;
+                        reuse_tail_chunk = ci + 1U;
+                        reuse_tail_offset = 0U;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    const uint32_t max_seq = engine_->state_manager().max_seq_len();
+    const hipStream_t stream = engine_->compute_stream();
+
+    if (can_reuse_live) {
+        const uint32_t cache_n = static_cast<uint32_t>(active_session_tokens_.size());
+        std::vector<std::vector<int32_t>> suf_chunks;
+        suf_chunks.reserve(text_chunks.size() - reuse_tail_chunk);
+        {
+            const auto& first = text_chunks[reuse_tail_chunk];
+            suf_chunks.emplace_back(first.begin() + static_cast<std::ptrdiff_t>(reuse_tail_offset),
+                                    first.end());
+            for (std::size_t ci = reuse_tail_chunk + 1U; ci < text_chunks.size(); ++ci) {
+                suf_chunks.push_back(text_chunks[ci]);
+            }
+        }
+
+        const std::size_t new_img_count = image_order.size() - reuse_matched_images;
+        uint32_t prompt_n = 0U;
+        if (new_img_count == 0U) {
+            const auto& suf_toks = suf_chunks[0];
+            if (suf_toks.empty()) {
+                return set_err(err_out, "run_prefill_multimodal: empty follow-up suffix");
+            }
+            if (cache_n + suf_toks.size() >= max_seq) {
+                return set_err(err_out, "run_prefill_multimodal: follow-up exceeds max_seq_len");
+            }
+            if (!engine_->prefill_tokens(suf_toks.data(),
+                                         static_cast<uint32_t>(suf_toks.size()),
+                                         out_last,
+                                         nullptr,
+                                         err_out)) {
+                return false;
+            }
+            active_session_tokens_.insert(active_session_tokens_.end(),
+                                          suf_toks.begin(),
+                                          suf_toks.end());
+            prompt_n = static_cast<uint32_t>(suf_toks.size());
+        } else {
+            std::vector<VisionEncodedImage> new_encoded(new_img_count);
+            std::vector<const VisionEncodedImage*> new_ptrs(new_img_count, nullptr);
+            for (std::size_t k = 0U; k < new_img_count; ++k) {
+                const auto& img_in = req.images[image_order[reuse_matched_images + k]];
+                if (!engine_->encode_image_memory(img_in.bytes.data(),
+                                                  img_in.bytes.size(),
+                                                  &new_encoded[k],
+                                                  err_out)) {
+                    return false;
+                }
+                new_ptrs[k] = &new_encoded[k];
+            }
+            const int32_t logical_start_i32 =
+                static_cast<int32_t>(cache_n) - engine_->rope_pos_delta();
+            if (logical_start_i32 < 0) {
+                return set_err(err_out, "run_prefill_multimodal: negative logical_start_pos");
+            }
+            MultimodalPromptPlan suf_plan{};
+            if (!build_multimodal_prompt_plan(suf_chunks,
+                                              new_ptrs,
+                                              static_cast<uint32_t>(logical_start_i32),
+                                              &suf_plan,
+                                              err_out)) {
+                return false;
+            }
+            if (cache_n + suf_plan.tokens.size() >= max_seq) {
+                return set_err(err_out, "run_prefill_multimodal: multimodal follow-up exceeds max_seq_len");
+            }
+            if (!engine_->prefill_multimodal(suf_plan, out_last, nullptr, err_out)) {
+                return false;
+            }
+            for (std::size_t k = 0U; k < suf_plan.image_spans.size(); ++k) {
+                const auto& sp = suf_plan.image_spans[k];
+                const auto& img_in = req.images[image_order[reuse_matched_images + k]];
+                ActiveVisionImageSig sig{};
+                sig.start_index = cache_n + sp.start_index;
+                sig.n_tokens = sp.n_tokens;
+                sig.grid_x = sp.grid_x;
+                sig.grid_y = sp.grid_y;
+                sig.byte_size = img_in.bytes.size();
+                sig.content_hash = img_in.content_hash;
+                active_session_image_sigs_.push_back(sig);
+            }
+            active_session_tokens_.insert(active_session_tokens_.end(),
+                                          suf_plan.tokens.begin(),
+                                          suf_plan.tokens.end());
+            prompt_n = static_cast<uint32_t>(suf_plan.tokens.size());
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        if (out_full_prompt_tokens != nullptr) *out_full_prompt_tokens = active_session_tokens_;
+        if (out_cache_n != nullptr) *out_cache_n = cache_n;
+        if (out_prompt_n != nullptr) *out_prompt_n = prompt_n;
+        if (out_prompt_ms != nullptr) {
+            *out_prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        }
+        return true;
+    }
+
+    // Fresh multimodal session: clean reset (isolated from pure-text PrefixCache)
+    if (prefix_cache_ != nullptr) {
+        prefix_cache_->flush_deferred_bg_copy();
+    }
+    if (!engine_->reset_session()) {
+        return set_err(err_out, "Engine::reset_session failed before multimodal prefill");
+    }
+    if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
+        if (!mtp_drafter_->reset(stream)) {
+            return set_err(err_out, "MtpDrafter::reset failed before multimodal prefill");
+        }
+    }
+    active_session_tokens_.clear();
+    active_session_has_vision_ = false;
+    active_session_image_sigs_.clear();
+    active_last_h_nextn_.clear();
+
+    std::vector<VisionEncodedImage> encoded_unique(req.images.size());
+    std::vector<bool> encoded_done(req.images.size(), false);
+    std::vector<const VisionEncodedImage*> ordered_ptrs;
+    ordered_ptrs.reserve(image_order.size());
+
+    for (uint32_t idx : image_order) {
+        if (!encoded_done[idx]) {
+            const auto& img_in = req.images[idx];
+            if (!engine_->encode_image_memory(img_in.bytes.data(),
+                                              img_in.bytes.size(),
+                                              &encoded_unique[idx],
+                                              err_out)) {
+                return false;
+            }
+            encoded_done[idx] = true;
+        }
+        ordered_ptrs.push_back(&encoded_unique[idx]);
+    }
+
+    MultimodalPromptPlan plan{};
+    if (!build_multimodal_prompt_plan(text_chunks, ordered_ptrs, /*start_logical_pos=*/0U, &plan, err_out)) {
+        return false;
+    }
+    if (plan.tokens.empty() || plan.tokens.size() >= max_seq) {
+        return set_err(err_out, "run_prefill_multimodal: prompt length out of bounds");
+    }
+    if (!engine_->prefill_multimodal(plan, out_last, nullptr, err_out)) {
+        return false;
+    }
+
+    active_session_tokens_ = plan.tokens;
+    active_session_has_vision_ = true;
+    active_session_image_sigs_.reserve(plan.image_spans.size());
+    for (std::size_t k = 0U; k < plan.image_spans.size(); ++k) {
+        const auto& sp = plan.image_spans[k];
+        const auto& img_in = req.images[image_order[k]];
+        ActiveVisionImageSig sig{};
+        sig.start_index = sp.start_index;
+        sig.n_tokens = sp.n_tokens;
+        sig.grid_x = sp.grid_x;
+        sig.grid_y = sp.grid_y;
+        sig.byte_size = img_in.bytes.size();
+        sig.content_hash = img_in.content_hash;
+        active_session_image_sigs_.push_back(sig);
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    if (out_full_prompt_tokens != nullptr) *out_full_prompt_tokens = active_session_tokens_;
+    if (out_cache_n != nullptr) *out_cache_n = 0U;
+    if (out_prompt_n != nullptr) *out_prompt_n = static_cast<uint32_t>(plan.tokens.size());
+    if (out_prompt_ms != nullptr) {
+        *out_prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+    return true;
+}
+
 bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
                                 const StreamEmitSink& sink,
                                 GenerationTimings* timings_out,
@@ -1712,17 +2073,21 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
 
     std::lock_guard<std::mutex> lk(state_mu_);
 
-    std::vector<int32_t> prompt_tokens = req.prompt_tokens;
-    if (prompt_tokens.empty() && !req.messages.empty() && engine_->tokenizer().is_initialized()) {
-        if (!engine_->tokenizer().encode_chat(req.messages, &prompt_tokens, req.template_opts, err_out)) {
-            return false;
+    const bool is_multimodal = !req.images.empty();
+    std::vector<int32_t> prompt_tokens;
+    if (!is_multimodal) {
+        prompt_tokens = req.prompt_tokens;
+        if (prompt_tokens.empty() && !req.messages.empty() && engine_->tokenizer().is_initialized()) {
+            if (!engine_->tokenizer().encode_chat(req.messages, &prompt_tokens, req.template_opts, err_out)) {
+                return false;
+            }
         }
-    }
-    if (prompt_tokens.empty()) {
-        return set_err(err_out, "ExcaliburBackend::generate: empty prompt_tokens");
-    }
-    if (prompt_tokens.size() >= engine_->state_manager().max_seq_len()) {
-        return set_err(err_out, "ExcaliburBackend::generate: prompt exceeds max_seq_len");
+        if (prompt_tokens.empty()) {
+            return set_err(err_out, "ExcaliburBackend::generate: empty prompt_tokens");
+        }
+        if (prompt_tokens.size() >= engine_->state_manager().max_seq_len()) {
+            return set_err(err_out, "ExcaliburBackend::generate: prompt exceeds max_seq_len");
+        }
     }
 
     RequestSamplerParams sp{};
@@ -1739,6 +2104,7 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
     uint64_t rng_state = sp.seed;
 
     const bool use_mtp =
+        !is_multimodal &&
         cfg_.enable_mtp && cfg_.max_draft_steps > 0U &&
         mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
         (cfg_.allow_mtp_with_penalties || !sp.has_penalties());
@@ -1753,16 +2119,29 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
     if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
         mtp_drafter_->reset_session_expert_counts();
     }
-    if (!run_prefill_with_prefix_cache(prompt_tokens,
-                                       use_mtp,
-                                       &prefill_out,
-                                       &h_prefill_nextn_scratch_,
-                                       &cache_n,
-                                       &prompt_n,
-                                       &prompt_ms,
-                                       &mtp_kv_synced,
-                                       err_out)) {
-        return false;
+    if (is_multimodal) {
+        if (!run_prefill_multimodal(req,
+                                    &prefill_out,
+                                    &prompt_tokens,
+                                    &cache_n,
+                                    &prompt_n,
+                                    &prompt_ms,
+                                    err_out)) {
+            return false;
+        }
+        mtp_kv_synced = false;
+    } else {
+        if (!run_prefill_with_prefix_cache(prompt_tokens,
+                                           use_mtp,
+                                           &prefill_out,
+                                           &h_prefill_nextn_scratch_,
+                                           &cache_n,
+                                           &prompt_n,
+                                           &prompt_ms,
+                                           &mtp_kv_synced,
+                                           err_out)) {
+            return false;
+        }
     }
 
     GenerationTimings tm{};
@@ -1785,7 +2164,8 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
         return false;
     }
 
-    if (prefix_cache_ != nullptr && prefix_cache_->is_initialized() &&
+    if (!engine_->session_has_vision() &&
+        prefix_cache_ != nullptr && prefix_cache_->is_initialized() &&
         prompt_tokens.size() > 1U) {
         std::vector<uint32_t> post_cnt;
         engine_->expert_cache().export_session_counts(&post_cnt);
@@ -1819,6 +2199,12 @@ bool ExcaliburBackend::flush_session_cache(std::string* info_json_out, std::stri
     if (prefix_cache_ == nullptr || !prefix_cache_->is_initialized() || engine_ == nullptr) {
         if (info_json_out != nullptr) {
             *info_json_out = "{\"flushed\":false,\"reason\":\"cache_disabled\"}";
+        }
+        return true;
+    }
+    if (engine_->session_has_vision()) {
+        if (info_json_out != nullptr) {
+            *info_json_out = "{\"flushed\":false,\"reason\":\"vision_session_not_persisted\"}";
         }
         return true;
     }
@@ -1863,6 +2249,7 @@ bool ExcaliburBackend::persist_active_session_on_shutdown(std::string* path_out,
     std::lock_guard<std::mutex> lk(state_mu_);
     if (!cfg_.persist_on_shutdown || prefix_cache_ == nullptr ||
         !prefix_cache_->is_initialized() || engine_ == nullptr ||
+        engine_->session_has_vision() ||
         engine_->seq_len() == 0U || prefix_cache_->config().nvme_hydration_dir.empty()) {
         return true;
     }

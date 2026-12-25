@@ -60,12 +60,19 @@ struct ToolCallSpec {
     std::vector<ToolCallParam> arguments;
 };
 
+struct ChatContentPart {
+    bool is_image = false;
+    std::string text;
+    uint32_t image_index = 0;
+};
+
 struct ChatMessage {
     std::string role;               // "system", "developer", "user", "assistant", "tool"
     std::string content;
     std::string reasoning_content;  // Optional `<think>...</think>` reasoning for assistant
     std::string tool_call_id;       // Optional tool call ID for role == "tool"
     std::vector<ToolCallSpec> tool_calls;
+    std::vector<ChatContentPart> content_parts{};  // Optional multimodal interleaving (user/system)
 };
 
 struct ChatTemplateOptions {
@@ -169,6 +176,15 @@ public:
                      std::vector<int32_t>* out_tokens,
                      const ChatTemplateOptions& opts = {},
                      std::string* err_out = nullptr) const;
+
+    // Anti-injection multimodal Qwen4 ChatML encoder: splits token output into
+    // `out_text_chunks` (`size == out_image_indices.size() + 1`) cleanly at
+    // `ChatContentPart::is_image` boundaries without using string sentinels.
+    bool encode_chat_multimodal(std::span<const ChatMessage> messages,
+                                std::vector<std::vector<int32_t>>* out_text_chunks,
+                                std::vector<uint32_t>* out_image_indices,
+                                const ChatTemplateOptions& opts = {},
+                                std::string* err_out = nullptr) const;
 
 private:
     struct TokHashEntry {

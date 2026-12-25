@@ -106,6 +106,18 @@ int main(int argc, char** argv) {
 
     std::printf("[xcal-server] Starting up (config='%s')...\n",
                 cfg.config_file_path.empty() ? "<defaults/cli>" : cfg.config_file_path.c_str());
+    if (cfg.engine.vision_mode != xcal::VisionMode::kOff) {
+        if (cfg.engine.mmproj_path.empty()) {
+            std::printf("[xcal-server] Vision mode degraded to 'off' (no mmproj path configured).\n");
+            cfg.engine.vision_mode = xcal::VisionMode::kOff;
+        } else if (!path_exists(cfg.engine.mmproj_path)) {
+            std::fprintf(stderr,
+                         "[xcal-server] WARN: mmproj file '%s' not found; degrading vision mode to 'off' (text-only startup unaffected).\n",
+                         cfg.engine.mmproj_path.c_str());
+            cfg.engine.mmproj_path.clear();
+            cfg.engine.vision_mode = xcal::VisionMode::kOff;
+        }
+    }
     std::fflush(stdout);
 
     // 1. Initialize 40-layer Trunk Engine with headroom for MtpDrafter + blk.40 GPU BF16 slots

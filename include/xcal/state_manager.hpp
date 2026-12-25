@@ -63,20 +63,23 @@ constexpr int32_t qsa_slot_for_layer(uint32_t layer_idx) noexcept {
 
 struct StateManagerConfig {
     ContextTier tier = ContextTier::kTier32K;
+    KvPrecision kv_precision = KvPrecision::kInt8;  // Default Q8_0 (544 B/tok); kFp16 retains lossless 1024 B/tok
     uint32_t max_seq_len = 32768;       // Overridden by preset unless tier == kCustom
-    uint32_t vram_kv_window = 32768;    // Resident FP16 KV token capacity in VRAM
+    uint32_t vram_kv_window = 32768;    // Resident KV token capacity in VRAM
     uint32_t gdn_conv_channels = kGdnConvChannels;  // 8,192 (or 6,144 variant)
     uint32_t ple_conv_channels = kPleTotalDim;      // 2,048 (blk.1 PLE width)
     bool include_mtp_layer = true;                  // 11 QSA layers when true, 10 when false
     bool allocate_gdn_s_checkpoint = true;          // +60 MiB VRAM S backup for O(1) rollback
     bool allocate_gdn_replay_stash = true;          // +7.56 MiB VRAM deferred replay stash
-    bool allocate_host_kv_backing = false;          // Optional Tier-512K host FP16 KV backing
+    bool allocate_host_kv_backing = false;          // Optional Tier-512K host KV backing
     bool host_kv_use_pinned = false;                // PinnedHostArena vs HugePageArena for backing
     std::size_t vram_safety_margin_bytes = kGpuVramSafetyMarginBytes;
 
-    static StateManagerConfig preset_tier_32k(bool with_s_checkpoint = false) noexcept {
+    static StateManagerConfig preset_tier_32k(bool with_s_checkpoint = false,
+                                              KvPrecision kv_prec = KvPrecision::kInt8) noexcept {
         StateManagerConfig c{};
         c.tier = ContextTier::kTier32K;
+        c.kv_precision = kv_prec;
         c.max_seq_len = 32768;
         c.vram_kv_window = 32768;
         c.allocate_gdn_s_checkpoint = with_s_checkpoint;
@@ -84,9 +87,11 @@ struct StateManagerConfig {
     }
 
     static StateManagerConfig preset_tier_512k(bool with_host_kv = false,
-                                               bool with_s_checkpoint = false) noexcept {
+                                               bool with_s_checkpoint = false,
+                                               KvPrecision kv_prec = KvPrecision::kInt8) noexcept {
         StateManagerConfig c{};
         c.tier = ContextTier::kTier512K;
+        c.kv_precision = kv_prec;
         c.max_seq_len = kTargetMaxContext;  // 524,288
         c.vram_kv_window = 32768;
         c.allocate_gdn_s_checkpoint = with_s_checkpoint;
@@ -128,20 +133,21 @@ struct MtpPendingRefresh {
 // Portable host snapshot for M7.1 in-RAM prefix checkpoints & NVMe Session Hydration
 struct StateSnapshot {
     uint64_t magic = 0x5843414C53544154ULL;  // "XCALSTAT"
-    uint32_t format_version = 1;
+    uint32_t format_version = 2;
     uint32_t seq_len = 0;
     uint32_t mtp_kv_len = 0;
     uint32_t num_qsa_layers = 0;
     uint32_t gdn_conv_channels = 0;
     uint32_t ple_conv_channels = 0;
+    KvPrecision kv_precision = KvPrecision::kInt8;
     uint64_t payload_crc64 = 0;
 
     std::vector<int32_t> token_history;
     std::vector<float> gdn_s;              // [30, 32, 128, 128]
     std::vector<float> gdn_conv_ring;      // [30, 16, gdn_conv_channels]
     std::vector<float> ple_conv_ring;      // [16, ple_conv_channels]
-    std::vector<fp16_t> qsa_k_active;      // [num_qsa, active_kv_tokens, 512]
-    std::vector<fp16_t> qsa_v_active;      // [num_qsa, active_kv_tokens, 512]
+    std::vector<uint8_t> qsa_k_active;     // [num_qsa, active_kv_tokens, kv_cell_bytes]
+    std::vector<uint8_t> qsa_v_active;     // [num_qsa, active_kv_tokens, kv_cell_bytes]
     std::vector<fp16_t> qsa_k_pool_active; // [num_qsa, seq_len / 4, 128]
     std::vector<fp16_t> qsa_k_tail_active; // [num_qsa, seq_len % 4, 128]
     std::vector<MtpPendingRefresh> mtp_pending;
@@ -215,6 +221,8 @@ public:
     uint32_t max_seq_len() const noexcept { return cfg_.max_seq_len; }
     uint32_t vram_kv_window() const noexcept { return cfg_.vram_kv_window; }
     uint32_t num_qsa_layers() const noexcept { return num_qsa_layers_; }
+    KvPrecision kv_precision() const noexcept { return cfg_.kv_precision; }
+    std::size_t kv_cell_bytes() const noexcept { return xcal::kv_cell_bytes(cfg_.kv_precision); }
 
     uint32_t pooled_indexer_blocks() const noexcept { return seq_len_ / kIndexerPoolStride; }
     uint32_t tail_indexer_tokens() const noexcept { return seq_len_ % kIndexerPoolStride; }
@@ -259,6 +267,10 @@ public:
     const float* ple_conv_ring(uint32_t ring_slot = 0) const noexcept;
 
     // QSA device pointers (`qsa_slot` in [0..10], or via `layer_idx` in {3,7,...,39,40})
+    void* qsa_vram_k_raw_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) noexcept;
+    const void* qsa_vram_k_raw_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) const noexcept;
+    void* qsa_vram_v_raw_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) noexcept;
+    const void* qsa_vram_v_raw_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) const noexcept;
     fp16_t* qsa_vram_k_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) noexcept;
     const fp16_t* qsa_vram_k_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) const noexcept;
     fp16_t* qsa_vram_v_by_slot(uint32_t qsa_slot, uint32_t token_slot = 0) noexcept;
@@ -278,6 +290,8 @@ public:
     fp16_t* qsa_indexer_tail(uint32_t layer_idx, uint32_t tail_idx = 0) noexcept;
 
     // Optional Tier-512K host backing pointers
+    void* host_kv_k_raw_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
+    void* host_kv_v_raw_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
     fp16_t* host_kv_k_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
     fp16_t* host_kv_v_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
 
@@ -308,14 +322,14 @@ private:
     float* d_ple_conv_ = nullptr;
     float* d_ple_conv_ckpt_ = nullptr;
 
-    fp16_t* d_qsa_k_ = nullptr;
-    fp16_t* d_qsa_v_ = nullptr;
+    uint8_t* d_qsa_k_ = nullptr;
+    uint8_t* d_qsa_v_ = nullptr;
     fp16_t* d_qsa_idx_pool_ = nullptr;
     fp16_t* d_qsa_idx_tail_ = nullptr;
     fp16_t* d_qsa_idx_tail_ckpt_ = nullptr;
 
-    fp16_t* h_kv_k_ = nullptr;
-    fp16_t* h_kv_v_ = nullptr;
+    uint8_t* h_kv_k_ = nullptr;
+    uint8_t* h_kv_v_ = nullptr;
 
     std::vector<int32_t> token_history_;
     std::vector<MtpPendingRefresh> mtp_pending_;

@@ -34,8 +34,10 @@ void print_banner(const xcal::ServerConfig& cfg, std::size_t nvme_sessions_found
     std::printf("  model        : %s (owned_by=%s)\n",
                 cfg.http.model_id.c_str(), cfg.http.owned_by.c_str());
     std::printf("  pack_dir     : %s\n", cfg.engine.pack_dir.c_str());
-    std::printf("  tier / ctx   : %u tokens (VRAM KV window %u)\n",
-                cfg.engine.custom_max_seq_len, cfg.engine.custom_vram_kv_window);
+    std::printf("  tier / ctx   : %u tokens (VRAM KV window %u, kv=%s [%zu B/tok])\n",
+                cfg.engine.custom_max_seq_len, cfg.engine.custom_vram_kv_window,
+                xcal::kv_precision_name(cfg.engine.kv_precision),
+                xcal::kv_cell_bytes(cfg.engine.kv_precision));
     std::printf("  hot_experts  : %u active slots (online_lfu=%s, sched=%s)\n",
                 cfg.engine.active_hot_expert_slots,
                 cfg.engine.enable_online_lfu ? "on" : "off",
@@ -124,6 +126,7 @@ int main(int argc, char** argv) {
     if (cfg.enable_mtp && cfg.mtp.max_draft_steps > 0U) {
         cfg.mtp.max_seq_len = engine.state_manager().max_seq_len();
         cfg.mtp.vram_kv_window = engine.state_manager().vram_kv_window();
+        cfg.mtp.kv_precision = engine.state_manager().kv_precision();
         const uint32_t* ext_vocab65k =
             cfg.mtp.use_draft_vocab_65k ? engine.device_draft_vocab_65k() : nullptr;
         xcal::QsaLayerWeightsGpu ext_qsa{};

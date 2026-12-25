@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`Antigravity R2 封箱 DONE（吸收 Codex R1 精华 + 根治确定性/170K T2 两大缺陷，同一份二进制全 7 项门禁 100% PASS，Gate 2 连续 2 遍 10/10 比特级一致零抖动，4K/12K/32K/170K/290K 冷推、CachedTTFT、170K/290K 命中 TTFT 与暖态 Decode 全面净胜基线）`**（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **当前活跃里程碑**：**`KV INT8 (Q8_0) 默认档 + FP16 无损双档位封箱 DONE（同一份二进制 7/7 门禁 100% PASS：Gate 2 连续 2 遍 20/20 + 10/10 比特级一致 SHA、暖态 Decode 81.95–81.97 tok/s；Gate 3 5/5 PASS、290K T1/T2/T3 Decode 64.96/63.45/62.51 tok/s 全线反超 Strata；Gate 4 180K 停机水合 0.921 s < 1.0 s + 跨档 .xhyd 拒载；Gate 5 PPL 8.0292 优于 Avalon 1.99%；Gate 6 100/100 零泄漏；Gate 7 FP16+INT8 双档位全过，就绪进入 DeepSeek+Codex 并行盲审）`**（**M8.1 / 128 GB 扩容档暂缓搁置**）
 - **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=0`, 256M BAR0)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
@@ -21,7 +21,7 @@
 
 - **非巨页主机内存池**：`91.873 GiB MemTotal - 32.227 GiB (16,500×2MiB HugePages) = 59.646 GiB`（`experts_trunk.xcal` `31.875 GiB` 独占巨页池）。
 - **常驻匿名基线**：OS/systemd/桌面/网关 `~2.50 GiB` + `experts_mtp` `1.500 GiB` (THP) + `wsum` 当前双份 `3.750 GiB`（阶段 1 评估释放冗余 `1.875 GiB`）+ `tok_embd` `0.503 GiB` + 运行时/HTTP `~0.35 GiB` = **`~8.60 GiB`**（释放冗余 `wsum` 后 **`~6.73 GiB`**）。
-- **512K 主存 KV (`with_host_kv=true`, `host_kv_use_pinned=false`)**：11 层 QSA（10 主干 + `blk.40`）× `524,288 × 512 × 2 B × 2` = **`11.000 GiB`**（严禁 pinned）。
+- **512K 主存 KV (`with_host_kv=true`, `host_kv_use_pinned=false`)**：默认 `--kv int8`（`Q8_0` 紧凑 `544 B/tok`）下 11 层 QSA（10 主干 + `blk.40`）仅 **`5.844 GiB`**（32K VRAM 窗由 `704 MiB → 374 MiB`，自动释放 `330 MiB` 转化为 **`+104` 热专家槽位 `3,079 → 3,183`**）；切回 `--kv fp16` 无损档仍完整保留 `11.000 GiB`（严禁 pinned）。
 - **PrefixCache 96 GB 策略**：`max_ram_slots = 8`、`max_ram_bytes = 6 GiB`、`store_host_kv_in_ram = false`（仅缓存 GDN/PLE/QSA 索引器与 32K 热窗，`>32K` 冷 miss 走 NVMe 水合），留出 **`~25–30+ GiB`** 给可回收页缓存 `ple_ngram.gguf`（`20.266 GiB`，96G 档**严禁 `mlock`**）。
 - **阶段 0 审计暴露的必修复红线项**：
   1. `server_backend.cpp` `h_prefill_nextn_scratch_` 一次性分配 `[prompt_n, 8192]`（195K/330K/512K = `6.10/10.31/16.00 GiB`）→ 必须改为分块流式 `1024 tok`（`32 MiB`）。
@@ -105,3 +105,35 @@
   6. **Gate 6（100 轮长短混合零泄漏）PASS**：**`100/100 OK`**（`85.4 s`），**`vram_delta = +0.0 MiB`**（`16138.8→16138.8 MiB`），`peak_GTT = 60.36 MiB`，`RSS 16.22→12.26 GiB`，`max_swap = 0 kB`，`cache_hits = 18`。
   7. **Gate 7（4 套核心回归）PASS**：全部 `RC=0` — `test_cpu_vnni`（单冷 `90.68 µs` / `T=4` 带宽 `34.79 GB/s (92.2%)`, `rel_L2=0.0`）、`test_server_hydration`（135K 冷水合 `1.618 s < 3.0 s`, `4.23 GB` 逐字节 `0 mismatch`）、`test_e2e_prefill`（`32K: 4K=3,732.5 / 12K=3,930.0 / 32K=3,896.9 tok/s`, `T=4096` 回滚 `KL=3.63e-7`, `T=16384 3,933.2 tok/s KL=3.32e-6 next(+1) KL=2.40e-6`; `512K 34K=3,742.8 tok/s`）、`test_e2e_mtp --mode all`（`1280/1280` 双模 100% + 1,000 步 `0 B` 回滚，`minp=0.65` `53.42 tok/s`）。
 - **落盘证据路径**：`logs/ag_r2_final_build.log`、`logs/ag_r2_final_ldd.log`、`logs/ag_r2_final_sha.log`、`logs/ag_r2_final_g1_runtime_{srv,standalone}.log`、`logs/ag_r2_final_g2_r{1,2}_{ab,srv}.log`、`logs/ag_r2_final_g3_stress.log`、`logs/ag_r2_final_hydrate_180k.log`、`logs/ag_r2_final_ppl{,_r2}.log`、`logs/ag_r2_final_100turns.log`、`logs/ag_r2_final_test_{cpu_vnni,server_hydration,e2e_prefill_32k,e2e_prefill_512k,e2e_mtp}.log`。
+
+---
+
+### `KV-INT8-DUAL-MODE` 封箱实测记录（默认 `--kv int8` `Q8_0` + 保留 `--kv fp16` 无损档位 · 7/7 门禁 100% PASS）
+
+- **架构与工程变更摘要**：
+  1. **双档位 CLI 与配置**：在 `EngineConfig`、`StateManager`、`PrefixCache`、`MtpDrafter`、`ExcaliburBackend`、`main_server.cpp` 与 `deploy/excalibur.conf` 新增 `--kv int8|fp16` / `XCAL_KV_CACHE="int8"|"fp16"`（默认 `int8`，完整保留 `fp16` 无损路径）。
+  2. **紧凑对齐 `Q8_0` KV 全链路（零 spill、全 FP32 累加）**：每头 `272 B`（`256×int8` + `8×fp16` 每 32 维对称 scale），单 token K+V `544 B`（32B 对齐），4-token 块 `2,176 B = 17×128 B` 贴合 RDNA3 L0 cacheline；32K VRAM KV 由 `704 MiB → 374 MiB`（`-330 MiB` 自动转入 `ExpertCache`，Tier-512K 服务热专家槽位由 **`3,079 → 3,183`（`+104` 槽）**），512K 非 pinned `host_kv` 由 `11.00 GiB → 5.844 GiB`（>32K 冷回捞流量减半）；`qsa_decode.hip`、`qsa_prefill_fa2.hip` 与 `engine.cpp` 全程保持 FP32 QK/PV/softmax 累加精度。
+  3. **超长文 Decode 核函数加速与优雅停机加固**：在 `engine.cpp` 引入融合多 token 索引打分核 `k_eng_qsa_indexer_score_dev<NTok>`（T=4 时 `d_idx_k_pool` VRAM 读流量减 4×：`742 MiB → 185 MiB/step`）与两阶段 11-bit 直方图 + LDS 基数 Top-512 核 `k_eng_qsa_topk_512_dev`（替代 290K 下 ~4,000 次串行 bitonic barrier），并在 `http_protocol.cpp` 实现可中断 `poll/recv` 确保 `SIGTERM` 优雅停机与 NVMe 落盘在 `~4 s` 内完成。
+  4. **PrefixCache 与 `.xhyd` 跨档保护**：`.xhyd` 文件头与会话指纹写入 `kv_precision` + `kHydFlagKvInt8`；`int8` 模式直接序列化/水合 `Q8_0` KV（180K `.xhyd` 体积 `2.579 GiB`），跨档位加载（`--kv fp16` 面对 INT8 `.xhyd`）自动安全拒载（`0 hydrated sessions`）。
+- **三方全指标实测对照（同一份最终二进制）**：
+
+| 指标项 | Strata (`--kv int8`, ROCm 7.1) | Excalibur FP16 (`1f1cb8c`) | Excalibur INT8 (默认终版) | 对比结论 |
+|---|---|---|---|---|
+| 活跃 VRAM 热专家槽位 (Tier-512K) | `2,419` | `3,079` | **`3,183` (`+104`)** | 较 FP16 `+104` 槽，较 Strata `+764` 槽 |
+| Gate 1 构建 / `ldd` / `ScratchSize` | — | 0 warn / 0 串库 / `276/276 = 0` | **0 warn / 0 串库 / `293/293 = 0`** | 100% PASS |
+| Gate 1 峰值 `GTT` / `VmSwap` | `35.4 MiB` / `0 kB` | `60.36 MiB` / `0 kB` | **`60.36 MiB` / `0 kB`** | `< 64 MiB` & `0 kB` PASS |
+| Gate 2 独立重启确定性 (SHA ×2) | — | `10/10` 一致 (20/20 PASS) | **`10/10` 一致 (20/20 PASS)** | 100% 比特级确定性 |
+| Gate 2 冷 Prefill `4K / 12K / 32K` (tok/s) | `2,605 / 3,329 / 3,427` | `3,217 / 3,619 / 3,594` | **`3,253 / 3,583 / 3,530`** | 全线反超 Strata (`+24.9% / +7.6% / +3.0%`) |
+| Gate 2 `CachedTTFT4` (PASS2_HOT) | — | `0.174 s` | **`0.161 s`** | 较 FP16 `-7.5%` |
+| Gate 2 `SrvDec` 冷 / 暖均值 (tok/s) | `68.6 / 68.9` | `68.3 / 78.70` | **`76.00 / 81.96`** | 冷 `+11.3%`、暖 `+4.1%` 胜 FP16，`+19.0%` 胜 Strata |
+| Gate 3 `170K T1` Prefill / Decode | `2,670` / `54.5` | `3,321` / `42.35` | **`3,297` / `50.52`** | Prefill `+23.5%` 胜 Strata；Decode `+19.3%` 胜 FP16 |
+| Gate 3 `170K T2` TTFT / Decode | `596 ms` / `60.0` | `712 ms` / `45.26` | **`704 ms` / `54.98`** | Decode `+21.5%` 胜 FP16 |
+| Gate 3 `290K T1` Prefill / Decode | `2,464` / `58.7` | `3,204` / `53.81` | **`3,184` / `64.96`** | Prefill `+29.2%`、Decode **`+10.7%` 反超 Strata** |
+| Gate 3 `290K T2` TTFT / Decode | `707 ms` / `59.1` | `711 ms` / `51.98` | **`642 ms` / `63.45`** | TTFT `-9.2%`、Decode **`+7.4%` 反超 Strata** |
+| Gate 3 `290K T3` TTFT / Decode | `643 ms` / `52.0` | `485 ms` / `49.24` | **`457 ms` / `62.51`** | TTFT `-28.9%`、Decode **`+20.2%` 反超 Strata** |
+| Gate 4 180K 停机重启水合 TTFT / SHA | — | `1.648 s` / 一致 | **`0.921 s` (`2.579 GiB`) / 一致 + 跨档拒载** | 突破 `< 1.0 s` 冲刺线 |
+| Gate 5 PPL (vs Avalon `8.1921`) | — | `8.0826` (`-1.34%`) | **`8.0292` (`-1.99%` vs Avalon)** | 连续 2 遍比特一致，优于 Avalon `1.99%` |
+| Gate 6 100 轮长短混合零泄漏 | — | `100/100`, `dVRAM=+0.0 MiB`, RSS `12.26 GiB` | **`100/100`, `dVRAM=+0.1 MiB`, RSS `6.08 GiB`** | 零泄漏且 RSS 减半 |
+| Gate 7 双档位回归 (`fp16` + `int8`) | — | 4/4 `fp16` PASS | **`fp16` 5/5 + `int8` 4/4 全部 `RC=0`** | 无损 FP16 零破坏 + INT8 全自检过关 |
+
+- **落盘证据路径**：`logs/kv_int8_build.log`、`logs/kv_int8_ldd.log`、`logs/kv_int8_kernels.log`、`logs/kv_int8_sha.log`、`logs/kv_int8_g2_r{1,2}_{ab,srv,mon}.log`、`logs/kv_int8_g3_{stress,srv,mon}.log`、`logs/kv_int8_hydrate_180k.log`、`logs/kv_int8_g4_srv_{cold,restart,fp16_reject}.log`、`logs/kv_int8_ppl{,_r2}.log`、`logs/kv_int8_100turns.log`、`logs/kv_int8_g6_srv.log`、`logs/kv_int8_g1_runtime_standalone.log`、`logs/kv_int8_g7_{cpu_vnni,hyd_fp16,hyd_int8,pf32k_fp16,pf32k_int8,pf512k_fp16,pf512k_int8,mtp_fp16,mtp_int8}.log`、`logs/kv_int8_dryrun_{default,fp16,conf}.log`。

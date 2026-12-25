@@ -154,7 +154,8 @@ bool populate_synthetic_state(StateManager* sm, uint32_t seq_len, uint64_t seed)
         return false;
     }
 
-    const std::size_t kv_layer_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+    const std::size_t kv_words = sm->kv_cell_bytes() / sizeof(fp16_t);
+    const std::size_t kv_layer_elems = static_cast<std::size_t>(active_kv) * kv_words;
     std::vector<fp16_t> tmp_vk(kv_layer_elems);
     std::vector<fp16_t> tmp_vv(kv_layer_elems);
     const std::size_t pool_layer_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
@@ -195,7 +196,7 @@ bool populate_synthetic_state(StateManager* sm, uint32_t seq_len, uint64_t seed)
         if (sm->host_kv_k_by_slot(q, 0) != nullptr && sm->host_kv_v_by_slot(q, 0) != nullptr) {
             fp16_t* hk = sm->host_kv_k_by_slot(q, 0);
             fp16_t* hv = sm->host_kv_v_by_slot(q, 0);
-            const std::size_t host_elems = static_cast<std::size_t>(seq_len) * kAttnKVWidth;
+            const std::size_t host_elems = static_cast<std::size_t>(seq_len) * kv_words;
             fill_parallel(host_elems, [&](std::size_t b, std::size_t e) {
                 for (std::size_t i = b; i < e; ++i) {
                     hk[i] = synth_fp16(seed ^ (0x8800ULL + q), i);
@@ -321,7 +322,8 @@ bool audit_synthetic_state_bitwise(StateManager& sm,
     const uint32_t max_pool = (sm.max_seq_len() + kIndexerPoolStride - 1U) / kIndexerPoolStride;
     const uint32_t active_pool = expected_seq_len / kIndexerPoolStride;
 
-    std::vector<fp16_t> got_vk(static_cast<std::size_t>(kv_win) * kAttnKVWidth);
+    const std::size_t kv_words = sm.kv_cell_bytes() / sizeof(fp16_t);
+    std::vector<fp16_t> got_vk(static_cast<std::size_t>(kv_win) * kv_words);
     std::vector<fp16_t> got_vv(got_vk.size());
     std::vector<fp16_t> exp_vk(got_vk.size());
     std::vector<fp16_t> exp_vv(got_vk.size());
@@ -332,7 +334,7 @@ bool audit_synthetic_state_bitwise(StateManager& sm,
     for (uint32_t q = 0; q < num_qsa; ++q) {
         std::fill(exp_vk.begin(), exp_vk.end(), fp16_t{0});
         std::fill(exp_vv.begin(), exp_vv.end(), fp16_t{0});
-        const std::size_t act_kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+        const std::size_t act_kv_elems = static_cast<std::size_t>(active_kv) * kv_words;
         for (std::size_t i = 0; i < act_kv_elems; ++i) {
             exp_vk[i] = synth_fp16(seed ^ (0x5500ULL + q), i);
             exp_vv[i] = synth_fp16(seed ^ (0x6600ULL + q), i);
@@ -364,7 +366,7 @@ bool audit_synthetic_state_bitwise(StateManager& sm,
         if (sm.host_kv_k_by_slot(q, 0) != nullptr && sm.host_kv_v_by_slot(q, 0) != nullptr) {
             const fp16_t* hk = sm.host_kv_k_by_slot(q, 0);
             const fp16_t* hv = sm.host_kv_v_by_slot(q, 0);
-            const std::size_t host_elems = static_cast<std::size_t>(expected_seq_len) * kAttnKVWidth;
+            const std::size_t host_elems = static_cast<std::size_t>(expected_seq_len) * kv_words;
             total_bytes += 2ULL * host_elems * sizeof(fp16_t);
 
             std::atomic<std::size_t> layer_mis{0};
@@ -409,11 +411,13 @@ bool audit_synthetic_state_bitwise(StateManager& sm,
 // Test 1: PrefixCache 8-Slot RAM LRU Lookup, Partial Prefix Reuse & Eviction
 // ============================================================================
 
-bool run_test1_prefix_cache_ram_lru() {
-    std::printf("\n=== [Test 1] PrefixCache 8-Slot RAM LRU, Partial Reuse & Eviction ===\n");
+bool run_test1_prefix_cache_ram_lru(KvPrecision kv_prec) {
+    std::printf("\n=== [Test 1] PrefixCache 8-Slot RAM LRU, Partial Reuse & Eviction (kv=%s) ===\n",
+                kv_precision_name(kv_prec));
 
     StateManagerConfig sm_cfg{};
     sm_cfg.tier = ContextTier::kCustom;
+    sm_cfg.kv_precision = kv_prec;
     sm_cfg.max_seq_len = 2048;
     sm_cfg.vram_kv_window = 2048;
     sm_cfg.allocate_gdn_s_checkpoint = false;
@@ -511,8 +515,9 @@ void cleanup_dir_files(const std::string& dir_path, const std::vector<std::strin
     }
 }
 
-bool run_test2_135k_tier512k_nvme_hydration() {
-    std::printf("\n=== [Test 2] 135,168-Token Tier-512K Cold NVMe Hydration Benchmark & Bitwise Audit ===\n");
+bool run_test2_135k_tier512k_nvme_hydration(KvPrecision kv_prec) {
+    std::printf("\n=== [Test 2] 135,168-Token Tier-512K Cold NVMe Hydration Benchmark & Bitwise Audit (kv=%s) ===\n",
+                kv_precision_name(kv_prec));
 
     constexpr uint32_t kLongSeqLen = 135168U;  // > 130K (33,792 x 4-token pooled blocks)
     constexpr uint64_t kLongSeed = 0x512000135168ULL;
@@ -520,7 +525,7 @@ bool run_test2_135k_tier512k_nvme_hydration() {
         "/data/Excalibur/logs/tmp_hydration_test_" + std::to_string(::getpid());
 
     StateManagerConfig tier512_cfg =
-        StateManagerConfig::preset_tier_512k(/*with_host_kv=*/true, /*with_s_checkpoint=*/false);
+        StateManagerConfig::preset_tier_512k(/*with_host_kv=*/true, /*with_s_checkpoint=*/false, kv_prec);
     tier512_cfg.allocate_gdn_replay_stash = false;
 
     std::string persisted_file;
@@ -642,6 +647,45 @@ bool run_test2_135k_tier512k_nvme_hydration() {
                     audited_bytes,
                     static_cast<double>(audited_bytes) / (1024.0 * 1024.0 * 1024.0),
                     byte_mismatches);
+
+        // Verify cross-precision .xhyd rejection protection (release sm_cold first to keep VRAM clean)
+        sm_cold.release();
+        {
+            const KvPrecision opp_prec =
+                (kv_prec == KvPrecision::kInt8) ? KvPrecision::kFp16 : KvPrecision::kInt8;
+            StateManagerConfig opp_cfg =
+                StateManagerConfig::preset_tier_512k(/*with_host_kv=*/false, /*with_s_checkpoint=*/false, opp_prec);
+            opp_cfg.allocate_gdn_replay_stash = false;
+            StateManager sm_opp;
+            std::string opp_err;
+            if (!sm_opp.init(opp_cfg, &opp_err)) {
+                std::fprintf(stderr, "[FAIL] sm_opp.init: %s\n", opp_err.c_str());
+                break;
+            }
+            PrefixCacheConfig pc_opp_cfg{};
+            pc_opp_cfg.nvme_hydration_dir = tmp_dir;
+            pc_opp_cfg.auto_discover_nvme_on_init = true;
+            pc_opp_cfg.model_fingerprint = compute_state_fingerprint(opp_cfg);
+            PrefixCache cache_opp;
+            if (!cache_opp.init(pc_opp_cfg, &opp_err)) {
+                std::fprintf(stderr, "[FAIL] cache_opp.init: %s\n", opp_err.c_str());
+                break;
+            }
+            if (cache_opp.stats().indexed_nvme_sessions != 0U) {
+                std::fprintf(stderr, "[FAIL] Cross-precision .xhyd should NOT be indexed on boot!\n");
+                break;
+            }
+            std::string mismatch_err;
+            if (cache_opp.hydrate_session_from_nvme(persisted_file, &sm_opp, nullptr, nullptr, &mismatch_err)) {
+                std::fprintf(stderr, "[FAIL] Cross-precision .xhyd should have been rejected!\n");
+                break;
+            }
+            std::printf("  [Safety] Cross-precision .xhyd cleanly rejected (%s)\n", mismatch_err.c_str());
+        }
+        if (!sm_cold.init(tier512_cfg, &err)) {
+            std::fprintf(stderr, "[FAIL] sm_cold re-init: %s\n", err.c_str());
+            break;
+        }
 
         // Verify corrupt CRC64 detection & safe fallback (flip 1 bit in payload)
         FILE* cf = std::fopen(persisted_file.c_str(), "r+b");
@@ -1033,8 +1077,20 @@ bool run_test3_http_sse_and_expert_profiler(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    (void)argc;
-    std::printf("=== Excalibur M4.1 + M7.1 Verification Suite (test_server_hydration) ===\n");
+    KvPrecision kv_prec = KvPrecision::kInt8;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--kv" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            kv_prec = (v == "fp16") ? KvPrecision::kFp16 : KvPrecision::kInt8;
+        } else if (a == "--kv=fp16") {
+            kv_prec = KvPrecision::kFp16;
+        } else if (a == "--kv=int8") {
+            kv_prec = KvPrecision::kInt8;
+        }
+    }
+    std::printf("=== Excalibur M4.1 + M7.1 Verification Suite (test_server_hydration, kv=%s) ===\n",
+                kv_precision_name(kv_prec));
 
     const StabilityGateReport gate_start = check_stability_gates();
     std::printf("[Gate @ Start] %s\n", gate_start.summary.c_str());
@@ -1043,8 +1099,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!run_test1_prefix_cache_ram_lru()) return 1;
-    if (!run_test2_135k_tier512k_nvme_hydration()) return 1;
+    if (!run_test1_prefix_cache_ram_lru(kv_prec)) return 1;
+    if (!run_test2_135k_tier512k_nvme_hydration(kv_prec)) return 1;
     if (!run_test3_http_sse_and_expert_profiler(argv[0])) return 1;
 
     const StabilityGateReport gate_end = check_stability_gates();

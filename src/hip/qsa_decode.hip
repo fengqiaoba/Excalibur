@@ -16,14 +16,16 @@ bool QsaKvCacheView::bind_vram(void* dev_buf,
                                std::size_t buf_bytes,
                                uint32_t max_seq_len,
                                uint32_t vram_window_cap,
-                               uint32_t raw_ring_cap) noexcept {
+                               uint32_t raw_ring_cap,
+                               KvPrecision kv_prec) noexcept {
     if (dev_buf == nullptr || max_seq_len == 0 ||
-        buf_bytes < required_vram_bytes(max_seq_len, vram_window_cap, raw_ring_cap)) {
+        buf_bytes < required_vram_bytes(max_seq_len, vram_window_cap, raw_ring_cap, kv_prec)) {
         return false;
     }
     const uint32_t kv_cap = (vram_window_cap > 0) ? vram_window_cap : max_seq_len;
     const uint32_t raw_cap = (raw_ring_cap > 0) ? raw_ring_cap : max_seq_len;
     const uint32_t pools = (max_seq_len + 3U) / 4U;
+    const std::size_t cell_b = kv_cell_bytes(kv_prec);
 
     auto* cur = static_cast<uint8_t*>(dev_buf);
     auto carve = [&](std::size_t nbytes) noexcept -> void* {
@@ -32,8 +34,8 @@ bool QsaKvCacheView::bind_vram(void* dev_buf,
         return p;
     };
 
-    d_k_cache = static_cast<fp16_t*>(carve(static_cast<std::size_t>(kv_cap) * kAttnKVWidth * sizeof(fp16_t)));
-    d_v_cache = static_cast<fp16_t*>(carve(static_cast<std::size_t>(kv_cap) * kAttnKVWidth * sizeof(fp16_t)));
+    d_k_cache = static_cast<fp16_t*>(carve(static_cast<std::size_t>(kv_cap) * cell_b));
+    d_v_cache = static_cast<fp16_t*>(carve(static_cast<std::size_t>(kv_cap) * cell_b));
     d_idx_k_raw = static_cast<fp16_t*>(carve(static_cast<std::size_t>(raw_cap) * kIndexerDim * sizeof(fp16_t)));
     d_idx_pos_4d = static_cast<int32_t*>(carve(static_cast<std::size_t>(raw_cap) * 4ULL * sizeof(int32_t)));
     d_idx_k_pool = static_cast<fp16_t*>(carve(static_cast<std::size_t>(pools) * kIndexerDim * sizeof(fp16_t)));
@@ -42,6 +44,7 @@ bool QsaKvCacheView::bind_vram(void* dev_buf,
     vram_kv_cap = kv_cap;
     idx_raw_cap = raw_cap;
     max_pools = pools;
+    kv_precision = kv_prec;
     return true;
 }
 
@@ -518,7 +521,7 @@ __global__ __launch_bounds__(256, 4) void k_qsa_multi_gemv_bf16_w32(
 // Kernel 2: Fused Per-Head Q/K/IdxQ RMSNorm + Partial IMRoPE + FP16 KV & RawIdx Append
 //   Grid: (num_roles, n_tokens), Block: 32 threads (1 Wave32, 0 B LDS, in-register IMRoPE)
 // ----------------------------------------------------------------------------
-template <bool StoreOnly>
+template <bool StoreOnly, bool KvIsQ8 = false>
 __global__ __launch_bounds__(32, 8) void k_qsa_norm_imrope_kv_append(
     const float* __restrict__ q_gate,
     const float* __restrict__ k_raw,
@@ -631,29 +634,56 @@ __global__ __launch_bounds__(32, 8) void k_qsa_norm_imrope_kv_append(
         }
         apply_imrope_lane32(lane, p_t, p_h, p_w, p_e, kv[0], kv[1]);
 
-        const std::size_t vram_off =
-            static_cast<std::size_t>(pos_t % vram_kv_cap) * kAttnKVWidth + h_kv * 256U;
-        const std::size_t host_off =
-            static_cast<std::size_t>(pos_t) * kAttnKVWidth + h_kv * 256U;
-
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t d = lane + static_cast<uint32_t>(k) * 32U;
-            const fp16_t kh{dev_f32_to_f16_bits(kv[k])};
-            const fp16_t vh{dev_f32_to_f16_bits(vv[k])};
-            d_k_cache[vram_off + d] = kh;
-            d_v_cache[vram_off + d] = vh;
+        if constexpr (KvIsQ8) {
+            const std::size_t vram_b =
+                static_cast<std::size_t>(pos_t % vram_kv_cap) * kKvCellBytesQ8 + h_kv * kKvHeadBytesQ8;
+            const std::size_t host_b =
+                static_cast<std::size_t>(pos_t) * kKvCellBytesQ8 + h_kv * kKvHeadBytesQ8;
+            wave32_store_kv_head_q8(kv, reinterpret_cast<uint8_t*>(d_k_cache) + vram_b, lane);
+            wave32_store_kv_head_q8(vv, reinterpret_cast<uint8_t*>(d_v_cache) + vram_b, lane);
             if (d_host_mapped_k != nullptr) {
-                d_host_mapped_k[host_off + d] = kh;
+                wave32_store_kv_head_q8(kv, reinterpret_cast<uint8_t*>(d_host_mapped_k) + host_b, lane);
             }
             if (d_host_mapped_v != nullptr) {
-                d_host_mapped_v[host_off + d] = vh;
+                wave32_store_kv_head_q8(vv, reinterpret_cast<uint8_t*>(d_host_mapped_v) + host_b, lane);
             }
-            if (!StoreOnly && dbg_kcur != nullptr) {
-                dbg_kcur[static_cast<std::size_t>(t) * kAttnKVWidth + h_kv * 256U + d] = kv[k];
+            if (!StoreOnly && (dbg_kcur != nullptr || dbg_vcur != nullptr)) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t d = lane + static_cast<uint32_t>(k) * 32U;
+                    if (dbg_kcur != nullptr) {
+                        dbg_kcur[static_cast<std::size_t>(t) * kAttnKVWidth + h_kv * 256U + d] = kv[k];
+                    }
+                    if (dbg_vcur != nullptr) {
+                        dbg_vcur[static_cast<std::size_t>(t) * kAttnKVWidth + h_kv * 256U + d] = vv[k];
+                    }
+                }
             }
-            if (!StoreOnly && dbg_vcur != nullptr) {
-                dbg_vcur[static_cast<std::size_t>(t) * kAttnKVWidth + h_kv * 256U + d] = vv[k];
+        } else {
+            const std::size_t vram_off =
+                static_cast<std::size_t>(pos_t % vram_kv_cap) * kAttnKVWidth + h_kv * 256U;
+            const std::size_t host_off =
+                static_cast<std::size_t>(pos_t) * kAttnKVWidth + h_kv * 256U;
+
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t d = lane + static_cast<uint32_t>(k) * 32U;
+                const fp16_t kh{dev_f32_to_f16_bits(kv[k])};
+                const fp16_t vh{dev_f32_to_f16_bits(vv[k])};
+                d_k_cache[vram_off + d] = kh;
+                d_v_cache[vram_off + d] = vh;
+                if (d_host_mapped_k != nullptr) {
+                    d_host_mapped_k[host_off + d] = kh;
+                }
+                if (d_host_mapped_v != nullptr) {
+                    d_host_mapped_v[host_off + d] = vh;
+                }
+                if (!StoreOnly && dbg_kcur != nullptr) {
+                    dbg_kcur[static_cast<std::size_t>(t) * kAttnKVWidth + h_kv * 256U + d] = kv[k];
+                }
+                if (!StoreOnly && dbg_vcur != nullptr) {
+                    dbg_vcur[static_cast<std::size_t>(t) * kAttnKVWidth + h_kv * 256U + d] = vv[k];
+                }
             }
         }
         return;
@@ -1129,6 +1159,181 @@ __global__ __launch_bounds__(256, 4) void k_qsa_flash_decode_splitk(
 }
 
 // ----------------------------------------------------------------------------
+// Kernel 6b: Wave32 8:1 GQA Split-K Flash-Decoding for Q8_0 KV (Pure FP32 QK/PV/Softmax, 0 spill)
+// ----------------------------------------------------------------------------
+template <bool IsSparse>
+__global__ __launch_bounds__(256, 4) void k_qsa_flash_decode_splitk_q8(
+    const float* __restrict__ d_q_rot,
+    const uint8_t* __restrict__ d_k_cache,
+    const uint8_t* __restrict__ d_v_cache,
+    const uint8_t* __restrict__ d_host_mapped_k,
+    const uint8_t* __restrict__ d_host_mapped_v,
+    uint32_t vram_kv_cap,
+    uint32_t window_min_pos,
+    uint32_t start_pos,
+    const int32_t* __restrict__ d_vis_cells,
+    const uint32_t* __restrict__ d_vis_counts,
+    uint32_t num_splits,
+    float* __restrict__ d_part_m,
+    float* __restrict__ d_part_l,
+    float* __restrict__ d_part_o) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr float kNegHalfMax = -1.7014118e38f;
+    __shared__ XCAL_SECTOR_ALIGN uint2 s_kv_q8[8][33];
+    __shared__ uint16_t s_kv_d[8][10];
+
+    const uint32_t split_id = blockIdx.x;
+    const uint32_t h_kv = blockIdx.y;
+    const uint32_t t = blockIdx.z;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t h_q = h_kv * kAttnGqaRatio + wave_id;
+    const uint32_t col8 = lane * 8U;
+    const uint32_t g_idx = lane >> 2U;
+
+    const uint32_t n_vis = IsSparse ? d_vis_counts[t] : (start_pos + t + 1U);
+    const uint32_t cells_per_split = ((n_vis + num_splits - 1U) / num_splits + 31U) & ~31U;
+    const uint32_t idx_beg = split_id * cells_per_split;
+    const uint32_t idx_end = (idx_beg < n_vis)
+                                 ? ((idx_beg + cells_per_split < n_vis) ? (idx_beg + cells_per_split) : n_vis)
+                                 : idx_beg;
+
+    const float* q_ptr = d_q_rot + static_cast<std::size_t>(t) * kAttnOutWidth + h_q * 256U + col8;
+    const float4 q0 = *reinterpret_cast<const float4*>(q_ptr);
+    const float4 q1 = *reinterpret_cast<const float4*>(q_ptr + 4U);
+    const float qs0x = q0.x * kAttnKqScale;
+    const float qs0y = q0.y * kAttnKqScale;
+    const float qs0z = q0.z * kAttnKqScale;
+    const float qs0w = q0.w * kAttnKqScale;
+    const float qs1x = q1.x * kAttnKqScale;
+    const float qs1y = q1.y * kAttnKqScale;
+    const float qs1z = q1.z * kAttnKqScale;
+    const float qs1w = q1.w * kAttnKqScale;
+
+    float m_i = kNegHalfMax;
+    float l_i = 0.0f;
+    float o_split[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const int32_t* vis_t = IsSparse ? (d_vis_cells + static_cast<std::size_t>(t) * kQsaMaxSelectedCells) : nullptr;
+
+    for (uint32_t win_base = idx_beg; win_base < idx_end; win_base += 32U) {
+        const uint32_t win_cnt = (idx_end - win_base < 32U) ? (idx_end - win_base) : 32U;
+        float my_score = kNegHalfMax;
+
+        for (uint32_t sub = 0U; sub < win_cnt; sub += 8U) {
+            const uint32_t sub_cnt = (win_cnt - sub < 8U) ? (win_cnt - sub) : 8U;
+            if (wave_id < sub_cnt) {
+                const int32_t raw_cell = IsSparse
+                                             ? vis_t[win_base + sub + wave_id]
+                                             : static_cast<int32_t>(win_base + sub + wave_id);
+                const bool is_staged = (raw_cell < 0);
+                const uint32_t cell = is_staged ? static_cast<uint32_t>(-(raw_cell + 1))
+                                                : static_cast<uint32_t>(raw_cell);
+                const bool in_vram = !is_staged && (cell >= window_min_pos || d_host_mapped_k == nullptr);
+                const std::size_t slot = is_staged ? cell : (in_vram ? (cell % vram_kv_cap) : cell);
+                const uint8_t* k_base = in_vram ? d_k_cache : d_host_mapped_k;
+                const std::size_t head_off = slot * kKvCellBytesQ8 + h_kv * kKvHeadBytesQ8;
+                s_kv_q8[wave_id][lane] = *reinterpret_cast<const uint2*>(k_base + head_off + col8);
+                if (lane < 8U) {
+                    s_kv_d[wave_id][lane] = *reinterpret_cast<const uint16_t*>(k_base + head_off + 256U + lane * 2U);
+                }
+            }
+            __syncthreads();
+
+            for (uint32_t j = 0U; j < sub_cnt; ++j) {
+                const uint2 qv = s_kv_q8[j][lane];
+                const float sc = dev_f16_bits_to_f32(s_kv_d[j][g_idx]);
+                const int32_t x0 = static_cast<int32_t>(qv.x);
+                const int32_t x1 = static_cast<int32_t>(qv.y);
+                const float dot = (static_cast<float>(static_cast<int8_t>(x0)) * qs0x +
+                                   static_cast<float>(static_cast<int8_t>(x0 >> 8)) * qs0y +
+                                   static_cast<float>(static_cast<int8_t>(x0 >> 16)) * qs0z +
+                                   static_cast<float>(static_cast<int8_t>(x0 >> 24)) * qs0w +
+                                   static_cast<float>(static_cast<int8_t>(x1)) * qs1x +
+                                   static_cast<float>(static_cast<int8_t>(x1 >> 8)) * qs1y +
+                                   static_cast<float>(static_cast<int8_t>(x1 >> 16)) * qs1z +
+                                   static_cast<float>(static_cast<int8_t>(x1 >> 24)) * qs1w) * sc;
+                const float score = wave32_sum_f32(dot);
+                if (lane == sub + j) {
+                    my_score = score;
+                }
+            }
+            __syncthreads();
+        }
+
+        const bool lane_valid = (lane < win_cnt);
+        const float m_tile = wave32_max_f32(lane_valid ? my_score : kNegHalfMax);
+        const float my_val = lane_valid ? expf(my_score - m_tile) : 0.0f;
+        const float l_tile = wave32_sum_f32(my_val);
+
+        float tile_o[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint32_t sub = 0U; sub < win_cnt; sub += 8U) {
+            const uint32_t sub_cnt = (win_cnt - sub < 8U) ? (win_cnt - sub) : 8U;
+            if (wave_id < sub_cnt) {
+                const int32_t raw_cell = IsSparse
+                                             ? vis_t[win_base + sub + wave_id]
+                                             : static_cast<int32_t>(win_base + sub + wave_id);
+                const bool is_staged = (raw_cell < 0);
+                const uint32_t cell = is_staged ? static_cast<uint32_t>(-(raw_cell + 1))
+                                                : static_cast<uint32_t>(raw_cell);
+                const bool in_vram = !is_staged && (cell >= window_min_pos || d_host_mapped_v == nullptr);
+                const std::size_t slot = is_staged ? cell : (in_vram ? (cell % vram_kv_cap) : cell);
+                const uint8_t* v_base = in_vram ? d_v_cache : d_host_mapped_v;
+                const std::size_t head_off = slot * kKvCellBytesQ8 + h_kv * kKvHeadBytesQ8;
+                s_kv_q8[wave_id][lane] = *reinterpret_cast<const uint2*>(v_base + head_off + col8);
+                if (lane < 8U) {
+                    s_kv_d[wave_id][lane] = *reinterpret_cast<const uint16_t*>(v_base + head_off + 256U + lane * 2U);
+                }
+            }
+            __syncthreads();
+
+            for (uint32_t j = 0U; j < sub_cnt; ++j) {
+                const float wf = __shfl(my_val, static_cast<int>(sub + j), 32);
+                const float wsc = wf * dev_f16_bits_to_f32(s_kv_d[j][g_idx]);
+                const uint2 vv = s_kv_q8[j][lane];
+                const int32_t y0 = static_cast<int32_t>(vv.x);
+                const int32_t y1 = static_cast<int32_t>(vv.y);
+                tile_o[0] += static_cast<float>(static_cast<int8_t>(y0)) * wsc;
+                tile_o[1] += static_cast<float>(static_cast<int8_t>(y0 >> 8)) * wsc;
+                tile_o[2] += static_cast<float>(static_cast<int8_t>(y0 >> 16)) * wsc;
+                tile_o[3] += static_cast<float>(static_cast<int8_t>(y0 >> 24)) * wsc;
+                tile_o[4] += static_cast<float>(static_cast<int8_t>(y1)) * wsc;
+                tile_o[5] += static_cast<float>(static_cast<int8_t>(y1 >> 8)) * wsc;
+                tile_o[6] += static_cast<float>(static_cast<int8_t>(y1 >> 16)) * wsc;
+                tile_o[7] += static_cast<float>(static_cast<int8_t>(y1 >> 24)) * wsc;
+            }
+            __syncthreads();
+        }
+
+        const float m_new = fmaxf(m_i, m_tile);
+        const float alpha = expf(m_i - m_new);
+        const float beta = expf(m_tile - m_new);
+        m_i = m_new;
+        l_i = l_i * alpha + l_tile * beta;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            o_split[k] = o_split[k] * alpha + tile_o[k] * beta;
+        }
+    }
+
+    const std::size_t meta_idx =
+        (static_cast<std::size_t>(t) * num_splits + split_id) * kAttnHeadsQ + h_q;
+    if (lane == 0U) {
+        d_part_m[meta_idx] = m_i;
+        d_part_l[meta_idx] = l_i;
+    }
+    float* o_dst = d_part_o + meta_idx * 256U + col8;
+    *reinterpret_cast<float4*>(o_dst) = make_float4(o_split[0], o_split[1], o_split[2], o_split[3]);
+    *reinterpret_cast<float4*>(o_dst + 4U) = make_float4(o_split[4], o_split[5], o_split[6], o_split[7]);
+#else
+    (void)d_q_rot; (void)d_k_cache; (void)d_v_cache;
+    (void)d_host_mapped_k; (void)d_host_mapped_v; (void)vram_kv_cap;
+    (void)window_min_pos; (void)start_pos; (void)d_vis_cells; (void)d_vis_counts;
+    (void)num_splits; (void)d_part_m; (void)d_part_l; (void)d_part_o;
+#endif
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 7: Split-K Log-Sum-Exp Merge + Fused Sigmoid Output Gate (attn_pregate -> attn_gated)
 //   Grid: (kAttnHeadsQ=16, n_tokens), Block: 256 threads (1 thread per head channel d=0..255)
 // ----------------------------------------------------------------------------
@@ -1317,19 +1522,24 @@ hipError_t mirror_qsa_kv_range_to_host(const QsaKvCacheView& kv,
         kv.d_host_mapped_k != nullptr) {
         return hipSuccess;
     }
+    const std::size_t cell_bytes = kv_cell_bytes(kv.kv_precision);
+    auto* hk_b = reinterpret_cast<uint8_t*>(kv.h_k_host_kv);
+    auto* hv_b = reinterpret_cast<uint8_t*>(kv.h_v_host_kv);
+    const auto* dk_b = reinterpret_cast<const uint8_t*>(kv.d_k_cache);
+    const auto* dv_b = reinterpret_cast<const uint8_t*>(kv.d_v_cache);
     uint32_t done = 0U;
     while (done < n_tokens) {
         const uint32_t pos = start_pos + done;
         const uint32_t slot = pos % kv.vram_kv_cap;
         const uint32_t span = std::min<uint32_t>(n_tokens - done, kv.vram_kv_cap - slot);
-        const std::size_t bytes = static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
-        const std::size_t d_off = static_cast<std::size_t>(slot) * kAttnKVWidth;
-        const std::size_t h_off = static_cast<std::size_t>(pos) * kAttnKVWidth;
+        const std::size_t bytes = static_cast<std::size_t>(span) * cell_bytes;
+        const std::size_t d_off = static_cast<std::size_t>(slot) * cell_bytes;
+        const std::size_t h_off = static_cast<std::size_t>(pos) * cell_bytes;
         XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
-            kv.h_k_host_kv + h_off, kv.d_k_cache + d_off, bytes,
+            hk_b + h_off, dk_b + d_off, bytes,
             kv.h_bounce_pinned, kv.bounce_bytes, stream));
         XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
-            kv.h_v_host_kv + h_off, kv.d_v_cache + d_off, bytes,
+            hv_b + h_off, dv_b + d_off, bytes,
             kv.h_bounce_pinned, kv.bounce_bytes, stream));
         done += span;
     }
@@ -1368,15 +1578,27 @@ hipError_t qsa_populate_kv_from_mixed_gpu(const float* d_cur_mixed,
         XCAL_HIP_RETURN_IF_ERR((launch_qsa_multi_gemv<true, false>(
             weights, x_sub, chunk_t, ws, stream)));
 
-        k_qsa_norm_imrope_kv_append<true><<<dim3(3U, chunk_t), dim3(32), 0, stream>>>(
-            nullptr, ws.d_k_raw, ws.d_v_raw, ws.d_idx_k_raw_f32, nullptr,
-            nullptr, weights.w_k_norm_f32, nullptr,
-            sub_start, n_tokens, pos_sub, eps,
-            kv_cache.d_k_cache, kv_cache.d_v_cache,
-            kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
-            kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
-            nullptr, nullptr,
-            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        if (kv_cache.kv_precision == KvPrecision::kInt8) {
+            k_qsa_norm_imrope_kv_append<true, true><<<dim3(3U, chunk_t), dim3(32), 0, stream>>>(
+                nullptr, ws.d_k_raw, ws.d_v_raw, ws.d_idx_k_raw_f32, nullptr,
+                nullptr, weights.w_k_norm_f32, nullptr,
+                sub_start, n_tokens, pos_sub, eps,
+                kv_cache.d_k_cache, kv_cache.d_v_cache,
+                kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+                kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+                nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        } else {
+            k_qsa_norm_imrope_kv_append<true, false><<<dim3(3U, chunk_t), dim3(32), 0, stream>>>(
+                nullptr, ws.d_k_raw, ws.d_v_raw, ws.d_idx_k_raw_f32, nullptr,
+                nullptr, weights.w_k_norm_f32, nullptr,
+                sub_start, n_tokens, pos_sub, eps,
+                kv_cache.d_k_cache, kv_cache.d_v_cache,
+                kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+                kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+                nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        }
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
         const uint32_t first_pool = sub_start / kIndexerPoolStride;
@@ -1412,15 +1634,27 @@ hipError_t qsa_append_kv_from_proj_gpu(const float* d_k_raw,
         start_pos + n_tokens > kv_cache.max_seq) {
         return hipErrorInvalidValue;
     }
-    k_qsa_norm_imrope_kv_append<true><<<dim3(3U, n_tokens), dim3(32), 0, stream>>>(
-        nullptr, d_k_raw, d_v_raw, d_idx_k_raw_f32, nullptr,
-        nullptr, weights.w_k_norm_f32, nullptr,
-        start_pos, n_tokens, nullptr, eps,
-        kv_cache.d_k_cache, kv_cache.d_v_cache,
-        kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
-        kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
-        nullptr, nullptr,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    if (kv_cache.kv_precision == KvPrecision::kInt8) {
+        k_qsa_norm_imrope_kv_append<true, true><<<dim3(3U, n_tokens), dim3(32), 0, stream>>>(
+            nullptr, d_k_raw, d_v_raw, d_idx_k_raw_f32, nullptr,
+            nullptr, weights.w_k_norm_f32, nullptr,
+            start_pos, n_tokens, nullptr, eps,
+            kv_cache.d_k_cache, kv_cache.d_v_cache,
+            kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+            kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+            nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    } else {
+        k_qsa_norm_imrope_kv_append<true, false><<<dim3(3U, n_tokens), dim3(32), 0, stream>>>(
+            nullptr, d_k_raw, d_v_raw, d_idx_k_raw_f32, nullptr,
+            nullptr, weights.w_k_norm_f32, nullptr,
+            start_pos, n_tokens, nullptr, eps,
+            kv_cache.d_k_cache, kv_cache.d_v_cache,
+            kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+            kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+            nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     const uint32_t first_pool = start_pos / kIndexerPoolStride;
@@ -1517,22 +1751,40 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
             dbg->d_idx_k_raw, ws.d_idx_k_raw_f32, static_cast<std::size_t>(n_tokens) * kIndexerDim * sizeof(float), stream));
     }
 
-    // 2. Fused Per-Head RMSNorm + Partial IMRoPE + FP16 KV Cache & Raw Indexer Key Append
+    // 2. Fused Per-Head RMSNorm + Partial IMRoPE + KV Cache & Raw Indexer Key Append
+    const bool kv_is_q8 = (kv_cache.kv_precision == KvPrecision::kInt8);
     const uint32_t num_roles = run_indexer ? 23U : 19U;
-    k_qsa_norm_imrope_kv_append<false><<<dim3(num_roles, n_tokens), dim3(32), 0, stream>>>(
-        ws.d_q_gate, ws.d_k_raw, ws.d_v_raw, ws.d_idx_k_raw_f32, ws.d_idx_q_raw,
-        weights.w_q_norm_f32, weights.w_k_norm_f32, weights.w_idx_q_norm_f32,
-        start_pos, n_tokens, d_mrope_pos_4d, eps,
-        kv_cache.d_k_cache, kv_cache.d_v_cache,
-        kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
-        kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
-        ws.d_q_rot, ws.d_idx_q,
-        dbg ? dbg->d_qcur_normed : nullptr,
-        dbg ? dbg->d_kcur_normed : nullptr,
-        dbg ? dbg->d_qcur : nullptr,
-        dbg ? dbg->d_kcur : nullptr,
-        dbg ? dbg->d_vcur : nullptr,
-        dbg ? dbg->d_idx_q : nullptr);
+    if (kv_is_q8) {
+        k_qsa_norm_imrope_kv_append<false, true><<<dim3(num_roles, n_tokens), dim3(32), 0, stream>>>(
+            ws.d_q_gate, ws.d_k_raw, ws.d_v_raw, ws.d_idx_k_raw_f32, ws.d_idx_q_raw,
+            weights.w_q_norm_f32, weights.w_k_norm_f32, weights.w_idx_q_norm_f32,
+            start_pos, n_tokens, d_mrope_pos_4d, eps,
+            kv_cache.d_k_cache, kv_cache.d_v_cache,
+            kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+            kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+            ws.d_q_rot, ws.d_idx_q,
+            dbg ? dbg->d_qcur_normed : nullptr,
+            dbg ? dbg->d_kcur_normed : nullptr,
+            dbg ? dbg->d_qcur : nullptr,
+            dbg ? dbg->d_kcur : nullptr,
+            dbg ? dbg->d_vcur : nullptr,
+            dbg ? dbg->d_idx_q : nullptr);
+    } else {
+        k_qsa_norm_imrope_kv_append<false, false><<<dim3(num_roles, n_tokens), dim3(32), 0, stream>>>(
+            ws.d_q_gate, ws.d_k_raw, ws.d_v_raw, ws.d_idx_k_raw_f32, ws.d_idx_q_raw,
+            weights.w_q_norm_f32, weights.w_k_norm_f32, weights.w_idx_q_norm_f32,
+            start_pos, n_tokens, d_mrope_pos_4d, eps,
+            kv_cache.d_k_cache, kv_cache.d_v_cache,
+            kv_cache.d_host_mapped_k, kv_cache.d_host_mapped_v, kv_cache.vram_kv_cap,
+            kv_cache.d_idx_k_raw, kv_cache.d_idx_pos_4d, kv_cache.idx_raw_cap,
+            ws.d_q_rot, ws.d_idx_q,
+            dbg ? dbg->d_qcur_normed : nullptr,
+            dbg ? dbg->d_kcur_normed : nullptr,
+            dbg ? dbg->d_qcur : nullptr,
+            dbg ? dbg->d_kcur : nullptr,
+            dbg ? dbg->d_vcur : nullptr,
+            dbg ? dbg->d_idx_q : nullptr);
+    }
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     // 3. 4-Token Mean Pool + RMSNorm + First-Member IMRoPE Update
@@ -1604,8 +1856,8 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
             hipMemcpyDeviceToHost, stream));
         XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
 
-        constexpr std::size_t kCellBytes = kAttnKVWidth * sizeof(fp16_t);
-        constexpr std::size_t kBlkBytes = kIndexerPoolStride * kCellBytes;
+        const std::size_t kCellBytes = kv_cell_bytes(kv_cache.kv_precision);
+        const std::size_t kBlkBytes = kIndexerPoolStride * kCellBytes;
         const uint32_t max_cold_blks =
             static_cast<uint32_t>(kv_cache.cold_kv_slab_bytes / (2ULL * kBlkBytes));
         std::vector<uint32_t> uniq_blks;
@@ -1630,10 +1882,12 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
             const std::size_t plane_bytes = n_blks * kBlkBytes;
             std::vector<uint8_t> h_stage_k(plane_bytes);
             std::vector<uint8_t> h_stage_v(plane_bytes);
+            const auto* hk_src = reinterpret_cast<const uint8_t*>(kv_cache.h_k_host_kv);
+            const auto* hv_src = reinterpret_cast<const uint8_t*>(kv_cache.h_v_host_kv);
             for (std::size_t bi = 0; bi < n_blks; ++bi) {
-                const std::size_t src_off = static_cast<std::size_t>(uniq_blks[bi]) * kIndexerPoolStride * kAttnKVWidth;
-                std::memcpy(h_stage_k.data() + bi * kBlkBytes, kv_cache.h_k_host_kv + src_off, kBlkBytes);
-                std::memcpy(h_stage_v.data() + bi * kBlkBytes, kv_cache.h_v_host_kv + src_off, kBlkBytes);
+                const std::size_t src_b = static_cast<std::size_t>(uniq_blks[bi]) * kBlkBytes;
+                std::memcpy(h_stage_k.data() + bi * kBlkBytes, hk_src + src_b, kBlkBytes);
+                std::memcpy(h_stage_v.data() + bi * kBlkBytes, hv_src + src_b, kBlkBytes);
             }
             auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
             auto* d_slab_v = reinterpret_cast<fp16_t*>(
@@ -1666,7 +1920,29 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
     }
 
     const dim3 flash_grid(num_splits, kAttnHeadsKV, n_tokens);
-    if (is_sparse) {
+    if (kv_is_q8) {
+        if (is_sparse) {
+            k_qsa_flash_decode_splitk_q8<true><<<flash_grid, dim3(256), 0, stream>>>(
+                ws.d_q_rot,
+                reinterpret_cast<const uint8_t*>(kv_cache.d_k_cache),
+                reinterpret_cast<const uint8_t*>(kv_cache.d_v_cache),
+                reinterpret_cast<const uint8_t*>(eff_host_k),
+                reinterpret_cast<const uint8_t*>(eff_host_v),
+                kv_cache.vram_kv_cap, window_min_pos, start_pos,
+                ws.d_vis_cells, ws.d_vis_counts, num_splits,
+                ws.d_flash_part_m, ws.d_flash_part_l, ws.d_flash_part_o);
+        } else {
+            k_qsa_flash_decode_splitk_q8<false><<<flash_grid, dim3(256), 0, stream>>>(
+                ws.d_q_rot,
+                reinterpret_cast<const uint8_t*>(kv_cache.d_k_cache),
+                reinterpret_cast<const uint8_t*>(kv_cache.d_v_cache),
+                reinterpret_cast<const uint8_t*>(kv_cache.d_host_mapped_k),
+                reinterpret_cast<const uint8_t*>(kv_cache.d_host_mapped_v),
+                kv_cache.vram_kv_cap, window_min_pos, start_pos,
+                nullptr, nullptr, num_splits,
+                ws.d_flash_part_m, ws.d_flash_part_l, ws.d_flash_part_o);
+        }
+    } else if (is_sparse) {
         k_qsa_flash_decode_splitk<true><<<flash_grid, dim3(256), 0, stream>>>(
             ws.d_q_rot, kv_cache.d_k_cache, kv_cache.d_v_cache,
             eff_host_k, eff_host_v,

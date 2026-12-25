@@ -389,8 +389,9 @@ bool run_rollback_1000(Engine& engine, MtpDrafter& mtp, const std::vector<int32_
         for (uint32_t q = 0; q < nq; ++q) {
             const auto& kv = engine.qsa_kv_view_by_slot(q);
             const std::size_t kv_rows = std::min<uint32_t>(seq, kv.vram_kv_cap);
-            (*qsa_k)[q] = d2h_bytes(kv.d_k_cache, kv_rows * kAttnKVWidth * sizeof(fp16_t), s);
-            (*qsa_v)[q] = d2h_bytes(kv.d_v_cache, kv_rows * kAttnKVWidth * sizeof(fp16_t), s);
+            const std::size_t cell_b = kv_cell_bytes(kv.kv_precision);
+            (*qsa_k)[q] = d2h_bytes(kv.d_k_cache, kv_rows * cell_b, s);
+            (*qsa_v)[q] = d2h_bytes(kv.d_v_cache, kv_rows * cell_b, s);
             (*qsa_pool)[q] = d2h_bytes(kv.d_idx_k_pool, static_cast<std::size_t>(pools) * kIndexerDim * sizeof(fp16_t), s);
             (*qsa_raw)[q] = d2h_bytes(kv.d_idx_k_raw, static_cast<std::size_t>(kv.idx_raw_cap) * kIndexerDim * sizeof(fp16_t), s);
         }
@@ -473,6 +474,7 @@ bool run_rollback_1000(Engine& engine, MtpDrafter& mtp, const std::vector<int32_
 int main(int argc, char** argv) {
     std::string mode = "all";
     std::string tier = "32k";
+    std::string kv_str = "fp16";
     std::string prof_path = "/data/Excalibur/packs/qwen4-35b-a3b-q8/expert-profile-excalibur-40x256.bin";
     std::string ref_root = "/data/Excalibur/ref_dumps";
     uint32_t gen_n = 256;
@@ -482,6 +484,8 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--mode" && i + 1 < argc) mode = argv[++i];
         else if (a == "--tier" && i + 1 < argc) tier = argv[++i];
+        else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
+        else if (a.rfind("--kv=", 0) == 0) kv_str = a.substr(5);
         else if (a == "--profile" && i + 1 < argc) prof_path = argv[++i];
         else if (a == "--gen-tokens" && i + 1 < argc) gen_n = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (a == "--extra-reserve-mb" && i + 1 < argc) extra_res_mb = static_cast<uint32_t>(std::stoul(argv[++i]));
@@ -498,6 +502,7 @@ int main(int argc, char** argv) {
     ecfg.pack_dir = "/data/Excalibur/packs/qwen4-35b-a3b-q8";
     ecfg.expert_profile_path = prof_path;
     ecfg.context_tier = is_512k ? ContextTier::kTier512K : ContextTier::kTier32K;
+    ecfg.kv_precision = (kv_str == "int8") ? KvPrecision::kInt8 : KvPrecision::kFp16;
     ecfg.custom_max_seq_len = max_seq;
     ecfg.custom_vram_kv_window = vram_win;
     ecfg.active_hot_expert_slots = 0;  // Auto-fit

@@ -44,6 +44,7 @@ StateManagerConfig normalize_cfg(StateManagerConfig c) noexcept {
 __global__ __launch_bounds__(256, 4) void k_clear_qsa_rejected_tail_u32(
     uint32_t* __restrict__ d_k_u32,
     uint32_t* __restrict__ d_v_u32,
+    uint32_t kv_words_per_tok,
     uint32_t kv_window_tokens,
     uint32_t kv_clear_beg,
     uint32_t kv_clear_count,
@@ -52,18 +53,17 @@ __global__ __launch_bounds__(256, 4) void k_clear_qsa_rejected_tail_u32(
     uint32_t pool_clear_beg,
     uint32_t pool_clear_count) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    // 512 fp16 = 256 uint32_t per token; 128 fp16 = 64 uint32_t per pooled block
-    constexpr uint32_t kKvWordsPerTok = (kAttnKVWidth * sizeof(fp16_t)) / sizeof(uint32_t);  // 256
+    // 256 uint32_t per token (FP16) or 136 uint32_t per token (Q8_0); 64 uint32_t per pooled block
     constexpr uint32_t kPoolWordsPerBlk = (kIndexerDim * sizeof(fp16_t)) / sizeof(uint32_t); // 64
 
     const uint32_t qsa_slot = blockIdx.y;
     const uint32_t item = blockIdx.x;
     const uint32_t tid = threadIdx.x;
 
-    if (item < kv_clear_count) {
+    if (item < kv_clear_count && tid < kv_words_per_tok) {
         const uint32_t tok_slot = (kv_clear_beg + item) % kv_window_tokens;
         const std::size_t off =
-            (static_cast<std::size_t>(qsa_slot) * kv_window_tokens + tok_slot) * kKvWordsPerTok + tid;
+            (static_cast<std::size_t>(qsa_slot) * kv_window_tokens + tok_slot) * kv_words_per_tok + tid;
         d_k_u32[off] = 0U;
         d_v_u32[off] = 0U;
     }
@@ -79,6 +79,7 @@ __global__ __launch_bounds__(256, 4) void k_clear_qsa_rejected_tail_u32(
 #else
     (void)d_k_u32;
     (void)d_v_u32;
+    (void)kv_words_per_tok;
     (void)kv_window_tokens;
     (void)kv_clear_beg;
     (void)kv_clear_count;
@@ -97,6 +98,8 @@ uint64_t compute_snapshot_crc(const StateSnapshot& s) noexcept {
     crc = crc64_ecma(&s.num_qsa_layers, sizeof(s.num_qsa_layers), crc);
     crc = crc64_ecma(&s.gdn_conv_channels, sizeof(s.gdn_conv_channels), crc);
     crc = crc64_ecma(&s.ple_conv_channels, sizeof(s.ple_conv_channels), crc);
+    const uint32_t kv_p = static_cast<uint32_t>(s.kv_precision);
+    crc = crc64_ecma(&kv_p, sizeof(kv_p), crc);
     if (!s.token_history.empty()) {
         crc = crc64_ecma(s.token_history.data(), s.token_history.size() * sizeof(int32_t), crc);
     }
@@ -110,10 +113,10 @@ uint64_t compute_snapshot_crc(const StateSnapshot& s) noexcept {
         crc = crc64_ecma(s.ple_conv_ring.data(), s.ple_conv_ring.size() * sizeof(float), crc);
     }
     if (!s.qsa_k_active.empty()) {
-        crc = crc64_ecma(s.qsa_k_active.data(), s.qsa_k_active.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(s.qsa_k_active.data(), s.qsa_k_active.size(), crc);
     }
     if (!s.qsa_v_active.empty()) {
-        crc = crc64_ecma(s.qsa_v_active.data(), s.qsa_v_active.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(s.qsa_v_active.data(), s.qsa_v_active.size(), crc);
     }
     if (!s.qsa_k_pool_active.empty()) {
         crc = crc64_ecma(
@@ -159,8 +162,9 @@ StateMemoryBudget StateManager::compute_budget(const StateManagerConfig& raw_cfg
                                             kGpuSectorAlignBytes);
     }
 
+    const std::size_t cell_bytes = xcal::kv_cell_bytes(cfg.kv_precision);
     b.qsa_vram_k_bytes = align_up(
-        static_cast<std::size_t>(num_qsa) * cfg.vram_kv_window * kAttnKVWidth * sizeof(fp16_t),
+        static_cast<std::size_t>(num_qsa) * cfg.vram_kv_window * cell_bytes,
         kGpuSectorAlignBytes);
     b.qsa_vram_v_bytes = b.qsa_vram_k_bytes;
     b.qsa_indexer_pool_bytes = align_up(
@@ -178,7 +182,7 @@ StateMemoryBudget StateManager::compute_budget(const StateManagerConfig& raw_cfg
     b.total_vram_bytes = b.total_gdn_vram_bytes() + b.total_qsa_vram_bytes();
     if (cfg.allocate_host_kv_backing) {
         const std::size_t one_plane = align_up(
-            static_cast<std::size_t>(num_qsa) * cfg.max_seq_len * kAttnKVWidth * sizeof(fp16_t),
+            static_cast<std::size_t>(num_qsa) * cfg.max_seq_len * cell_bytes,
             kGpuSectorAlignBytes);
         b.host_kv_backing_bytes = 2ULL * one_plane;
     }
@@ -214,9 +218,9 @@ bool StateManager::init(const StateManagerConfig& raw_cfg, std::string* err_out)
             vram_arena_.suballoc(budget_.gdn_replay_stash_bytes, kGpuSectorAlignBytes));
     }
 
-    d_qsa_k_ = static_cast<fp16_t*>(
+    d_qsa_k_ = static_cast<uint8_t*>(
         vram_arena_.suballoc(budget_.qsa_vram_k_bytes, kGpuSectorAlignBytes));
-    d_qsa_v_ = static_cast<fp16_t*>(
+    d_qsa_v_ = static_cast<uint8_t*>(
         vram_arena_.suballoc(budget_.qsa_vram_v_bytes, kGpuSectorAlignBytes));
     d_qsa_idx_pool_ = static_cast<fp16_t*>(
         vram_arena_.suballoc(budget_.qsa_indexer_pool_bytes, kGpuSectorAlignBytes));
@@ -259,8 +263,8 @@ bool StateManager::init(const StateManagerConfig& raw_cfg, std::string* err_out)
                 release();
                 return set_err(err_out, "Failed to suballoc pinned host KV planes");
             }
-            h_kv_k_ = static_cast<fp16_t*>(hk);
-            h_kv_v_ = static_cast<fp16_t*>(hv);
+            h_kv_k_ = static_cast<uint8_t*>(hk);
+            h_kv_v_ = static_cast<uint8_t*>(hv);
         } else {
             if (!host_huge_kv_.init(budget_.host_kv_backing_bytes + 4096U,
                                     /*strict_hugetlb=*/false,
@@ -268,9 +272,9 @@ bool StateManager::init(const StateManagerConfig& raw_cfg, std::string* err_out)
                 release();
                 return set_err(err_out, "Failed to allocate host hugepage/THP KV backing pool");
             }
-            h_kv_k_ = static_cast<fp16_t*>(
+            h_kv_k_ = static_cast<uint8_t*>(
                 host_huge_kv_.suballoc(plane_bytes, kGpuSectorAlignBytes));
-            h_kv_v_ = static_cast<fp16_t*>(
+            h_kv_v_ = static_cast<uint8_t*>(
                 host_huge_kv_.suballoc(plane_bytes, kGpuSectorAlignBytes));
             if (!h_kv_k_ || !h_kv_v_) {
                 release();
@@ -446,12 +450,15 @@ bool StateManager::rollback_to(uint32_t target_pos,
         const uint32_t max_pool_blocks =
             (cfg_.max_seq_len + kIndexerPoolStride - 1U) / kIndexerPoolStride;
 
+        const std::size_t cell_bytes = kv_cell_bytes();
 #if defined(__HIPCC__)
+        const uint32_t kv_words_per_tok = static_cast<uint32_t>(cell_bytes / sizeof(uint32_t));
         const uint32_t grid_x = std::max(kv_zero_count, pool_clear_count);
         if (grid_x > 0U) {
             k_clear_qsa_rejected_tail_u32<<<dim3(grid_x, num_qsa_layers_), dim3(256), 0, stream>>>(
                 reinterpret_cast<uint32_t*>(d_qsa_k_),
                 reinterpret_cast<uint32_t*>(d_qsa_v_),
+                kv_words_per_tok,
                 win,
                 target_pos,
                 kv_zero_count,
@@ -467,10 +474,8 @@ bool StateManager::rollback_to(uint32_t target_pos,
         for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
             for (uint32_t i = 0; i < kv_zero_count; ++i) {
                 const uint32_t s = (target_pos + i) % win;
-                (void)hipMemsetAsync(
-                    qsa_vram_k_by_slot(q, s), 0, kAttnKVWidth * sizeof(fp16_t), stream);
-                (void)hipMemsetAsync(
-                    qsa_vram_v_by_slot(q, s), 0, kAttnKVWidth * sizeof(fp16_t), stream);
+                (void)hipMemsetAsync(qsa_vram_k_raw_by_slot(q, s), 0, cell_bytes, stream);
+                (void)hipMemsetAsync(qsa_vram_v_raw_by_slot(q, s), 0, cell_bytes, stream);
             }
             if (pool_clear_count > 0U) {
                 (void)hipMemsetAsync(qsa_indexer_pool_by_slot(q, pool_new),
@@ -490,8 +495,7 @@ bool StateManager::rollback_to(uint32_t target_pos,
                     const uint32_t p_hist = p_rej - win;
                     const uint32_t slot = p_rej % win;
                     const uint32_t span = std::min<uint32_t>(restore_cnt - done, win - slot);
-                    const std::size_t bytes =
-                        static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
+                    const std::size_t bytes = static_cast<std::size_t>(span) * cell_bytes;
                     if (hipMemcpyAsync(qsa_vram_k_by_slot(q, slot),
                                        host_kv_k_by_slot(q, p_hist),
                                        bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
@@ -518,17 +522,18 @@ bool StateManager::spill_kv_range_to_host(uint32_t qsa_slot,
         start_pos + n_tokens > cfg_.max_seq_len) {
         return false;
     }
+    const std::size_t cell_bytes = kv_cell_bytes();
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const uint32_t pos = start_pos + t;
         const uint32_t vslot = pos % cfg_.vram_kv_window;
-        if (hipMemcpyAsync(host_kv_k_by_slot(qsa_slot, pos),
-                           qsa_vram_k_by_slot(qsa_slot, vslot),
-                           kAttnKVWidth * sizeof(fp16_t),
+        if (hipMemcpyAsync(host_kv_k_raw_by_slot(qsa_slot, pos),
+                           qsa_vram_k_raw_by_slot(qsa_slot, vslot),
+                           cell_bytes,
                            hipMemcpyDeviceToHost,
                            stream) != hipSuccess ||
-            hipMemcpyAsync(host_kv_v_by_slot(qsa_slot, pos),
-                           qsa_vram_v_by_slot(qsa_slot, vslot),
-                           kAttnKVWidth * sizeof(fp16_t),
+            hipMemcpyAsync(host_kv_v_raw_by_slot(qsa_slot, pos),
+                           qsa_vram_v_raw_by_slot(qsa_slot, vslot),
+                           cell_bytes,
                            hipMemcpyDeviceToHost,
                            stream) != hipSuccess) {
             return false;
@@ -547,14 +552,14 @@ bool StateManager::stage_kv_range_to_vram(uint32_t qsa_slot,
         vram_dst_slot + n_tokens > cfg_.vram_kv_window) {
         return false;
     }
-    const std::size_t bytes = static_cast<std::size_t>(n_tokens) * kAttnKVWidth * sizeof(fp16_t);
-    return hipMemcpyAsync(qsa_vram_k_by_slot(qsa_slot, vram_dst_slot),
-                          host_kv_k_by_slot(qsa_slot, host_start_pos),
+    const std::size_t bytes = static_cast<std::size_t>(n_tokens) * kv_cell_bytes();
+    return hipMemcpyAsync(qsa_vram_k_raw_by_slot(qsa_slot, vram_dst_slot),
+                          host_kv_k_raw_by_slot(qsa_slot, host_start_pos),
                           bytes,
                           hipMemcpyHostToDevice,
                           stream) == hipSuccess &&
-           hipMemcpyAsync(qsa_vram_v_by_slot(qsa_slot, vram_dst_slot),
-                          host_kv_v_by_slot(qsa_slot, host_start_pos),
+           hipMemcpyAsync(qsa_vram_v_raw_by_slot(qsa_slot, vram_dst_slot),
+                          host_kv_v_raw_by_slot(qsa_slot, host_start_pos),
                           bytes,
                           hipMemcpyHostToDevice,
                           stream) == hipSuccess;
@@ -570,6 +575,7 @@ bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) 
     s.num_qsa_layers = num_qsa_layers_;
     s.gdn_conv_channels = cfg_.gdn_conv_channels;
     s.ple_conv_channels = cfg_.ple_conv_channels;
+    s.kv_precision = cfg_.kv_precision;
     s.token_history = token_history_;
     s.mtp_pending = mtp_pending_;
 
@@ -591,9 +597,10 @@ bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) 
     const uint32_t active_kv = std::min(seq_len_, cfg_.vram_kv_window);
     const uint32_t active_pool = pooled_indexer_blocks();
     const uint32_t active_tail = tail_indexer_tokens();
+    const std::size_t cell_bytes = kv_cell_bytes();
 
-    s.qsa_k_active.resize(static_cast<std::size_t>(num_qsa_layers_) * active_kv * kAttnKVWidth);
-    s.qsa_v_active.resize(static_cast<std::size_t>(num_qsa_layers_) * active_kv * kAttnKVWidth);
+    s.qsa_k_active.resize(static_cast<std::size_t>(num_qsa_layers_) * active_kv * cell_bytes);
+    s.qsa_v_active.resize(static_cast<std::size_t>(num_qsa_layers_) * active_kv * cell_bytes);
     s.qsa_k_pool_active.resize(
         static_cast<std::size_t>(num_qsa_layers_) * active_pool * kIndexerDim);
     s.qsa_k_tail_active.resize(
@@ -601,15 +608,15 @@ bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) 
 
     for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
         if (active_kv > 0U) {
-            const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
-            if (hipMemcpyAsync(s.qsa_k_active.data() + q * kv_elems,
-                               qsa_vram_k_by_slot(q, 0),
-                               kv_elems * sizeof(fp16_t),
+            const std::size_t kv_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
+            if (hipMemcpyAsync(s.qsa_k_active.data() + q * kv_bytes,
+                               qsa_vram_k_raw_by_slot(q, 0),
+                               kv_bytes,
                                hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
-                hipMemcpyAsync(s.qsa_v_active.data() + q * kv_elems,
-                               qsa_vram_v_by_slot(q, 0),
-                               kv_elems * sizeof(fp16_t),
+                hipMemcpyAsync(s.qsa_v_active.data() + q * kv_bytes,
+                               qsa_vram_v_raw_by_slot(q, 0),
+                               kv_bytes,
                                hipMemcpyDeviceToHost,
                                stream) != hipSuccess) {
                 return false;
@@ -649,10 +656,11 @@ bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) 
 }
 
 bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream) {
-    if (!initialized_ || snap.magic != 0x5843414C53544154ULL || snap.format_version != 1U ||
+    if (!initialized_ || snap.magic != 0x5843414C53544154ULL || snap.format_version != 2U ||
         snap.seq_len > cfg_.max_seq_len || snap.num_qsa_layers != num_qsa_layers_ ||
         snap.gdn_conv_channels != cfg_.gdn_conv_channels ||
-        snap.ple_conv_channels != cfg_.ple_conv_channels) {
+        snap.ple_conv_channels != cfg_.ple_conv_channels ||
+        snap.kv_precision != cfg_.kv_precision) {
         return false;
     }
     if (compute_snapshot_crc(snap) != snap.payload_crc64) {
@@ -677,17 +685,18 @@ bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream
     const uint32_t active_pool = snap.seq_len / kIndexerPoolStride;
     const uint32_t active_tail = snap.seq_len % kIndexerPoolStride;
 
+    const std::size_t cell_bytes = kv_cell_bytes();
     for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
         if (active_kv > 0U) {
-            const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
-            if (hipMemcpyAsync(qsa_vram_k_by_slot(q, 0),
-                               snap.qsa_k_active.data() + q * kv_elems,
-                               kv_elems * sizeof(fp16_t),
+            const std::size_t kv_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
+            if (hipMemcpyAsync(qsa_vram_k_raw_by_slot(q, 0),
+                               snap.qsa_k_active.data() + q * kv_bytes,
+                               kv_bytes,
                                hipMemcpyHostToDevice,
                                stream) != hipSuccess ||
-                hipMemcpyAsync(qsa_vram_v_by_slot(q, 0),
-                               snap.qsa_v_active.data() + q * kv_elems,
-                               kv_elems * sizeof(fp16_t),
+                hipMemcpyAsync(qsa_vram_v_raw_by_slot(q, 0),
+                               snap.qsa_v_active.data() + q * kv_bytes,
+                               kv_bytes,
                                hipMemcpyHostToDevice,
                                stream) != hipSuccess) {
                 return false;
@@ -753,6 +762,8 @@ bool StateManager::save_snapshot_to_file(const StateSnapshot& snap,
     f.write(reinterpret_cast<const char*>(&snap.num_qsa_layers), sizeof(snap.num_qsa_layers));
     f.write(reinterpret_cast<const char*>(&snap.gdn_conv_channels), sizeof(snap.gdn_conv_channels));
     f.write(reinterpret_cast<const char*>(&snap.ple_conv_channels), sizeof(snap.ple_conv_channels));
+    const uint32_t kv_p = static_cast<uint32_t>(snap.kv_precision);
+    f.write(reinterpret_cast<const char*>(&kv_p), sizeof(kv_p));
     f.write(reinterpret_cast<const char*>(&snap.payload_crc64), sizeof(snap.payload_crc64));
 
     write_vec(snap.token_history);
@@ -795,6 +806,9 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
     f.read(reinterpret_cast<char*>(&s.num_qsa_layers), sizeof(s.num_qsa_layers));
     f.read(reinterpret_cast<char*>(&s.gdn_conv_channels), sizeof(s.gdn_conv_channels));
     f.read(reinterpret_cast<char*>(&s.ple_conv_channels), sizeof(s.ple_conv_channels));
+    uint32_t kv_p = 0;
+    f.read(reinterpret_cast<char*>(&kv_p), sizeof(kv_p));
+    s.kv_precision = (kv_p == 1U) ? KvPrecision::kInt8 : KvPrecision::kFp16;
     f.read(reinterpret_cast<char*>(&s.payload_crc64), sizeof(s.payload_crc64));
 
     auto read_vec = [&](auto& vec) -> bool {
@@ -809,7 +823,7 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
         return true;
     };
 
-    if (!f || s.magic != 0x5843414C53544154ULL || s.format_version != 1U ||
+    if (!f || s.magic != 0x5843414C53544154ULL || s.format_version != 2U || kv_p > 1U ||
         !read_vec(s.token_history) || !read_vec(s.gdn_s) || !read_vec(s.gdn_conv_ring) ||
         !read_vec(s.ple_conv_ring) || !read_vec(s.qsa_k_active) || !read_vec(s.qsa_v_active) ||
         !read_vec(s.qsa_k_pool_active) || !read_vec(s.qsa_k_tail_active) ||
@@ -879,26 +893,44 @@ const float* StateManager::ple_conv_ring(uint32_t ring_slot) const noexcept {
            static_cast<std::size_t>(ring_slot & kConvHistoryRingMask) * cfg_.ple_conv_channels;
 }
 
-fp16_t* StateManager::qsa_vram_k_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
+void* StateManager::qsa_vram_k_raw_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
     return d_qsa_k_ +
-           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kv_cell_bytes();
+}
+
+const void* StateManager::qsa_vram_k_raw_by_slot(uint32_t qsa_slot,
+                                                 uint32_t token_slot) const noexcept {
+    return d_qsa_k_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kv_cell_bytes();
+}
+
+void* StateManager::qsa_vram_v_raw_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
+    return d_qsa_v_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kv_cell_bytes();
+}
+
+const void* StateManager::qsa_vram_v_raw_by_slot(uint32_t qsa_slot,
+                                                 uint32_t token_slot) const noexcept {
+    return d_qsa_v_ +
+           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kv_cell_bytes();
+}
+
+fp16_t* StateManager::qsa_vram_k_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
+    return reinterpret_cast<fp16_t*>(qsa_vram_k_raw_by_slot(qsa_slot, token_slot));
 }
 
 const fp16_t* StateManager::qsa_vram_k_by_slot(uint32_t qsa_slot,
                                                uint32_t token_slot) const noexcept {
-    return d_qsa_k_ +
-           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+    return reinterpret_cast<const fp16_t*>(qsa_vram_k_raw_by_slot(qsa_slot, token_slot));
 }
 
 fp16_t* StateManager::qsa_vram_v_by_slot(uint32_t qsa_slot, uint32_t token_slot) noexcept {
-    return d_qsa_v_ +
-           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+    return reinterpret_cast<fp16_t*>(qsa_vram_v_raw_by_slot(qsa_slot, token_slot));
 }
 
 const fp16_t* StateManager::qsa_vram_v_by_slot(uint32_t qsa_slot,
                                                uint32_t token_slot) const noexcept {
-    return d_qsa_v_ +
-           (static_cast<std::size_t>(qsa_slot) * cfg_.vram_kv_window + token_slot) * kAttnKVWidth;
+    return reinterpret_cast<const fp16_t*>(qsa_vram_v_raw_by_slot(qsa_slot, token_slot));
 }
 
 fp16_t* StateManager::qsa_vram_k(uint32_t layer_idx, uint32_t token_slot) noexcept {
@@ -955,18 +987,26 @@ fp16_t* StateManager::qsa_indexer_tail(uint32_t layer_idx, uint32_t tail_idx) no
                : nullptr;
 }
 
-fp16_t* StateManager::host_kv_k_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
+void* StateManager::host_kv_k_raw_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
     return h_kv_k_
                ? (h_kv_k_ +
-                  (static_cast<std::size_t>(qsa_slot) * cfg_.max_seq_len + pos) * kAttnKVWidth)
+                  (static_cast<std::size_t>(qsa_slot) * cfg_.max_seq_len + pos) * kv_cell_bytes())
                : nullptr;
 }
 
-fp16_t* StateManager::host_kv_v_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
+void* StateManager::host_kv_v_raw_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
     return h_kv_v_
                ? (h_kv_v_ +
-                  (static_cast<std::size_t>(qsa_slot) * cfg_.max_seq_len + pos) * kAttnKVWidth)
+                  (static_cast<std::size_t>(qsa_slot) * cfg_.max_seq_len + pos) * kv_cell_bytes())
                : nullptr;
+}
+
+fp16_t* StateManager::host_kv_k_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
+    return reinterpret_cast<fp16_t*>(host_kv_k_raw_by_slot(qsa_slot, pos));
+}
+
+fp16_t* StateManager::host_kv_v_by_slot(uint32_t qsa_slot, uint32_t pos) noexcept {
+    return reinterpret_cast<fp16_t*>(host_kv_v_raw_by_slot(qsa_slot, pos));
 }
 
 }  // namespace xcal

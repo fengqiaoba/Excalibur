@@ -1126,10 +1126,44 @@ enum class HttpReadStatus : uint8_t {
     kBadRequest = 3,
 };
 
+ssize_t recv_interruptible(int fd,
+                           void* buf,
+                           std::size_t len,
+                           const std::atomic<bool>* running,
+                           uint32_t timeout_sec) {
+    const uint64_t max_ms = (timeout_sec > 0U) ? (static_cast<uint64_t>(timeout_sec) * 1000ULL) : 0ULL;
+    uint64_t waited_ms = 0ULL;
+    while (true) {
+        if (running != nullptr && !running->load(std::memory_order_acquire)) {
+            return 0;
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) {
+            waited_ms += 200ULL;
+            if (max_ms > 0ULL && waited_ms >= max_ms) {
+                return 0;
+            }
+            continue;
+        }
+        const ssize_t n = ::recv(fd, buf, len, 0);
+        if (n < 0 && errno == EINTR) continue;
+        return n;
+    }
+}
+
 HttpReadStatus read_http_request(int fd,
                                  std::string* conn_buf,
                                  std::size_t max_body_bytes,
-                                 RawHttpRequest* out) {
+                                 RawHttpRequest* out,
+                                 const std::atomic<bool>* running,
+                                 uint32_t timeout_sec) {
     constexpr std::size_t kMaxHeaderBytes = 65536;
     char tmp[16384];
 
@@ -1138,12 +1172,8 @@ HttpReadStatus read_http_request(int fd,
         if (conn_buf->size() > kMaxHeaderBytes) {
             return HttpReadStatus::kBadRequest;
         }
-        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return HttpReadStatus::kEof;
-        }
-        if (n == 0) {
+        const ssize_t n = recv_interruptible(fd, tmp, sizeof(tmp), running, timeout_sec);
+        if (n <= 0) {
             return HttpReadStatus::kEof;
         }
         conn_buf->append(tmp, static_cast<std::size_t>(n));
@@ -1710,7 +1740,7 @@ void HttpServer::handle_connection(int client_fd) {
     while (running_.load(std::memory_order_acquire)) {
         RawHttpRequest raw_req;
         const HttpReadStatus st =
-            read_http_request(client_fd, &conn_buf, cfg_.max_body_bytes, &raw_req);
+            read_http_request(client_fd, &conn_buf, cfg_.max_body_bytes, &raw_req, &running_, cfg_.socket_timeout_sec);
         if (st == HttpReadStatus::kEof) {
             break;
         }

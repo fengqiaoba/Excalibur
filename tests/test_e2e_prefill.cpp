@@ -324,6 +324,7 @@ bool run_parity_length(xcal::Engine& eng,
 int main(int argc, char** argv) {
     std::string mode = "all";
     std::string tier_str = "32k";
+    std::string kv_str = "fp16";
     std::string pack_dir = "/data/Excalibur/packs/qwen4-35b-a3b-q8";
     std::string profile_path =
         "/data/Excalibur/packs/qwen4-35b-a3b-q8/expert-profile-excalibur-40x256.bin";
@@ -333,6 +334,8 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a.rfind("--mode=", 0) == 0) mode = a.substr(7);
         else if (a.rfind("--tier=", 0) == 0) tier_str = a.substr(7);
+        else if (a.rfind("--kv=", 0) == 0) kv_str = a.substr(5);
+        else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
         else if (a.rfind("--pack=", 0) == 0) pack_dir = a.substr(7);
         else if (a.rfind("--profile=", 0) == 0) profile_path = a.substr(10);
         else if (a == "--phase-timing") phase_timing = true;
@@ -349,6 +352,8 @@ int main(int argc, char** argv) {
     cfg.expert_profile_path = profile_path;
     cfg.context_tier = (tier_str == "512k") ? xcal::ContextTier::kTier512K
                                             : xcal::ContextTier::kTier32K;
+    cfg.kv_precision = (kv_str == "int8") ? xcal::KvPrecision::kInt8
+                                          : xcal::KvPrecision::kFp16;
     cfg.enable_prefill_pipeline = true;
     cfg.prefill_chunk_tokens = xcal::kPrefillChunkTokens;
     cfg.prefill_streamer_ring_slots = 3;

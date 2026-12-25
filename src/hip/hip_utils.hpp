@@ -232,4 +232,60 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE void wave32_quantize_q8_lane(float val,
     out_q = static_cast<int8_t>(qi);
 }
 
+// Quantizes 1 QSA KV head (256 dims = 8 groups of 32 held across 32 Wave32 lanes as d = lane + k*32)
+// into compact 272 B Q8_0 layout: [int8_t qs[256] | fp16_t d[8]] (16-byte aligned, coalesced stores, 0 LDS).
+XCAL_DEVICE XCAL_ALWAYS_INLINE void wave32_store_kv_head_q8(
+    const float v[8],
+    uint8_t* dst_head_272,
+    uint32_t lane) noexcept {
+    int8_t* qs = reinterpret_cast<int8_t*>(dst_head_272);
+    uint16_t my_d_bits = 0U;
+    #pragma unroll
+    for (uint32_t k = 0U; k < 8U; ++k) {
+        const float amax = wave32_max_f32(fabsf(v[k]));
+        const uint16_t d_bits = dev_f32_to_f16_bits(amax * (1.0f / 127.0f));
+        const float d_f32 = dev_f16_bits_to_f32(d_bits);
+        const float id = (d_f32 > 0.0f) ? (1.0f / d_f32) : 0.0f;
+        int32_t qi = static_cast<int32_t>(rintf(v[k] * id));
+        qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
+        qs[k * 32U + lane] = static_cast<int8_t>(qi);
+        if (lane == k) {
+            my_d_bits = d_bits;
+        }
+    }
+    if (lane < 8U) {
+        reinterpret_cast<uint16_t*>(dst_head_272 + 256U)[lane] = my_d_bits;
+    }
+}
+
+XCAL_DEVICE XCAL_ALWAYS_INLINE void unpack_q8x8_to_f32(
+    const uint2& qv, float scale, float out[8]) noexcept {
+    const int32_t x0 = static_cast<int32_t>(qv.x);
+    const int32_t x1 = static_cast<int32_t>(qv.y);
+    out[0] = static_cast<float>(static_cast<int8_t>(x0)) * scale;
+    out[1] = static_cast<float>(static_cast<int8_t>(x0 >> 8)) * scale;
+    out[2] = static_cast<float>(static_cast<int8_t>(x0 >> 16)) * scale;
+    out[3] = static_cast<float>(static_cast<int8_t>(x0 >> 24)) * scale;
+    out[4] = static_cast<float>(static_cast<int8_t>(x1)) * scale;
+    out[5] = static_cast<float>(static_cast<int8_t>(x1 >> 8)) * scale;
+    out[6] = static_cast<float>(static_cast<int8_t>(x1 >> 16)) * scale;
+    out[7] = static_cast<float>(static_cast<int8_t>(x1 >> 24)) * scale;
+}
+
+XCAL_DEVICE XCAL_ALWAYS_INLINE uint4 unpack_q8x8_to_f16x8_u4(
+    const uint2& qv, float scale) noexcept {
+    float f[8];
+    unpack_q8x8_to_f32(qv, scale, f);
+    uint4 r;
+    r.x = static_cast<uint32_t>(dev_f32_to_f16_bits(f[0])) |
+          (static_cast<uint32_t>(dev_f32_to_f16_bits(f[1])) << 16U);
+    r.y = static_cast<uint32_t>(dev_f32_to_f16_bits(f[2])) |
+          (static_cast<uint32_t>(dev_f32_to_f16_bits(f[3])) << 16U);
+    r.z = static_cast<uint32_t>(dev_f32_to_f16_bits(f[4])) |
+          (static_cast<uint32_t>(dev_f32_to_f16_bits(f[5])) << 16U);
+    r.w = static_cast<uint32_t>(dev_f32_to_f16_bits(f[6])) |
+          (static_cast<uint32_t>(dev_f32_to_f16_bits(f[7])) << 16U);
+    return r;
+}
+
 }  // namespace xcal::hip_detail

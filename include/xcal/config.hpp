@@ -97,6 +97,32 @@ inline constexpr uint32_t kAttnQGateWidth = kAttnHeadsQ * kAttnHeadDim * 2;  // 
 inline constexpr uint32_t kAttnKVWidth = kAttnHeadsKV * kAttnHeadDim;        // 512
 inline constexpr uint32_t kAttnOutWidth = kAttnHeadsQ * kAttnHeadDim;        // 4096
 
+// QSA KV Cache Precision (dual-mode: Q8_0 default for 2x bandwidth & +103 VRAM slots, lossless FP16 retained)
+enum class KvPrecision : uint8_t {
+    kFp16 = 0,  // Lossless FP16 KV: [h_kv=2, 256] fp16_t = 1,024 B/tok/plane (512 B/head)
+    kInt8 = 1,  // Compact Q8_0 KV:  [h_kv=2, qs[256] + d[8 fp16]] = 544 B/tok/plane (272 B/head)
+};
+
+constexpr const char* kv_precision_name(KvPrecision p) noexcept {
+    return (p == KvPrecision::kInt8) ? "int8" : "fp16";
+}
+
+inline constexpr uint32_t kKvQ8BlockSize = 32U;
+inline constexpr uint32_t kKvQ8GroupsPerHead = kAttnHeadDim / kKvQ8BlockSize;  // 8
+inline constexpr std::size_t kKvHeadBytesFp16 = static_cast<std::size_t>(kAttnHeadDim) * 2ULL;  // 512 B
+inline constexpr std::size_t kKvHeadBytesQ8 =
+    static_cast<std::size_t>(kAttnHeadDim) + static_cast<std::size_t>(kKvQ8GroupsPerHead) * 2ULL;  // 272 B
+inline constexpr std::size_t kKvCellBytesFp16 = static_cast<std::size_t>(kAttnHeadsKV) * kKvHeadBytesFp16;  // 1,024 B
+inline constexpr std::size_t kKvCellBytesQ8 = static_cast<std::size_t>(kAttnHeadsKV) * kKvHeadBytesQ8;      // 544 B
+
+constexpr std::size_t kv_head_bytes(KvPrecision p) noexcept {
+    return (p == KvPrecision::kInt8) ? kKvHeadBytesQ8 : kKvHeadBytesFp16;
+}
+
+constexpr std::size_t kv_cell_bytes(KvPrecision p) noexcept {
+    return (p == KvPrecision::kInt8) ? kKvCellBytesQ8 : kKvCellBytesFp16;
+}
+
 inline constexpr uint32_t kIndexerHeadsQ = 4;
 inline constexpr uint32_t kIndexerHeadsK = 1;
 inline constexpr uint32_t kIndexerDim = 128;

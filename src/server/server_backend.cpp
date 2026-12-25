@@ -123,6 +123,19 @@ bool parse_tier_str(std::string_view sv, ServerConfig* cfg) noexcept {
     return false;
 }
 
+bool parse_kv_precision_str(std::string_view sv, KvPrecision* out) noexcept {
+    const std::string low = to_lower_copy(trim_copy(sv));
+    if (low == "int8" || low == "q8" || low == "q8_0") {
+        *out = KvPrecision::kInt8;
+        return true;
+    }
+    if (low == "fp16" || low == "f16") {
+        *out = KvPrecision::kFp16;
+        return true;
+    }
+    return false;
+}
+
 bool parse_sched_mode_str(std::string_view sv, SchedMode* out) noexcept {
     const std::string low = to_lower_copy(trim_copy(sv));
     if (low == "sync") {
@@ -210,6 +223,13 @@ bool apply_config_kv(const std::string& raw_key,
         cfg->engine.custom_max_seq_len = u32;
         cfg->http.n_ctx = u32;
         cfg->mtp.max_seq_len = u32;
+    } else if (key == "XCAL_KV_CACHE" || key == "XCAL_KV_PRECISION") {
+        KvPrecision kp = KvPrecision::kInt8;
+        if (!parse_kv_precision_str(val, &kp)) {
+            return set_err(err_out, "Invalid XCAL_KV_CACHE (expected int8|fp16): " + val);
+        }
+        cfg->engine.kv_precision = kp;
+        cfg->mtp.kv_precision = kp;
     } else if (key == "XCAL_VRAM_KV_WINDOW") {
         if (!parse_u32_str(val, &u32) || u32 == 0U) {
             return set_err(err_out, "Invalid XCAL_VRAM_KV_WINDOW: " + val);
@@ -369,6 +389,7 @@ ServerConfig ServerConfig::make_default() noexcept {
     cfg.engine.expert_profile_path =
         "/data/Excalibur/packs/qwen4-35b-a3b-q8/expert-profile-excalibur-40x256.bin";
     cfg.engine.context_tier = ContextTier::kTier512K;
+    cfg.engine.kv_precision = KvPrecision::kInt8;  // Default Q8_0 (544 B/tok); --kv fp16 retains lossless mode
     cfg.engine.custom_max_seq_len = kTargetMaxContext;
     cfg.engine.custom_vram_kv_window = 32768;
     cfg.engine.active_hot_expert_slots = 0;  // auto-fit within VRAM headroom
@@ -383,6 +404,7 @@ ServerConfig ServerConfig::make_default() noexcept {
     cfg.engine.include_mtp_kv_layer = true;
     cfg.engine.extra_vram_reserve_bytes = 64ULL * 1024ULL * 1024ULL;
 
+    cfg.mtp.kv_precision = KvPrecision::kInt8;
     cfg.mtp.max_draft_steps = kMaxDraftSteps;
     cfg.mtp.use_draft_vocab_65k = true;
     cfg.mtp.enable_suffix_copy = true;
@@ -519,6 +541,20 @@ bool parse_server_cli_args(int argc,
         } else if (arg == "--session-cache-dir") {
             if (!require_next(i, arg, &val)) return false;
             cfg->prefix_cache.nvme_hydration_dir = val;
+        } else if (arg == "--kv") {
+            KvPrecision kp = KvPrecision::kInt8;
+            if (!require_next(i, arg, &val) || !parse_kv_precision_str(val, &kp)) {
+                return set_err(err_out, "Invalid --kv value (expected int8|fp16)");
+            }
+            cfg->engine.kv_precision = kp;
+            cfg->mtp.kv_precision = kp;
+        } else if (arg.rfind("--kv=", 0) == 0) {
+            KvPrecision kp = KvPrecision::kInt8;
+            if (!parse_kv_precision_str(arg.substr(5), &kp)) {
+                return set_err(err_out, "Invalid --kv= value (expected int8|fp16)");
+            }
+            cfg->engine.kv_precision = kp;
+            cfg->mtp.kv_precision = kp;
         } else if (arg == "--tier") {
             if (!require_next(i, arg, &val) || !parse_tier_str(val, cfg)) {
                 return set_err(err_out, "Invalid --tier value (expected 32k|512k|custom)");
@@ -649,7 +685,8 @@ std::string format_server_config_summary(const ServerConfig& cfg) {
         << "expert_profile=" << cfg.engine.expert_profile_path << "\n"
         << "session_cache_dir=" << cfg.prefix_cache.nvme_hydration_dir << "\n"
         << "max_seq_len=" << cfg.engine.custom_max_seq_len << "\n"
-        << "vram_kv_window=" << cfg.engine.custom_vram_kv_window << "\n"
+        << "kv_precision=" << kv_precision_name(cfg.engine.kv_precision) << "\n"
+      << "vram_kv_window=" << cfg.engine.custom_vram_kv_window << "\n"
         << "vram_expert_slots=" << cfg.engine.active_hot_expert_slots << "\n"
         << "api_key_configured=" << (!cfg.http.api_key.empty() ? "true" : "false") << "\n"
         << "prefix_slots=" << cfg.prefix_cache.max_ram_slots << "\n"
@@ -687,6 +724,7 @@ std::string format_server_cli_usage(const char* argv0) {
         << "  --pack <dir>                   .xcal pack directory\n"
         << "  --expert-profile <path>        40x256 expert profile binary\n"
         << "  --session-cache-dir <dir>      NVMe session hydration directory\n"
+        << "  --kv <int8|fp16>               QSA KV cache precision (default int8=Q8_0; fp16=lossless)\n"
         << "  --tier <32k|512k|custom>       Context tier preset (32k auto-fits slots)\n"
         << "  --max-seq-len <n>              Override max context length\n"
         << "  --vram-kv-window <n>           Override resident GPU KV window\n"

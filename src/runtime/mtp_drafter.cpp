@@ -441,6 +441,7 @@ __global__ __launch_bounds__(64, 4) void k_mtp_logits_stats_final(
 __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
     uint32_t* __restrict__ d_k_u32,
     uint32_t* __restrict__ d_v_u32,
+    uint32_t kv_words_per_tok,
     uint32_t vram_kv_cap,
     uint32_t* __restrict__ d_idx_raw_u32,
     int32_t* __restrict__ d_idx_pos_4d,
@@ -453,7 +454,6 @@ __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
     uint32_t pool_clear_count,
     uint32_t kv_zero_limit) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    constexpr uint32_t kKvWords = (kAttnKVWidth * sizeof(fp16_t)) / sizeof(uint32_t);    // 256
     constexpr uint32_t kIdxWords = (kIndexerDim * sizeof(fp16_t)) / sizeof(uint32_t);    // 64
 
     const uint32_t item = blockIdx.x;
@@ -461,9 +461,9 @@ __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
 
     if (item < kv_clear_count) {
         const uint32_t pos = kv_clear_beg + item;
-        if (pos < kv_zero_limit) {
+        if (pos < kv_zero_limit && tid < kv_words_per_tok) {
             const uint32_t kv_slot = pos % vram_kv_cap;
-            const std::size_t kv_off = static_cast<std::size_t>(kv_slot) * kKvWords + tid;
+            const std::size_t kv_off = static_cast<std::size_t>(kv_slot) * kv_words_per_tok + tid;
             d_k_u32[kv_off] = 0U;
             d_v_u32[kv_off] = 0U;
         }
@@ -484,7 +484,7 @@ __global__ __launch_bounds__(256, 4) void k_mtp_clear_kv_tail(
         }
     }
 #else
-    (void)d_k_u32; (void)d_v_u32; (void)vram_kv_cap;
+    (void)d_k_u32; (void)d_v_u32; (void)kv_words_per_tok; (void)vram_kv_cap;
     (void)d_idx_raw_u32; (void)d_idx_pos_4d; (void)idx_raw_cap;
     (void)kv_clear_beg; (void)kv_clear_count;
     (void)d_idx_pool_u32; (void)max_pools; (void)pool_clear_beg; (void)pool_clear_count; (void)kv_zero_limit;
@@ -1148,7 +1148,7 @@ bool MtpDrafter::init(const PackLoader& pack,
         vram_bytes += align_up(kDraftVocab65KSize * sizeof(uint32_t), 256);
     }
     if (ext_state_mgr_ == nullptr) {
-        vram_bytes += QsaKvCacheView::required_vram_bytes(cfg_.max_seq_len, cfg_.vram_kv_window, 0U);
+        vram_bytes += QsaKvCacheView::required_vram_bytes(cfg_.max_seq_len, cfg_.vram_kv_window, 0U, cfg_.kv_precision);
     } else if (!use_ext_idx_raw) {
         vram_bytes += align_up(static_cast<std::size_t>(ext_raw_ring_cap) * kIndexerDim * sizeof(fp16_t), 256) +
                       align_up(static_cast<std::size_t>(ext_raw_ring_cap) * 4ULL * sizeof(int32_t), 256);
@@ -1290,6 +1290,7 @@ bool MtpDrafter::init(const PackLoader& pack,
         kv_cache_.max_seq = cfg_.max_seq_len;
         kv_cache_.vram_kv_cap = cfg_.vram_kv_window;
         kv_cache_.max_pools = max_pools;
+        kv_cache_.kv_precision = ext_state_mgr_->kv_precision();
         kv_cache_.h_k_host_kv = ext_state_mgr_->host_kv_k_by_slot(kNumBackboneQsaLayers, 0);
         kv_cache_.h_v_host_kv = ext_state_mgr_->host_kv_v_by_slot(kNumBackboneQsaLayers, 0);
         if (!kv_cache_.d_k_cache || !kv_cache_.d_v_cache || !kv_cache_.d_idx_k_pool ||
@@ -1299,9 +1300,9 @@ bool MtpDrafter::init(const PackLoader& pack,
         }
     } else {
         const std::size_t kv_b =
-            QsaKvCacheView::required_vram_bytes(cfg_.max_seq_len, cfg_.vram_kv_window, 0U);
+            QsaKvCacheView::required_vram_bytes(cfg_.max_seq_len, cfg_.vram_kv_window, 0U, cfg_.kv_precision);
         if (!kv_cache_.bind_vram(vram_arena_.suballoc(kv_b), kv_b,
-                                 cfg_.max_seq_len, cfg_.vram_kv_window, 0U)) {
+                                 cfg_.max_seq_len, cfg_.vram_kv_window, 0U, cfg_.kv_precision)) {
             release();
             return set_err(err_out, "Failed to allocate standalone blk.40 QsaKvCacheView");
         }
@@ -1483,11 +1484,12 @@ bool MtpDrafter::reset(hipStream_t stream) noexcept {
     if (!initialized_) {
         return false;
     }
+    const std::size_t kv_cell_b = kv_cell_bytes(kv_cache_.kv_precision);
     if (hipMemsetAsync(kv_cache_.d_k_cache, 0,
-                       static_cast<std::size_t>(kv_cache_.vram_kv_cap) * kAttnKVWidth * sizeof(fp16_t),
+                       static_cast<std::size_t>(kv_cache_.vram_kv_cap) * kv_cell_b,
                        stream) != hipSuccess ||
         hipMemsetAsync(kv_cache_.d_v_cache, 0,
-                       static_cast<std::size_t>(kv_cache_.vram_kv_cap) * kAttnKVWidth * sizeof(fp16_t),
+                       static_cast<std::size_t>(kv_cache_.vram_kv_cap) * kv_cell_b,
                        stream) != hipSuccess ||
         hipMemsetAsync(kv_cache_.d_idx_k_raw, 0,
                        static_cast<std::size_t>(kv_cache_.idx_raw_cap) * kIndexerDim * sizeof(fp16_t),
@@ -1566,10 +1568,13 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
         const bool has_host_kv =
             (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr);
         const uint32_t kv_zero_limit = has_host_kv ? kv_cache_.vram_kv_cap : 0xffffffffU;
+        const std::size_t cell_bytes = kv_cell_bytes(kv_cache_.kv_precision);
+        const uint32_t kv_words = static_cast<uint32_t>(cell_bytes / sizeof(uint32_t));
         if (grid_x > 0U) {
             k_mtp_clear_kv_tail<<<dim3(grid_x), dim3(256), 0, stream>>>(
                 reinterpret_cast<uint32_t*>(kv_cache_.d_k_cache),
                 reinterpret_cast<uint32_t*>(kv_cache_.d_v_cache),
+                kv_words,
                 kv_cache_.vram_kv_cap,
                 reinterpret_cast<uint32_t*>(kv_cache_.d_idx_k_raw),
                 kv_cache_.d_idx_pos_4d,
@@ -1589,19 +1594,22 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
             const uint32_t win = kv_cache_.vram_kv_cap;
             const uint32_t restore_beg = std::max(target_kv_len, win);
             const uint32_t restore_cnt = (target_kv_len + kv_clear) - restore_beg;
+            auto* dk_b = reinterpret_cast<uint8_t*>(kv_cache_.d_k_cache);
+            auto* dv_b = reinterpret_cast<uint8_t*>(kv_cache_.d_v_cache);
+            const auto* hk_b = reinterpret_cast<const uint8_t*>(kv_cache_.h_k_host_kv);
+            const auto* hv_b = reinterpret_cast<const uint8_t*>(kv_cache_.h_v_host_kv);
             uint32_t done = 0U;
             while (done < restore_cnt) {
                 const uint32_t p_rej = restore_beg + done;
                 const uint32_t p_hist = p_rej - win;
                 const uint32_t slot = p_rej % win;
                 const uint32_t span = std::min<uint32_t>(restore_cnt - done, win - slot);
-                const std::size_t bytes =
-                    static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
-                const std::size_t d_off = static_cast<std::size_t>(slot) * kAttnKVWidth;
-                const std::size_t h_off = static_cast<std::size_t>(p_hist) * kAttnKVWidth;
-                if (hipMemcpyAsync(kv_cache_.d_k_cache + d_off, kv_cache_.h_k_host_kv + h_off,
+                const std::size_t bytes = static_cast<std::size_t>(span) * cell_bytes;
+                const std::size_t d_off = static_cast<std::size_t>(slot) * cell_bytes;
+                const std::size_t h_off = static_cast<std::size_t>(p_hist) * cell_bytes;
+                if (hipMemcpyAsync(dk_b + d_off, hk_b + h_off,
                                    bytes, hipMemcpyHostToDevice, stream) != hipSuccess ||
-                    hipMemcpyAsync(kv_cache_.d_v_cache + d_off, kv_cache_.h_v_host_kv + h_off,
+                    hipMemcpyAsync(dv_b + d_off, hv_b + h_off,
                                    bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
                     return false;
                 }

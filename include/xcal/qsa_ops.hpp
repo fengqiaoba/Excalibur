@@ -86,14 +86,16 @@ struct QsaKvCacheView {
     uint32_t vram_kv_cap = 0;
     uint32_t idx_raw_cap = 0;
     uint32_t max_pools = 0;
+    KvPrecision kv_precision = KvPrecision::kFp16;  // Set from StateManager; kFp16 default for standalone unit tests
 
     static constexpr std::size_t required_vram_bytes(uint32_t max_seq_len,
                                                      uint32_t vram_window_cap = 0,
-                                                     uint32_t raw_ring_cap = 0) noexcept {
+                                                     uint32_t raw_ring_cap = 0,
+                                                     KvPrecision kv_prec = KvPrecision::kFp16) noexcept {
         const std::size_t kv_cap = (vram_window_cap > 0) ? vram_window_cap : max_seq_len;
         const std::size_t raw_cap = (raw_ring_cap > 0) ? raw_ring_cap : max_seq_len;
         const std::size_t pools = (static_cast<std::size_t>(max_seq_len) + 3ULL) / 4ULL;
-        return align_up(kv_cap * kAttnKVWidth * sizeof(fp16_t), 128) * 2ULL +
+        return align_up(kv_cap * kv_cell_bytes(kv_prec), 128) * 2ULL +
                align_up(raw_cap * kIndexerDim * sizeof(fp16_t), 128) +
                align_up(raw_cap * 4ULL * sizeof(int32_t), 128) +
                align_up(pools * kIndexerDim * sizeof(fp16_t), 128);
@@ -103,7 +105,8 @@ struct QsaKvCacheView {
                    std::size_t buf_bytes,
                    uint32_t max_seq_len,
                    uint32_t vram_window_cap = 0,
-                   uint32_t raw_ring_cap = 0) noexcept;
+                   uint32_t raw_ring_cap = 0,
+                   KvPrecision kv_prec = KvPrecision::kFp16) noexcept;
 };
 
 // ============================================================================

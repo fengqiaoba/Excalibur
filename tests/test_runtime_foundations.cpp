@@ -623,9 +623,12 @@ void run_gate_c_state_and_doorbell() {
 
     // 1. Exact Tier-32K & Tier-512K Spec Budget Verification + Real VRAM Allocation Check
     {
-        const auto b32 = StateManager::compute_budget(StateManagerConfig::preset_tier_32k(false));
-        const auto b512 =
-            StateManager::compute_budget(StateManagerConfig::preset_tier_512k(false, false));
+        const auto b32 = StateManager::compute_budget(
+            StateManagerConfig::preset_tier_32k(false, KvPrecision::kFp16));
+        const auto b512 = StateManager::compute_budget(
+            StateManagerConfig::preset_tier_512k(false, false, KvPrecision::kFp16));
+        const auto b512_q8 = StateManager::compute_budget(
+            StateManagerConfig::preset_tier_512k(false, false, KvPrecision::kInt8));
         constexpr std::size_t kMiB = 1024ULL * 1024ULL;
 
         REQUIRE_TRUE(b32.gdn_s_committed_bytes == 60ULL * kMiB, "GDN S != 60 MiB");
@@ -638,6 +641,8 @@ void run_gate_c_state_and_doorbell() {
 
         REQUIRE_TRUE(b512.qsa_vram_k_bytes + b512.qsa_vram_v_bytes == 704ULL * kMiB,
                      "Tier-512K 32K hot FP16 KV window != 704 MiB");
+        REQUIRE_TRUE(b512_q8.qsa_vram_k_bytes + b512_q8.qsa_vram_v_bytes == 374ULL * kMiB,
+                     "Tier-512K 32K hot Q8_0 KV window != 374 MiB");
         REQUIRE_TRUE(b512.qsa_indexer_pool_bytes == 352ULL * kMiB,
                      "Tier-512K full-512K pooled indexer != 352 MiB");
 

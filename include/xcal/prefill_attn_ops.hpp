@@ -252,6 +252,7 @@ struct QsaKvCacheGpu {
     fp16_t* d_idx_k_pool_f16 = nullptr;        // [max_ctx / 4, 128] FP16 (4-tok pooled + RMSNorm + first-pos IMRoPE)
     int32_t* d_cell_pos_4d = nullptr;          // [max_ctx, 4] I32 (4D M-RoPE position per cached cell)
     uint32_t max_ctx = 0;
+    KvPrecision kv_precision = KvPrecision::kFp16;  // Set from StateManager; kFp16 default for unit tests
 
     // Optional ring capacity for d_idx_k_raw_f16 / d_cell_pos_4d (0 = linear [0..max_ctx);
     // >0 = ring wrap `abs_pos % idx_raw_ring_capacity`, matching Engine kQsaIdxRawRingCap=2048).

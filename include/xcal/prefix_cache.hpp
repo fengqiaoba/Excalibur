@@ -126,6 +126,7 @@ struct PrefixCheckpoint {
     uint32_t num_qsa_layers = 0;
     uint32_t gdn_conv_channels = 0;
     uint32_t ple_conv_channels = 0;
+    KvPrecision kv_precision = KvPrecision::kInt8;
     bool has_host_kv = false;
     Sha256Digest prefix_sha256{};
     uint64_t payload_crc64 = 0;
@@ -137,10 +138,10 @@ struct PrefixCheckpoint {
     std::vector<float> ple_conv_ring;     // [16, ple_conv_channels]
     std::vector<fp16_t> qsa_idx_pool;     // [num_qsa, seq_len / 4, 128]
     std::vector<fp16_t> qsa_idx_tail;     // [num_qsa, kIndexerTailSlots, 128]
-    std::vector<fp16_t> qsa_vram_k;       // [num_qsa, min(seq_len, vram_kv_window), 512]
-    std::vector<fp16_t> qsa_vram_v;       // [num_qsa, min(seq_len, vram_kv_window), 512]
-    std::vector<fp16_t> host_kv_k;        // [num_qsa, seq_len, 512] (optional Tier-512K)
-    std::vector<fp16_t> host_kv_v;        // [num_qsa, seq_len, 512] (optional Tier-512K)
+    std::vector<uint8_t> qsa_vram_k;      // [num_qsa, min(seq_len, vram_kv_window), kv_cell_bytes]
+    std::vector<uint8_t> qsa_vram_v;      // [num_qsa, min(seq_len, vram_kv_window), kv_cell_bytes]
+    std::vector<uint8_t> host_kv_k;       // [num_qsa, seq_len, kv_cell_bytes] (optional Tier-512K)
+    std::vector<uint8_t> host_kv_v;       // [num_qsa, seq_len, kv_cell_bytes] (optional Tier-512K)
     std::vector<float> last_h_nextn;      // [8192] trunk h_nextn of token (seq_len - 1) (32 KiB)
     std::vector<uint32_t> expert_counts;      // [40*256] session hot-expert counts (40 KiB RAM-only)
     std::vector<uint32_t> mtp_expert_counts;  // [256] blk.40 hot-expert counts (1 KiB RAM-only)

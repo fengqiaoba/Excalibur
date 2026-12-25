@@ -40,6 +40,7 @@ namespace xcal {
 struct MtpDrafterConfig {
     uint32_t max_seq_len = 32768;                // Used when ext_state_mgr == nullptr
     uint32_t vram_kv_window = 32768;             // Used when ext_state_mgr == nullptr
+    KvPrecision kv_precision = KvPrecision::kInt8;  // Overridden by ext_state_mgr->kv_precision() when attached
     uint32_t max_batch_tokens = 32;              // Chunk size for prefill_kv & step-0 catch-up
     uint32_t max_draft_steps = kMaxDraftSteps;   // S in [0 .. 3]
     uint32_t num_gpu_expert_slots = 0;           // 0..256 BF16 expert slots in VRAM (6 MiB/slot)

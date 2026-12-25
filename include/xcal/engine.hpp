@@ -44,6 +44,7 @@ struct EngineConfig {
 
     SchedMode sched_mode = SchedMode::kAutoFastest;
     ContextTier context_tier = ContextTier::kTier32K;
+    KvPrecision kv_precision = KvPrecision::kInt8;  // Default Q8_0 (544 B/tok); kFp16 retains lossless 1024 B/tok
     uint32_t custom_max_seq_len = 32768;
     uint32_t custom_vram_kv_window = 32768;
 

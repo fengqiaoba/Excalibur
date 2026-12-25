@@ -51,6 +51,7 @@ inline constexpr std::size_t kIoStripBytes = 4ULL * 1024 * 1024;  // 4 MiB L3-fr
 
 inline constexpr uint32_t kHydFlagHasHostKv = 1U << 0;
 inline constexpr uint32_t kHydFlagHasLastHNextn = 1U << 1;
+inline constexpr uint32_t kHydFlagKvInt8 = 1U << 2;
 
 enum HydrationSectionId : uint32_t {
     kSecTokens = 0,
@@ -90,7 +91,7 @@ struct alignas(64) HydrationFileHeader {
     uint32_t gdn_conv_channels = 0;
     uint32_t ple_conv_channels = 0;
     uint32_t mtp_pending_count = 0;
-    uint32_t reserved0 = 0;
+    uint32_t kv_precision = 0;  // 0 = FP16 (1024 B/tok), 1 = INT8 Q8_0 (544 B/tok)
 
     uint64_t total_file_bytes = 0;
     uint64_t created_ns = 0;
@@ -348,6 +349,8 @@ uint64_t compute_checkpoint_crc(const PrefixCheckpoint& c) noexcept {
     crc = crc64_ecma(&c.num_qsa_layers, sizeof(c.num_qsa_layers), crc);
     crc = crc64_ecma(&c.gdn_conv_channels, sizeof(c.gdn_conv_channels), crc);
     crc = crc64_ecma(&c.ple_conv_channels, sizeof(c.ple_conv_channels), crc);
+    const uint32_t kv_p = static_cast<uint32_t>(c.kv_precision);
+    crc = crc64_ecma(&kv_p, sizeof(kv_p), crc);
     if (!c.tokens.empty()) {
         crc = crc64_ecma(c.tokens.data(), c.tokens.size() * sizeof(int32_t), crc);
     }
@@ -367,16 +370,16 @@ uint64_t compute_checkpoint_crc(const PrefixCheckpoint& c) noexcept {
         crc = crc64_ecma(c.qsa_idx_tail.data(), c.qsa_idx_tail.size() * sizeof(fp16_t), crc);
     }
     if (!c.qsa_vram_k.empty()) {
-        crc = crc64_ecma(c.qsa_vram_k.data(), c.qsa_vram_k.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(c.qsa_vram_k.data(), c.qsa_vram_k.size(), crc);
     }
     if (!c.qsa_vram_v.empty()) {
-        crc = crc64_ecma(c.qsa_vram_v.data(), c.qsa_vram_v.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(c.qsa_vram_v.data(), c.qsa_vram_v.size(), crc);
     }
     if (!c.host_kv_k.empty()) {
-        crc = crc64_ecma(c.host_kv_k.data(), c.host_kv_k.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(c.host_kv_k.data(), c.host_kv_k.size(), crc);
     }
     if (!c.host_kv_v.empty()) {
-        crc = crc64_ecma(c.host_kv_v.data(), c.host_kv_v.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(c.host_kv_v.data(), c.host_kv_v.size(), crc);
     }
     return crc;
 }
@@ -446,13 +449,14 @@ std::string sha256_to_hex(const Sha256Digest& digest, std::size_t max_chars) {
 
 uint64_t compute_state_fingerprint(const StateManagerConfig& cfg, uint64_t model_salt) noexcept {
     const uint32_t num_qsa = cfg.include_mtp_layer ? kNumTotalQsaLayers : kNumBackboneQsaLayers;
-    const uint32_t dims[7] = {num_qsa,
+    const uint32_t dims[8] = {num_qsa,
                               cfg.gdn_conv_channels,
                               cfg.ple_conv_channels,
                               kHiddenDim,
                               kAttnKVWidth,
                               kIndexerDim,
-                              kNumGdnLayers};
+                              kNumGdnLayers,
+                              static_cast<uint32_t>(cfg.kv_precision)};
     return crc64_ecma(dims, sizeof(dims), model_salt);
 }
 
@@ -464,9 +468,8 @@ std::size_t PrefixCheckpoint::memory_bytes() const noexcept {
     return tokens.size() * sizeof(int32_t) + mtp_pending.size() * sizeof(MtpPendingRefresh) +
            gdn_s.size() * sizeof(float) + gdn_conv_ring.size() * sizeof(float) +
            ple_conv_ring.size() * sizeof(float) + qsa_idx_pool.size() * sizeof(fp16_t) +
-           qsa_idx_tail.size() * sizeof(fp16_t) + qsa_vram_k.size() * sizeof(fp16_t) +
-           qsa_vram_v.size() * sizeof(fp16_t) + host_kv_k.size() * sizeof(fp16_t) +
-           host_kv_v.size() * sizeof(fp16_t);
+           qsa_idx_tail.size() * sizeof(fp16_t) + qsa_vram_k.size() +
+           qsa_vram_v.size() + host_kv_k.size() + host_kv_v.size();
 }
 
 StateSnapshot PrefixCheckpoint::to_state_snapshot() const {
@@ -476,6 +479,7 @@ StateSnapshot PrefixCheckpoint::to_state_snapshot() const {
     s.num_qsa_layers = num_qsa_layers;
     s.gdn_conv_channels = gdn_conv_channels;
     s.ple_conv_channels = ple_conv_channels;
+    s.kv_precision = kv_precision;
     s.token_history = tokens;
     s.mtp_pending = mtp_pending;
     s.gdn_s = gdn_s;
@@ -505,6 +509,8 @@ StateSnapshot PrefixCheckpoint::to_state_snapshot() const {
     crc = crc64_ecma(&s.num_qsa_layers, sizeof(s.num_qsa_layers), crc);
     crc = crc64_ecma(&s.gdn_conv_channels, sizeof(s.gdn_conv_channels), crc);
     crc = crc64_ecma(&s.ple_conv_channels, sizeof(s.ple_conv_channels), crc);
+    const uint32_t kv_p = static_cast<uint32_t>(s.kv_precision);
+    crc = crc64_ecma(&kv_p, sizeof(kv_p), crc);
     if (!s.token_history.empty()) {
         crc = crc64_ecma(s.token_history.data(), s.token_history.size() * sizeof(int32_t), crc);
     }
@@ -516,10 +522,10 @@ StateSnapshot PrefixCheckpoint::to_state_snapshot() const {
         crc = crc64_ecma(s.ple_conv_ring.data(), s.ple_conv_ring.size() * sizeof(float), crc);
     }
     if (!s.qsa_k_active.empty()) {
-        crc = crc64_ecma(s.qsa_k_active.data(), s.qsa_k_active.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(s.qsa_k_active.data(), s.qsa_k_active.size(), crc);
     }
     if (!s.qsa_v_active.empty()) {
-        crc = crc64_ecma(s.qsa_v_active.data(), s.qsa_v_active.size() * sizeof(fp16_t), crc);
+        crc = crc64_ecma(s.qsa_v_active.data(), s.qsa_v_active.size(), crc);
     }
     if (!s.qsa_k_pool_active.empty()) {
         crc = crc64_ecma(
@@ -548,6 +554,7 @@ PrefixCheckpoint PrefixCheckpoint::from_state_snapshot(const StateSnapshot& snap
     c.num_qsa_layers = snap.num_qsa_layers;
     c.gdn_conv_channels = snap.gdn_conv_channels;
     c.ple_conv_channels = snap.ple_conv_channels;
+    c.kv_precision = snap.kv_precision;
     c.tokens = snap.token_history;
     c.mtp_pending = snap.mtp_pending;
     c.gdn_s = snap.gdn_s;
@@ -583,12 +590,12 @@ PrefixCheckpoint PrefixCheckpoint::from_state_snapshot(const StateSnapshot& snap
 
 namespace {
 
-const fp16_t* read_only_host_kv_k(const StateManager& sm, uint32_t q, uint32_t pos = 0) noexcept {
-    return const_cast<StateManager&>(sm).host_kv_k_by_slot(q, pos);
+const uint8_t* read_only_host_kv_k(const StateManager& sm, uint32_t q, uint32_t pos = 0) noexcept {
+    return static_cast<const uint8_t*>(const_cast<StateManager&>(sm).host_kv_k_raw_by_slot(q, pos));
 }
 
-const fp16_t* read_only_host_kv_v(const StateManager& sm, uint32_t q, uint32_t pos = 0) noexcept {
-    return const_cast<StateManager&>(sm).host_kv_v_by_slot(q, pos);
+const uint8_t* read_only_host_kv_v(const StateManager& sm, uint32_t q, uint32_t pos = 0) noexcept {
+    return static_cast<const uint8_t*>(const_cast<StateManager&>(sm).host_kv_v_raw_by_slot(q, pos));
 }
 
 }  // namespace
@@ -1049,6 +1056,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     c.num_qsa_layers = sm.num_qsa_layers();
     c.gdn_conv_channels = sm.config().gdn_conv_channels;
     c.ple_conv_channels = sm.config().ple_conv_channels;
+    c.kv_precision = sm.kv_precision();
     c.tokens = sm.token_history();
     c.mtp_pending = sm.mtp_refresh_queue();
 
@@ -1064,8 +1072,9 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     };
     const uint32_t active_kv = std::min(c.seq_len, c.vram_kv_window);
     const uint32_t active_pool = sm.pooled_indexer_blocks();
-    const std::size_t kv_total_el =
-        static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth;
+    const std::size_t cell_bytes = sm.kv_cell_bytes();
+    const std::size_t kv_total_bytes =
+        static_cast<std::size_t>(c.num_qsa_layers) * active_kv * cell_bytes;
     const std::size_t pool_total_el =
         static_cast<std::size_t>(c.num_qsa_layers) * active_pool * kIndexerDim;
 
@@ -1102,7 +1111,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         wait_bg_kv_locked();
         const std::size_t est_other_bytes =
             (kNumGdnLayers * kGdnMatrixElemsPerLayer) * sizeof(float) +
-            2ULL * kv_total_el * sizeof(fp16_t) +
+            2ULL * kv_total_bytes +
             pool_total_el * sizeof(fp16_t) + (16ULL << 20);
         if (cfg_.max_ram_slots >= 2U) {
             PrefixCheckpoint* best_parent = nullptr;
@@ -1139,12 +1148,12 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     // Overlap parallel THP allocation/zero-fault of QSA vectors with GDN/PLE DMA export!
     std::thread th_k, th_v, th_p;
     if (!defer_ram_kv) {
-        if (kv_total_el >= (4ULL * 1024ULL * 1024ULL)) {
-            th_k = std::thread([&]() { resize_thp(c.qsa_vram_k, kv_total_el); });
-            th_v = std::thread([&]() { resize_thp(c.qsa_vram_v, kv_total_el); });
+        if (kv_total_bytes >= (8ULL * 1024ULL * 1024ULL)) {
+            th_k = std::thread([&]() { resize_thp(c.qsa_vram_k, kv_total_bytes); });
+            th_v = std::thread([&]() { resize_thp(c.qsa_vram_v, kv_total_bytes); });
         } else {
-            resize_thp(c.qsa_vram_k, kv_total_el);
-            resize_thp(c.qsa_vram_v, kv_total_el);
+            resize_thp(c.qsa_vram_k, kv_total_bytes);
+            resize_thp(c.qsa_vram_v, kv_total_bytes);
         }
     }
     if (!defer_ram_pool) {
@@ -1204,19 +1213,19 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
             const uint32_t win_start = c.seq_len - active_kv;
             const uint32_t r0 = win_start % W;
             const uint32_t tail_n = active_kv - r0;
-            const std::size_t layer_el = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+            const std::size_t layer_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
             auto copy_plane = [&](bool is_k, uint32_t q_beg, uint32_t q_end) {
-                fp16_t* dst_all = is_k ? c.qsa_vram_k.data() : c.qsa_vram_v.data();
+                uint8_t* dst_all = is_k ? c.qsa_vram_k.data() : c.qsa_vram_v.data();
                 for (uint32_t q = q_beg; q < q_end; ++q) {
-                    const fp16_t* src = is_k ? read_only_host_kv_k(sm, q, 0) : read_only_host_kv_v(sm, q, 0);
-                    fp16_t* dst = dst_all + static_cast<std::size_t>(q) * layer_el;
-                    std::memcpy(dst + static_cast<std::size_t>(r0) * kAttnKVWidth,
-                                src + static_cast<std::size_t>(win_start) * kAttnKVWidth,
-                                static_cast<std::size_t>(tail_n) * kAttnKVWidth * sizeof(fp16_t));
+                    const uint8_t* src = is_k ? read_only_host_kv_k(sm, q, 0) : read_only_host_kv_v(sm, q, 0);
+                    uint8_t* dst = dst_all + static_cast<std::size_t>(q) * layer_bytes;
+                    std::memcpy(dst + static_cast<std::size_t>(r0) * cell_bytes,
+                                src + static_cast<std::size_t>(win_start) * cell_bytes,
+                                static_cast<std::size_t>(tail_n) * cell_bytes);
                     if (r0 > 0U) {
                         std::memcpy(dst,
-                                    src + static_cast<std::size_t>(win_start + tail_n) * kAttnKVWidth,
-                                    static_cast<std::size_t>(r0) * kAttnKVWidth * sizeof(fp16_t));
+                                    src + static_cast<std::size_t>(win_start + tail_n) * cell_bytes,
+                                    static_cast<std::size_t>(r0) * cell_bytes);
                     }
                 }
             };
@@ -1227,23 +1236,21 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
             copy_plane(false, mid_q, c.num_qsa_layers);
             tk0.join(); tk1.join(); tv0.join();
         } else if (active_kv > 0U && active_kv == c.vram_kv_window) {
-            const std::size_t total_kv_bytes =
-                static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth * sizeof(fp16_t);
-            if (!download_vram_via_dma_ring_locked(c.qsa_vram_k.data(), sm.qsa_vram_k_by_slot(0, 0),
-                                                   total_kv_bytes, stream) ||
-                !download_vram_via_dma_ring_locked(c.qsa_vram_v.data(), sm.qsa_vram_v_by_slot(0, 0),
-                                                   total_kv_bytes, stream)) {
+            if (!download_vram_via_dma_ring_locked(c.qsa_vram_k.data(), sm.qsa_vram_k_raw_by_slot(0, 0),
+                                                   kv_total_bytes, stream) ||
+                !download_vram_via_dma_ring_locked(c.qsa_vram_v.data(), sm.qsa_vram_v_raw_by_slot(0, 0),
+                                                   kv_total_bytes, stream)) {
                 return set_err(err_out, "DMA ring export failed for bulk QSA VRAM KV");
             }
         } else if (active_kv > 0U) {
             for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-                const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
-                if (!download_vram_via_dma_ring_locked(c.qsa_vram_k.data() + q * kv_elems,
-                                                       sm.qsa_vram_k_by_slot(q, 0),
-                                                       kv_elems * sizeof(fp16_t), stream) ||
-                    !download_vram_via_dma_ring_locked(c.qsa_vram_v.data() + q * kv_elems,
-                                                       sm.qsa_vram_v_by_slot(q, 0),
-                                                       kv_elems * sizeof(fp16_t), stream)) {
+                const std::size_t kv_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
+                if (!download_vram_via_dma_ring_locked(c.qsa_vram_k.data() + q * kv_bytes,
+                                                       sm.qsa_vram_k_raw_by_slot(q, 0),
+                                                       kv_bytes, stream) ||
+                    !download_vram_via_dma_ring_locked(c.qsa_vram_v.data() + q * kv_bytes,
+                                                       sm.qsa_vram_v_raw_by_slot(q, 0),
+                                                       kv_bytes, stream)) {
                     return set_err(err_out, "DMA ring export failed for QSA VRAM KV");
                 }
             }
@@ -1314,24 +1321,23 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         }
     }
 
-    const fp16_t* hk0 = read_only_host_kv_k(sm, 0, 0);
-    const fp16_t* hv0 = read_only_host_kv_v(sm, 0, 0);
+    const uint8_t* hk0 = read_only_host_kv_k(sm, 0, 0);
+    const uint8_t* hv0 = read_only_host_kv_v(sm, 0, 0);
     if (hk0 != nullptr && hv0 != nullptr && cfg_.store_host_kv_in_ram) {
-        const std::size_t per_layer = static_cast<std::size_t>(c.seq_len) * kAttnKVWidth;
-        const std::size_t need_host_bytes =
-            2ULL * c.num_qsa_layers * per_layer * sizeof(fp16_t);
+        const std::size_t per_layer_bytes = static_cast<std::size_t>(c.seq_len) * cell_bytes;
+        const std::size_t need_host_bytes = 2ULL * c.num_qsa_layers * per_layer_bytes;
         if (cfg_.max_ram_bytes == 0U ||
             c.memory_bytes() + need_host_bytes <= cfg_.max_ram_bytes) {
             c.has_host_kv = true;
-            c.host_kv_k.resize(static_cast<std::size_t>(c.num_qsa_layers) * per_layer);
-            c.host_kv_v.resize(static_cast<std::size_t>(c.num_qsa_layers) * per_layer);
+            c.host_kv_k.resize(static_cast<std::size_t>(c.num_qsa_layers) * per_layer_bytes);
+            c.host_kv_v.resize(static_cast<std::size_t>(c.num_qsa_layers) * per_layer_bytes);
             for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-                std::memcpy(c.host_kv_k.data() + q * per_layer,
+                std::memcpy(c.host_kv_k.data() + q * per_layer_bytes,
                             read_only_host_kv_k(sm, q, 0),
-                            per_layer * sizeof(fp16_t));
-                std::memcpy(c.host_kv_v.data() + q * per_layer,
+                            per_layer_bytes);
+                std::memcpy(c.host_kv_v.data() + q * per_layer_bytes,
                             read_only_host_kv_v(sm, q, 0),
-                            per_layer * sizeof(fp16_t));
+                            per_layer_bytes);
             }
         }
     }
@@ -1358,7 +1364,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     if (defer_ram_kv) {
         std::lock_guard<std::mutex> lk(mu_);
         wait_bg_kv_locked();
-        const std::size_t extra_kv_bytes = 2ULL * kv_total_el * sizeof(fp16_t);
+        const std::size_t extra_kv_bytes = 2ULL * kv_total_bytes;
         const std::size_t extra_pool_bytes = defer_ram_pool ? (pool_total_el * sizeof(fp16_t)) : 0ULL;
         PrefixCheckpoint* slot_ptr = nullptr;
         for (auto it = ram_slots_.rbegin(); it != ram_slots_.rend(); ++it) {
@@ -1383,7 +1389,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
             const uint32_t win_start = cap_seq_len - cap_active_kv;
             const uint32_t r0 = win_start % cap_W;
             const uint32_t tail_n = cap_active_kv - r0;
-            std::vector<const fp16_t*> src_k(cap_nq), src_v(cap_nq);
+            std::vector<const uint8_t*> src_k(cap_nq), src_v(cap_nq);
             for (uint32_t q = 0; q < cap_nq; ++q) {
                 src_k[q] = read_only_host_kv_k(sm, q, 0);
                 src_v[q] = read_only_host_kv_v(sm, q, 0);
@@ -1393,7 +1399,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                 bg_kv_go_ = !pause_bg_until_release;
             }
             bg_kv_thread_ = std::thread(
-                [this, slot_ptr, kv_total_el, cap_active_kv, win_start, r0, tail_n, cap_nq,
+                [this, slot_ptr, kv_total_bytes, cap_active_kv, cell_bytes, win_start, r0, tail_n, cap_nq,
                  sk = std::move(src_k), sv = std::move(src_v),
                  parent_pool_src, pool_total_el, active_pool, bg_parent_pool, bg_safe_parent_pool,
                  ptail = std::move(bg_pool_tail)]() {
@@ -1401,28 +1407,28 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                         std::unique_lock<std::mutex> blk(bg_kv_mu_);
                         bg_kv_cv_.wait(blk, [this]() { return bg_kv_go_; });
                     }
-                    auto alloc_thp = [](std::vector<fp16_t>& vec, std::size_t n) {
+                    auto alloc_thp = [](auto& vec, std::size_t n) {
                         vec.reserve(n);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-                        const std::size_t b = n * sizeof(fp16_t);
+                        const std::size_t b = n * sizeof(typename std::decay_t<decltype(vec)>::value_type);
                         if (b >= (4ULL * 1024ULL * 1024ULL) && vec.data() != nullptr) {
                             (void)::madvise(vec.data(), b, MADV_HUGEPAGE);
                         }
 #endif
                         vec.resize(n);
                     };
-                    const std::size_t layer_el = static_cast<std::size_t>(cap_active_kv) * kAttnKVWidth;
+                    const std::size_t layer_bytes = static_cast<std::size_t>(cap_active_kv) * cell_bytes;
                     std::thread tk([&]() {
-                        alloc_thp(slot_ptr->qsa_vram_k, kv_total_el);
+                        alloc_thp(slot_ptr->qsa_vram_k, kv_total_bytes);
                         for (uint32_t q = 0; q < cap_nq; ++q) {
-                            fp16_t* dst = slot_ptr->qsa_vram_k.data() + static_cast<std::size_t>(q) * layer_el;
-                            std::memcpy(dst + static_cast<std::size_t>(r0) * kAttnKVWidth,
-                                        sk[q] + static_cast<std::size_t>(win_start) * kAttnKVWidth,
-                                        static_cast<std::size_t>(tail_n) * kAttnKVWidth * sizeof(fp16_t));
+                            uint8_t* dst = slot_ptr->qsa_vram_k.data() + static_cast<std::size_t>(q) * layer_bytes;
+                            std::memcpy(dst + static_cast<std::size_t>(r0) * cell_bytes,
+                                        sk[q] + static_cast<std::size_t>(win_start) * cell_bytes,
+                                        static_cast<std::size_t>(tail_n) * cell_bytes);
                             if (r0 > 0U) {
                                 std::memcpy(dst,
-                                            sk[q] + static_cast<std::size_t>(win_start + tail_n) * kAttnKVWidth,
-                                            static_cast<std::size_t>(r0) * kAttnKVWidth * sizeof(fp16_t));
+                                            sk[q] + static_cast<std::size_t>(win_start + tail_n) * cell_bytes,
+                                            static_cast<std::size_t>(r0) * cell_bytes);
                             }
                         }
                     });
@@ -1447,16 +1453,16 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                             }
                         });
                     }
-                    alloc_thp(slot_ptr->qsa_vram_v, kv_total_el);
+                    alloc_thp(slot_ptr->qsa_vram_v, kv_total_bytes);
                     for (uint32_t q = 0; q < cap_nq; ++q) {
-                        fp16_t* dst = slot_ptr->qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_el;
-                        std::memcpy(dst + static_cast<std::size_t>(r0) * kAttnKVWidth,
-                                    sv[q] + static_cast<std::size_t>(win_start) * kAttnKVWidth,
-                                    static_cast<std::size_t>(tail_n) * kAttnKVWidth * sizeof(fp16_t));
+                        uint8_t* dst = slot_ptr->qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_bytes;
+                        std::memcpy(dst + static_cast<std::size_t>(r0) * cell_bytes,
+                                    sv[q] + static_cast<std::size_t>(win_start) * cell_bytes,
+                                    static_cast<std::size_t>(tail_n) * cell_bytes);
                         if (r0 > 0U) {
                             std::memcpy(dst,
-                                        sv[q] + static_cast<std::size_t>(win_start + tail_n) * kAttnKVWidth,
-                                        static_cast<std::size_t>(r0) * kAttnKVWidth * sizeof(fp16_t));
+                                        sv[q] + static_cast<std::size_t>(win_start + tail_n) * cell_bytes,
+                                        static_cast<std::size_t>(r0) * cell_bytes);
                         }
                     }
                     tk.join();
@@ -1572,8 +1578,9 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
     PrefixCheckpoint& c = ram_slots_[slot_idx];
     if (c.seq_len > sm->max_seq_len() || c.num_qsa_layers != sm->num_qsa_layers() ||
         c.gdn_conv_channels != sm->config().gdn_conv_channels ||
-        c.ple_conv_channels != sm->config().ple_conv_channels) {
-        return set_err(err_out, "PrefixCheckpoint incompatible with target StateManager");
+        c.ple_conv_channels != sm->config().ple_conv_channels ||
+        c.kv_precision != sm->kv_precision()) {
+        return set_err(err_out, "PrefixCheckpoint dimensions or KV precision incompatible with target StateManager");
     }
     if (compute_ram_meta_crc(c) != c.payload_crc64) {
         return set_err(err_out, "PrefixCheckpoint RAM CRC64 mismatch");
@@ -1622,13 +1629,14 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
     const bool can_reuse_ring_vram =
         live_prefix_matches && mtp_live_intact && (c.seq_len > win) && (ring_overwritten < win);
 
+    const std::size_t cell_bytes = sm->kv_cell_bytes();
     if (can_reuse_linear_vram) {
         for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
             if (old_seq_len > active_kv) {
                 const std::size_t rem_bytes =
-                    static_cast<std::size_t>(old_seq_len - active_kv) * kAttnKVWidth * sizeof(fp16_t);
-                (void)hipMemsetAsync(sm->qsa_vram_k_by_slot(q, active_kv), 0, rem_bytes, stream);
-                (void)hipMemsetAsync(sm->qsa_vram_v_by_slot(q, active_kv), 0, rem_bytes, stream);
+                    static_cast<std::size_t>(old_seq_len - active_kv) * cell_bytes;
+                (void)hipMemsetAsync(sm->qsa_vram_k_raw_by_slot(q, active_kv), 0, rem_bytes, stream);
+                (void)hipMemsetAsync(sm->qsa_vram_v_raw_by_slot(q, active_kv), 0, rem_bytes, stream);
             }
             if (old_pool > active_pool) {
                 const std::size_t rem_p_bytes =
@@ -1637,19 +1645,19 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
             }
         }
     } else if (can_reuse_ring_vram) {
-        const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
+        const std::size_t kv_layer_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
         for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
             uint32_t done_ov = 0U;
             while (done_ov < ring_overwritten) {
                 const uint32_t slot = (c.seq_len + done_ov) % win;
                 const uint32_t span = std::min<uint32_t>(ring_overwritten - done_ov, win - slot);
-                const std::size_t off_el = static_cast<std::size_t>(slot) * kAttnKVWidth;
-                const std::size_t bytes = static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
-                if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(q, slot),
-                                                     c.qsa_vram_k.data() + q * kv_elems + off_el,
+                const std::size_t off_b = static_cast<std::size_t>(slot) * cell_bytes;
+                const std::size_t bytes = static_cast<std::size_t>(span) * cell_bytes;
+                if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_raw_by_slot(q, slot),
+                                                     c.qsa_vram_k.data() + q * kv_layer_bytes + off_b,
                                                      bytes, stream) ||
-                    !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(q, slot),
-                                                     c.qsa_vram_v.data() + q * kv_elems + off_el,
+                    !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_raw_by_slot(q, slot),
+                                                     c.qsa_vram_v.data() + q * kv_layer_bytes + off_b,
                                                      bytes, stream)) {
                     return set_err(err_out, "Failed restoring wrapped ring KV slots from RAM checkpoint");
                 }
@@ -1664,24 +1672,24 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
     } else {
         if (active_kv > 0U && active_kv == win) {
             const std::size_t total_kv_bytes =
-                static_cast<std::size_t>(c.num_qsa_layers) * active_kv * kAttnKVWidth * sizeof(fp16_t);
-            if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(0, 0),
+                static_cast<std::size_t>(c.num_qsa_layers) * active_kv * cell_bytes;
+            if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_raw_by_slot(0, 0),
                                                  c.qsa_vram_k.data(),
                                                  total_kv_bytes, stream) ||
-                !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(0, 0),
+                !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_raw_by_slot(0, 0),
                                                  c.qsa_vram_v.data(),
                                                  total_kv_bytes, stream)) {
                 return set_err(err_out, "Failed bulk uploading QSA VRAM KV from RAM checkpoint");
             }
         } else if (active_kv > 0U) {
             for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-                const std::size_t kv_elems = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
-                if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_by_slot(q, 0),
-                                                     c.qsa_vram_k.data() + q * kv_elems,
-                                                     kv_elems * sizeof(fp16_t), stream) ||
-                    !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_by_slot(q, 0),
-                                                     c.qsa_vram_v.data() + q * kv_elems,
-                                                     kv_elems * sizeof(fp16_t), stream)) {
+                const std::size_t kv_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
+                if (!upload_vram_via_dma_ring_locked(sm->qsa_vram_k_raw_by_slot(q, 0),
+                                                     c.qsa_vram_k.data() + q * kv_bytes,
+                                                     kv_bytes, stream) ||
+                    !upload_vram_via_dma_ring_locked(sm->qsa_vram_v_raw_by_slot(q, 0),
+                                                     c.qsa_vram_v.data() + q * kv_bytes,
+                                                     kv_bytes, stream)) {
                     return set_err(err_out, "Failed uploading QSA VRAM KV from RAM checkpoint");
                 }
             }
@@ -1689,9 +1697,9 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
         for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
             if (old_seq_len > 0U && active_kv < win) {
                 const std::size_t rem_bytes =
-                    static_cast<std::size_t>(win - active_kv) * kAttnKVWidth * sizeof(fp16_t);
-                (void)hipMemsetAsync(sm->qsa_vram_k_by_slot(q, active_kv), 0, rem_bytes, stream);
-                (void)hipMemsetAsync(sm->qsa_vram_v_by_slot(q, active_kv), 0, rem_bytes, stream);
+                    static_cast<std::size_t>(win - active_kv) * cell_bytes;
+                (void)hipMemsetAsync(sm->qsa_vram_k_raw_by_slot(q, active_kv), 0, rem_bytes, stream);
+                (void)hipMemsetAsync(sm->qsa_vram_v_raw_by_slot(q, active_kv), 0, rem_bytes, stream);
             }
             if (active_pool > 0U) {
                 const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
@@ -1711,29 +1719,28 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
         }
     }
 
-    if (c.has_host_kv && sm->host_kv_k_by_slot(0, 0) != nullptr) {
-        const std::size_t per_layer = static_cast<std::size_t>(c.seq_len) * kAttnKVWidth;
+    if (c.has_host_kv && sm->host_kv_k_raw_by_slot(0, 0) != nullptr) {
+        const std::size_t per_layer_bytes = static_cast<std::size_t>(c.seq_len) * cell_bytes;
         for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-            std::memcpy(sm->host_kv_k_by_slot(q, 0),
-                        c.host_kv_k.data() + q * per_layer,
-                        per_layer * sizeof(fp16_t));
-            std::memcpy(sm->host_kv_v_by_slot(q, 0),
-                        c.host_kv_v.data() + q * per_layer,
-                        per_layer * sizeof(fp16_t));
+            std::memcpy(sm->host_kv_k_raw_by_slot(q, 0),
+                        c.host_kv_k.data() + q * per_layer_bytes,
+                        per_layer_bytes);
+            std::memcpy(sm->host_kv_v_raw_by_slot(q, 0),
+                        c.host_kv_v.data() + q * per_layer_bytes,
+                        per_layer_bytes);
             if (old_seq_len > c.seq_len) {
                 const std::size_t rem_b =
-                    static_cast<std::size_t>(old_seq_len - c.seq_len) * kAttnKVWidth *
-                    sizeof(fp16_t);
-                std::memset(sm->host_kv_k_by_slot(q, c.seq_len), 0, rem_b);
-                std::memset(sm->host_kv_v_by_slot(q, c.seq_len), 0, rem_b);
+                    static_cast<std::size_t>(old_seq_len - c.seq_len) * cell_bytes;
+                std::memset(sm->host_kv_k_raw_by_slot(q, c.seq_len), 0, rem_b);
+                std::memset(sm->host_kv_v_raw_by_slot(q, c.seq_len), 0, rem_b);
             }
         }
     } else if (live_host_kv_matches && old_seq_len > c.seq_len) {
         const std::size_t rem_b =
-            static_cast<std::size_t>(old_seq_len - c.seq_len) * kAttnKVWidth * sizeof(fp16_t);
+            static_cast<std::size_t>(old_seq_len - c.seq_len) * cell_bytes;
         for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-            std::memset(sm->host_kv_k_by_slot(q, c.seq_len), 0, rem_b);
-            std::memset(sm->host_kv_v_by_slot(q, c.seq_len), 0, rem_b);
+            std::memset(sm->host_kv_k_raw_by_slot(q, c.seq_len), 0, rem_b);
+            std::memset(sm->host_kv_v_raw_by_slot(q, c.seq_len), 0, rem_b);
         }
     }
 
@@ -1897,6 +1904,7 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
     hdr.gdn_conv_channels = sm.config().gdn_conv_channels;
     hdr.ple_conv_channels = sm.config().ple_conv_channels;
     hdr.mtp_pending_count = static_cast<uint32_t>(sm.mtp_refresh_queue().size());
+    hdr.kv_precision = static_cast<uint32_t>(sm.kv_precision());
     hdr.created_ns = t0;
 
     const bool has_host_kv =
@@ -1906,6 +1914,9 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
     }
     if (opt_last_h_nextn != nullptr) {
         hdr.flags |= kHydFlagHasLastHNextn;
+    }
+    if (sm.kv_precision() == KvPrecision::kInt8) {
+        hdr.flags |= kHydFlagKvInt8;
     }
 
     const Sha256Digest sha = compute_tokens_sha256(sm.token_history());
@@ -1932,11 +1943,12 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
     const std::size_t tail_total_bytes =
         static_cast<std::size_t>(hdr.num_qsa_layers) * kIndexerTailSlots * kIndexerDim *
         sizeof(fp16_t);
+    const std::size_t cell_bytes = sm.kv_cell_bytes();
     const std::size_t vram_kv_layer_bytes =
-        static_cast<std::size_t>(hdr.active_vram_kv) * kAttnKVWidth * sizeof(fp16_t);
+        static_cast<std::size_t>(hdr.active_vram_kv) * cell_bytes;
     const std::size_t vram_kv_total_bytes = hdr.num_qsa_layers * vram_kv_layer_bytes;
     const std::size_t host_kv_layer_bytes =
-        has_host_kv ? (static_cast<std::size_t>(hdr.seq_len) * kAttnKVWidth * sizeof(fp16_t)) : 0U;
+        has_host_kv ? (static_cast<std::size_t>(hdr.seq_len) * cell_bytes) : 0U;
     const std::size_t host_kv_total_bytes = hdr.num_qsa_layers * host_kv_layer_bytes;
 
     alloc_sec(kSecTokens, static_cast<std::size_t>(hdr.seq_len) * sizeof(int32_t));
@@ -2252,6 +2264,16 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
         ::close(fd);
         return set_err(err_out, "Header CRC64 mismatch in NVMe session: " + file_path);
     }
+    const uint32_t expected_kv_prec = static_cast<uint32_t>(sm->kv_precision());
+    const uint32_t file_kv_prec =
+        (hdr.kv_precision != 0U) ? hdr.kv_precision : ((hdr.flags & kHydFlagKvInt8) ? 1U : 0U);
+    if (file_kv_prec != expected_kv_prec) {
+        ::close(fd);
+        return set_err(err_out,
+                       std::string("KV precision mismatch in NVMe session (file=") +
+                           ((file_kv_prec == 1U) ? "int8" : "fp16") + ", engine=" +
+                           kv_precision_name(sm->kv_precision()) + "): " + file_path);
+    }
     if (expected_fp != 0ULL && hdr.model_fingerprint != 0ULL &&
         hdr.model_fingerprint != expected_fp) {
         ::close(fd);
@@ -2455,8 +2477,7 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
             hdr.sections[kSecHostKvK].bytes / hdr.num_qsa_layers;
         const std::size_t stale_tail_bytes =
             (old_seq_len > hdr.seq_len)
-                ? (static_cast<std::size_t>(old_seq_len - hdr.seq_len) * kAttnKVWidth *
-                   sizeof(fp16_t))
+                ? (static_cast<std::size_t>(old_seq_len - hdr.seq_len) * sm->kv_cell_bytes())
                 : 0U;
         host_jobs.reserve(hdr.num_qsa_layers * 2U);
         for (uint32_t q = 0; q < hdr.num_qsa_layers; ++q) {
@@ -2538,11 +2559,11 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
                 if (hdr.active_vram_kv < hdr.vram_kv_window) {
                     const std::size_t rem_kv =
                         static_cast<std::size_t>(hdr.vram_kv_window - hdr.active_vram_kv) *
-                        kAttnKVWidth * sizeof(fp16_t);
+                        sm->kv_cell_bytes();
                     (void)hipMemsetAsync(
-                        sm->qsa_vram_k_by_slot(q, hdr.active_vram_kv), 0, rem_kv, stream);
+                        sm->qsa_vram_k_raw_by_slot(q, hdr.active_vram_kv), 0, rem_kv, stream);
                     (void)hipMemsetAsync(
-                        sm->qsa_vram_v_by_slot(q, hdr.active_vram_kv), 0, rem_kv, stream);
+                        sm->qsa_vram_v_raw_by_slot(q, hdr.active_vram_kv), 0, rem_kv, stream);
                 }
                 if (hdr.active_pool_blocks < max_pool) {
                     const std::size_t rem_p =

@@ -1073,7 +1073,12 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
                                                     cfg_.bf16_rounding,
                                                     stream,
                                                     last_expert_counts_.data() +
-                                                        static_cast<std::size_t>(il) * kNumExperts),
+                                                        static_cast<std::size_t>(il) * kNumExperts,
+                                                    views.trunk_arena,
+                                                    il,
+                                                    views.cpu_pool,
+                                                    h_bounce,
+                                                    bounce_cap),
                            "moe_wmma_iu8_prefill_gpu", err_out) ||
             !check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_phase_end", err_out)) {
             return false;
@@ -1740,7 +1745,7 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                 (kv_m.h_k_host_kv != nullptr && kv_m.h_v_host_kv != nullptr) &&
                 (kv_m.vram_ring_capacity == 0U || (pos_start + n_tokens) > kv_m.vram_ring_capacity);
             if (need_host_mirror) {
-                if (!check_hip_err(qsa_mirror_host_kv_range_gpu(kv_m, pos_start, n_tokens, stream, cold_kv_ctx_.dma_ev),
+                if (!check_hip_err(qsa_mirror_host_kv_range_gpu(kv_m, pos_start, n_tokens, stream, cold_kv_ctx_.dma_ev, cold_kv_ctx_.cpu_pool),
                                    "qsa_mirror_host_kv_range_gpu", err_out)) {
                     return false;
                 }
@@ -1749,6 +1754,8 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
 
         // 3f. Full-Macro MoE (presort all 256 experts ONCE per layer -> ~2 us tile emit per batch!)
         if (!check_hip_err(run_phase_begin(4, stream), "moe_macro_begin", err_out) ||
+            !check_hip_err(moe_f32_to_i32_inplace_gpu(scratch_.d_ffn_out_macro, n_tokens, stream),
+                           "moe_f32_to_i32(macro)", err_out) ||
             !check_hip_err(moe_presort_layer_gpu(scratch_.d_topk_ids_macro, scratch_.d_topk_w_macro,
                                                  n_tokens, scratch_.macro_moe_ws, stream),
                            "moe_presort_layer", err_out)) {
@@ -1800,7 +1807,9 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             }
         }
 
-        if (!check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_macro_end", err_out)) {
+        if (!check_hip_err(moe_i32_to_f32_inplace_gpu(scratch_.d_ffn_out_macro, n_tokens, stream),
+                           "moe_i32_to_f32(macro)", err_out) ||
+            !check_hip_err(run_phase_end(4, stream, &tm.moe_ms), "moe_macro_end", err_out)) {
             return false;
         }
 

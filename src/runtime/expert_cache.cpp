@@ -1128,7 +1128,8 @@ void ExpertCache::export_session_counts(std::vector<uint32_t>* out) const {
 uint32_t ExpertCache::adapt_from_counts(const uint32_t* counts_40x256,
                                         const PackLoader* pack,
                                         const TrunkExpertArena* arena,
-                                        uint32_t max_swaps) noexcept {
+                                        uint32_t max_swaps,
+                                        uint32_t min_delta) noexcept {
     if (!is_initialized() || counts_40x256 == nullptr ||
         (active_count_ == 0U && free_active_slots_.empty())) {
         return 0U;
@@ -1242,7 +1243,7 @@ uint32_t ExpertCache::adapt_from_counts(const uint32_t* counts_40x256,
             }
             if (vi >= vics.size()) break;
             const Cand& vic = vics[vi];
-            if (cold.freq <= vic.freq + 64U) break;
+            if (cold.freq <= vic.freq + min_delta) break;
             const int16_t slot = h_expert_to_slot_[vic.l][vic.e];
             if (slot < 0) { ++vi; continue; }
             ops.push_back(SwapOp{cold.l, cold.e, vic.l, vic.e, slot});

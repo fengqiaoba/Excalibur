@@ -19,6 +19,9 @@
 
 namespace xcal {
 
+class TrunkExpertArena;
+class CpuThreadPool;
+
 // ============================================================================
 // 1. Dense BF16 Prefill GEMM: Wave32 _bf16_w32 WMMA vs ROCm 10.2 hipBLASLt HPA
 //    (docs/05-KERNELS-GPU-AND-CPU.md §3.1 & docs/08-ROADMAP-AND-TASKS.md M6.1)
@@ -431,6 +434,14 @@ hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
                                             uint32_t max_active_experts = kNumExperts,
                                             bool accumulate_only = false) noexcept;
 
+hipError_t moe_f32_to_i32_inplace_gpu(float* d_buf_f32,
+                                      uint32_t n_tokens,
+                                      hipStream_t stream = nullptr) noexcept;
+
+hipError_t moe_i32_to_f32_inplace_gpu(float* d_buf_f32,
+                                      uint32_t n_tokens,
+                                      hipStream_t stream = nullptr) noexcept;
+
 hipError_t moe_i64_finalize_gpu(const int64_t* d_acc_i64,
                                 uint32_t n_tokens,
                                 float* d_out_f32,
@@ -456,7 +467,12 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     Q8ScaleMode q8_scale_mode = Q8ScaleMode::kRoundScaleFp16,
                                     Bf16OutRounding bf16_rounding = Bf16OutRounding::kMatchLlamaBf16Hpa,
                                     hipStream_t stream_compute = nullptr,
-                                    uint32_t* h_expert_counts_out_256 = nullptr) noexcept;
+                                    uint32_t* h_expert_counts_out_256 = nullptr,
+                                    const TrunkExpertArena* cpu_trunk_arena = nullptr,
+                                    uint32_t layer_idx = 0U,
+                                    CpuThreadPool* cpu_pool = nullptr,
+                                    uint8_t* pinned_bounce_4m = nullptr,
+                                    std::size_t pinned_bounce_bytes = 0ULL) noexcept;
 
 // Fast WMMA Prefill Hyper-Connections (M > 8 -> replaces decode GEMV hc_mix_fused_gpu for 14x speedup!).
 // `d_gate_scratch` must hold at least `n_tokens * 8192` floats (32 MiB @ 1024; borrows dead overlay slab!).

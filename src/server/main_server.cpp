@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
     cfg.prefix_cache.auto_discover_nvme_on_init = cfg.hydrate_on_start;
     cfg.prefix_cache.external_dma_ring_host = engine.shared_dma_ring_host_base();
     cfg.prefix_cache.external_dma_ring_bytes = engine.shared_dma_ring_bytes();
+    cfg.prefix_cache.dma_cpu_pool = &engine.cpu_pool();
     if (!prefix_cache.init(cfg.prefix_cache, &err)) {
         std::fprintf(stderr, "FATAL: PrefixCache::init failed: %s\n", err.c_str());
         mtp_drafter.release();

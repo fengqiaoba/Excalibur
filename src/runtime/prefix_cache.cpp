@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "xcal/pack_format.hpp"
+#include "xcal/cpu_pool.hpp"
 #include "xcal/telemetry.hpp"
 
 namespace xcal {
@@ -25,6 +26,27 @@ namespace {
 inline constexpr std::size_t kGdnMatrixElemsPerLayer =
     static_cast<std::size_t>(kGdnHeadsV) * kGdnStateDim * kGdnStateDim;  // 524,288 floats = 2 MiB
 inline constexpr std::size_t kHydrationPageAlign = 4096;
+
+// The shared two-slot DMA ring remains bounded. Use the engine's idle P/E
+// workers for large copies to feed SDMA at the available DRAM bandwidth.
+inline constexpr std::size_t kDmaCopyTileBytes = 128ULL * 1024ULL;
+void copy_dma_bounce(void* dst, const void* src, std::size_t bytes, CpuThreadPool* pool) noexcept {
+    if (pool == nullptr || !pool->is_running() || bytes < (1ULL << 20)) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    struct CopyJob {
+        uint8_t* dst;
+        const uint8_t* src;
+        std::size_t bytes;
+    } job{static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes};
+    auto copy_tile = [](uint32_t tile, uint32_t, bool, void* ctx) {
+        const auto& j = *static_cast<CopyJob*>(ctx);
+        const std::size_t off = static_cast<std::size_t>(tile) * kDmaCopyTileBytes;
+        std::memcpy(j.dst + off, j.src + off, std::min(kDmaCopyTileBytes, j.bytes - off));
+    };
+    pool->run_tiles(copy_tile, &job, static_cast<uint32_t>((bytes + kDmaCopyTileBytes - 1U) / kDmaCopyTileBytes));
+}
 inline constexpr std::size_t kIoStripBytes = 4ULL * 1024 * 1024;  // 4 MiB L3-friendly I/O strip
 
 inline constexpr uint32_t kHydFlagHasHostKv = 1U << 0;
@@ -735,7 +757,7 @@ bool PrefixCache::upload_vram_via_dma_ring_locked(void* d_dst,
         if (hipEventSynchronize(dma_events_[slot]) != hipSuccess) {
             return false;
         }
-        std::memcpy(dma_host_slots_[slot], src + off, chunk);
+        copy_dma_bounce(dma_host_slots_[slot], src + off, chunk, cfg_.dma_cpu_pool);
         if (hipMemcpyAsync(dst + off,
                            dma_host_slots_[slot],
                            chunk,
@@ -788,7 +810,7 @@ bool PrefixCache::download_vram_via_dma_ring_locked(void* h_dst,
             if (hipEventSynchronize(dma_events_[prev_slot]) != hipSuccess) {
                 return false;
             }
-            std::memcpy(dst + prev_off, dma_host_slots_[prev_slot], prev_chunk);
+            copy_dma_bounce(dst + prev_off, dma_host_slots_[prev_slot], prev_chunk, cfg_.dma_cpu_pool);
         }
         prev_off = off;
         prev_chunk = chunk;
@@ -801,15 +823,28 @@ bool PrefixCache::download_vram_via_dma_ring_locked(void* h_dst,
         if (hipEventSynchronize(dma_events_[last_slot]) != hipSuccess) {
             return false;
         }
-        std::memcpy(dst + prev_off, dma_host_slots_[last_slot], prev_chunk);
+        copy_dma_bounce(dst + prev_off, dma_host_slots_[last_slot], prev_chunk, cfg_.dma_cpu_pool);
     }
     return true;
 }
 
 void PrefixCache::wait_bg_kv_locked() const noexcept {
     if (bg_kv_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> blk(bg_kv_mu_);
+            bg_kv_go_ = true;
+        }
+        bg_kv_cv_.notify_all();
         bg_kv_thread_.join();
     }
+}
+
+void PrefixCache::release_deferred_bg_copy() noexcept {
+    {
+        std::lock_guard<std::mutex> blk(bg_kv_mu_);
+        bg_kv_go_ = true;
+    }
+    bg_kv_cv_.notify_all();
 }
 
 void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes) {
@@ -990,7 +1025,9 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                                      std::string* nvme_path_out,
                                      std::string* err_out,
                                      const float* opt_last_h_nextn,
-                                     const uint32_t* opt_expert_counts) {
+                                     const uint32_t* opt_expert_counts,
+                                     bool fresh_host_kv_synced,
+                                     bool pause_bg_until_release) {
     if (!sm.is_initialized() || sm.seq_len() == 0 ||
         sm.token_history().size() != sm.seq_len()) {
         return set_err(err_out, "StateManager uninitialized or empty seq_len for checkpoint");
@@ -1036,8 +1073,10 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         persist_to_nvme ||
         (!cfg_.nvme_hydration_dir.empty() && cfg_.auto_persist_long_checkpoints &&
          c.seq_len >= cfg_.auto_persist_min_tokens);
-    bool defer_ram_kv = (!want_nvme_early && active_kv > 0U && active_kv == c.vram_kv_window &&
-                         c.seq_len > c.vram_kv_window && !cfg_.store_host_kv_in_ram &&
+    bool defer_ram_kv = (!want_nvme_early && active_kv > 0U &&
+                         ((fresh_host_kv_synced && active_kv <= c.vram_kv_window) ||
+                          (active_kv == c.vram_kv_window && c.seq_len > c.vram_kv_window)) &&
+                         !cfg_.store_host_kv_in_ram &&
                          read_only_host_kv_k(sm, 0, 0) != nullptr &&
                          read_only_host_kv_v(sm, 0, 0) != nullptr);
     if (defer_ram_kv) {
@@ -1047,6 +1086,52 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                 (q >= kNumBackboneQsaLayers && c.mtp_kv_len != c.seq_len)) {
                 defer_ram_kv = false;
                 break;
+            }
+        }
+    }
+
+    // Check if we can also defer large parent qsa_idx_pool copy onto bg_kv_thread_.
+    bool defer_ram_pool = false;
+    uint32_t bg_parent_seq_len = 0U;
+    uint32_t bg_parent_pool = 0U;
+    uint32_t bg_safe_parent_pool = 0U;
+    Sha256Digest bg_parent_sha{};
+    std::vector<fp16_t> bg_pool_tail;
+    if (defer_ram_kv && active_pool > 0U && pool_total_el >= (4ULL * 1024ULL * 1024ULL)) {
+        std::lock_guard<std::mutex> lk(mu_);
+        wait_bg_kv_locked();
+        const std::size_t est_other_bytes =
+            (kNumGdnLayers * kGdnMatrixElemsPerLayer) * sizeof(float) +
+            2ULL * kv_total_el * sizeof(fp16_t) +
+            pool_total_el * sizeof(fp16_t) + (16ULL << 20);
+        if (cfg_.max_ram_slots >= 2U) {
+            PrefixCheckpoint* best_parent = nullptr;
+            for (auto& s_slot : ram_slots_) {
+                if (s_slot.num_qsa_layers != c.num_qsa_layers ||
+                    s_slot.seq_len == 0U || s_slot.seq_len >= c.seq_len ||
+                    s_slot.qsa_idx_pool.empty()) {
+                    continue;
+                }
+                const uint32_t sp = static_cast<uint32_t>(
+                    s_slot.qsa_idx_pool.size() / (static_cast<std::size_t>(c.num_qsa_layers) * kIndexerDim));
+                const uint32_t safe_sp = std::min<uint32_t>(sp, s_slot.seq_len / kIndexerPoolStride);
+                if (safe_sp > bg_safe_parent_pool && safe_sp <= active_pool &&
+                    std::memcmp(s_slot.tokens.data(), c.tokens.data(),
+                                s_slot.seq_len * sizeof(int32_t)) == 0) {
+                    best_parent = &s_slot;
+                    bg_parent_seq_len = s_slot.seq_len;
+                    bg_parent_pool = sp;
+                    bg_safe_parent_pool = safe_sp;
+                    bg_parent_sha = s_slot.prefix_sha256;
+                }
+            }
+            if (best_parent != nullptr && bg_safe_parent_pool > 0U &&
+                (active_pool - bg_safe_parent_pool) <= 2048U &&
+                (cfg_.max_ram_bytes == 0U ||
+                 best_parent->memory_bytes() + est_other_bytes <= cfg_.max_ram_bytes)) {
+                // Pin parent as MRU so LRU eviction during insert_checkpoint never evicts it!
+                best_parent->lru_tick = ++tick_counter_;
+                defer_ram_pool = true;
             }
         }
     }
@@ -1062,10 +1147,12 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
             resize_thp(c.qsa_vram_v, kv_total_el);
         }
     }
-    if (pool_total_el >= (2ULL * 1024ULL * 1024ULL)) {
-        th_p = std::thread([&]() { resize_thp(c.qsa_idx_pool, pool_total_el); });
-    } else {
-        resize_thp(c.qsa_idx_pool, pool_total_el);
+    if (!defer_ram_pool) {
+        if (pool_total_el >= (2ULL * 1024ULL * 1024ULL)) {
+            th_p = std::thread([&]() { resize_thp(c.qsa_idx_pool, pool_total_el); });
+        } else {
+            resize_thp(c.qsa_idx_pool, pool_total_el);
+        }
     }
 
     resize_thp(c.gdn_s, kNumGdnLayers * kGdnMatrixElemsPerLayer);
@@ -1092,8 +1179,10 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         if (!gdn_ok) {
             return set_err(err_out, "DMA ring export failed for GDN/PLE/tail state");
         }
-        bool can_ram_kv = (active_kv > 0U && active_kv == c.vram_kv_window &&
-                           c.seq_len > c.vram_kv_window &&
+        // Fresh sessions explicitly mirror all active KV before capture.
+        // Reuse that exact FP16 host image instead of a second PCIe download.
+        bool can_ram_kv = (active_kv > 0U &&
+                           (fresh_host_kv_synced || c.seq_len > c.vram_kv_window) &&
                            read_only_host_kv_k(sm, 0, 0) != nullptr &&
                            read_only_host_kv_v(sm, 0, 0) != nullptr);
         if (defer_ram_kv) {
@@ -1112,10 +1201,10 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
             // Populated asynchronously from immutable host_kv during Decode!
         } else if (can_ram_kv) {
             const uint32_t W = c.vram_kv_window;
-            const uint32_t win_start = c.seq_len - W;
+            const uint32_t win_start = c.seq_len - active_kv;
             const uint32_t r0 = win_start % W;
-            const uint32_t tail_n = W - r0;
-            const std::size_t layer_el = static_cast<std::size_t>(W) * kAttnKVWidth;
+            const uint32_t tail_n = active_kv - r0;
+            const std::size_t layer_el = static_cast<std::size_t>(active_kv) * kAttnKVWidth;
             auto copy_plane = [&](bool is_k, uint32_t q_beg, uint32_t q_end) {
                 fp16_t* dst_all = is_k ? c.qsa_vram_k.data() : c.qsa_vram_v.data();
                 for (uint32_t q = q_beg; q < q_end; ++q) {
@@ -1159,13 +1248,67 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                 }
             }
         }
-        if (active_pool > 0U) {
+        if (active_pool > 0U && defer_ram_pool) {
+            const uint32_t rem_blks = active_pool - bg_safe_parent_pool;
+            if (rem_blks > 0U) {
+                const std::size_t rem_elems = static_cast<std::size_t>(rem_blks) * kIndexerDim;
+                bg_pool_tail.resize(static_cast<std::size_t>(c.num_qsa_layers) * rem_elems);
+                for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+                    if (!download_vram_via_dma_ring_locked(
+                            bg_pool_tail.data() + static_cast<std::size_t>(q) * rem_elems,
+                            sm.qsa_indexer_pool_by_slot(q, bg_safe_parent_pool),
+                            rem_elems * sizeof(fp16_t), stream)) {
+                        return set_err(err_out, "DMA ring export failed for deferred QSA pooled indexer tail");
+                    }
+                }
+            }
+        } else if (active_pool > 0U) {
+            wait_bg_kv_locked();
+            const PrefixCheckpoint* parent_p = nullptr;
+            uint32_t parent_pool = 0U;
+            uint32_t safe_parent_pool = 0U;
+            for (const auto& s_slot : ram_slots_) {
+                if (s_slot.num_qsa_layers != c.num_qsa_layers ||
+                    s_slot.seq_len == 0U || s_slot.seq_len > c.seq_len ||
+                    s_slot.qsa_idx_pool.empty()) {
+                    continue;
+                }
+                const uint32_t sp = static_cast<uint32_t>(
+                    s_slot.qsa_idx_pool.size() / (static_cast<std::size_t>(c.num_qsa_layers) * kIndexerDim));
+                const uint32_t safe_sp = std::min<uint32_t>(sp, s_slot.seq_len / kIndexerPoolStride);
+                if (safe_sp > safe_parent_pool && safe_sp <= active_pool &&
+                    std::memcmp(s_slot.tokens.data(), c.tokens.data(),
+                                s_slot.seq_len * sizeof(int32_t)) == 0) {
+                    parent_p = &s_slot;
+                    parent_pool = sp;
+                    safe_parent_pool = safe_sp;
+                }
+            }
             for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
                 const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
-                if (!download_vram_via_dma_ring_locked(c.qsa_idx_pool.data() + q * p_elems,
-                                                       sm.qsa_indexer_pool_by_slot(q, 0),
-                                                       p_elems * sizeof(fp16_t), stream)) {
-                    return set_err(err_out, "DMA ring export failed for QSA pooled indexer");
+                fp16_t* dst_q = c.qsa_idx_pool.data() + q * p_elems;
+                if (parent_p != nullptr && safe_parent_pool > 0U) {
+                    const std::size_t pp_elems = static_cast<std::size_t>(parent_pool) * kIndexerDim;
+                    const std::size_t copy_bytes =
+                        static_cast<std::size_t>(safe_parent_pool) * kIndexerDim * sizeof(fp16_t);
+                    copy_dma_bounce(dst_q, parent_p->qsa_idx_pool.data() + q * pp_elems,
+                                    copy_bytes, cfg_.dma_cpu_pool);
+                    if (active_pool > safe_parent_pool) {
+                        const std::size_t rem_elems =
+                            static_cast<std::size_t>(active_pool - safe_parent_pool) * kIndexerDim;
+                        if (!download_vram_via_dma_ring_locked(
+                                dst_q + static_cast<std::size_t>(safe_parent_pool) * kIndexerDim,
+                                sm.qsa_indexer_pool_by_slot(q, safe_parent_pool),
+                                rem_elems * sizeof(fp16_t), stream)) {
+                            return set_err(err_out, "DMA ring export failed for QSA pooled indexer tail");
+                        }
+                    }
+                } else {
+                    if (!download_vram_via_dma_ring_locked(dst_q,
+                                                           sm.qsa_indexer_pool_by_slot(q, 0),
+                                                           p_elems * sizeof(fp16_t), stream)) {
+                        return set_err(err_out, "DMA ring export failed for QSA pooled indexer");
+                    }
                 }
             }
         }
@@ -1207,6 +1350,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
 
     const uint32_t cap_seq_len = c.seq_len;
     const uint32_t cap_W = c.vram_kv_window;
+    const uint32_t cap_active_kv = active_kv;
     const uint32_t cap_nq = c.num_qsa_layers;
     if (!insert_checkpoint(std::move(c), err_out)) {
         return false;
@@ -1215,6 +1359,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         std::lock_guard<std::mutex> lk(mu_);
         wait_bg_kv_locked();
         const std::size_t extra_kv_bytes = 2ULL * kv_total_el * sizeof(fp16_t);
+        const std::size_t extra_pool_bytes = defer_ram_pool ? (pool_total_el * sizeof(fp16_t)) : 0ULL;
         PrefixCheckpoint* slot_ptr = nullptr;
         for (auto it = ram_slots_.rbegin(); it != ram_slots_.rend(); ++it) {
             if (it->seq_len == cap_seq_len && it->qsa_vram_k.empty()) {
@@ -1222,19 +1367,40 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                 break;
             }
         }
+        const fp16_t* parent_pool_src = nullptr;
+        if (slot_ptr != nullptr && defer_ram_pool) {
+            for (const auto& s_slot : ram_slots_) {
+                if (s_slot.seq_len == bg_parent_seq_len &&
+                    s_slot.prefix_sha256 == bg_parent_sha &&
+                    !s_slot.qsa_idx_pool.empty()) {
+                    parent_pool_src = s_slot.qsa_idx_pool.data();
+                    break;
+                }
+            }
+        }
         if (slot_ptr != nullptr) {
-            ram_used_bytes_ += extra_kv_bytes;
-            const uint32_t win_start = cap_seq_len - cap_W;
+            ram_used_bytes_ += extra_kv_bytes + (parent_pool_src != nullptr ? extra_pool_bytes : 0ULL);
+            const uint32_t win_start = cap_seq_len - cap_active_kv;
             const uint32_t r0 = win_start % cap_W;
-            const uint32_t tail_n = cap_W - r0;
+            const uint32_t tail_n = cap_active_kv - r0;
             std::vector<const fp16_t*> src_k(cap_nq), src_v(cap_nq);
             for (uint32_t q = 0; q < cap_nq; ++q) {
                 src_k[q] = read_only_host_kv_k(sm, q, 0);
                 src_v[q] = read_only_host_kv_v(sm, q, 0);
             }
+            {
+                std::lock_guard<std::mutex> blk(bg_kv_mu_);
+                bg_kv_go_ = !pause_bg_until_release;
+            }
             bg_kv_thread_ = std::thread(
-                [slot_ptr, kv_total_el, cap_W, win_start, r0, tail_n, cap_nq,
-                 sk = std::move(src_k), sv = std::move(src_v)]() {
+                [this, slot_ptr, kv_total_el, cap_active_kv, win_start, r0, tail_n, cap_nq,
+                 sk = std::move(src_k), sv = std::move(src_v),
+                 parent_pool_src, pool_total_el, active_pool, bg_parent_pool, bg_safe_parent_pool,
+                 ptail = std::move(bg_pool_tail)]() {
+                    {
+                        std::unique_lock<std::mutex> blk(bg_kv_mu_);
+                        bg_kv_cv_.wait(blk, [this]() { return bg_kv_go_; });
+                    }
                     auto alloc_thp = [](std::vector<fp16_t>& vec, std::size_t n) {
                         vec.reserve(n);
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
@@ -1245,7 +1411,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
 #endif
                         vec.resize(n);
                     };
-                    const std::size_t layer_el = static_cast<std::size_t>(cap_W) * kAttnKVWidth;
+                    const std::size_t layer_el = static_cast<std::size_t>(cap_active_kv) * kAttnKVWidth;
                     std::thread tk([&]() {
                         alloc_thp(slot_ptr->qsa_vram_k, kv_total_el);
                         for (uint32_t q = 0; q < cap_nq; ++q) {
@@ -1260,6 +1426,27 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                             }
                         }
                     });
+                    std::thread tp;
+                    if (parent_pool_src != nullptr && pool_total_el > 0U) {
+                        tp = std::thread([&]() {
+                            alloc_thp(slot_ptr->qsa_idx_pool, pool_total_el);
+                            const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
+                            const std::size_t pp_elems = static_cast<std::size_t>(bg_parent_pool) * kIndexerDim;
+                            const std::size_t copy_bytes =
+                                static_cast<std::size_t>(bg_safe_parent_pool) * kIndexerDim * sizeof(fp16_t);
+                            const uint32_t rem_blks = active_pool - bg_safe_parent_pool;
+                            const std::size_t rem_elems = static_cast<std::size_t>(rem_blks) * kIndexerDim;
+                            for (uint32_t q = 0; q < cap_nq; ++q) {
+                                fp16_t* dst_q = slot_ptr->qsa_idx_pool.data() + static_cast<std::size_t>(q) * p_elems;
+                                std::memcpy(dst_q, parent_pool_src + static_cast<std::size_t>(q) * pp_elems, copy_bytes);
+                                if (rem_blks > 0U) {
+                                    std::memcpy(dst_q + static_cast<std::size_t>(bg_safe_parent_pool) * kIndexerDim,
+                                                ptail.data() + static_cast<std::size_t>(q) * rem_elems,
+                                                rem_elems * sizeof(fp16_t));
+                                }
+                            }
+                        });
+                    }
                     alloc_thp(slot_ptr->qsa_vram_v, kv_total_el);
                     for (uint32_t q = 0; q < cap_nq; ++q) {
                         fp16_t* dst = slot_ptr->qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_el;
@@ -1273,6 +1460,7 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
                         }
                     }
                     tk.join();
+                    if (tp.joinable()) tp.join();
                 });
         }
     }

@@ -2093,6 +2093,7 @@ hipError_t MtpDrafter::run_mtp_ffn_sublayer(const float* d_res_hc_mid,
         qsa_ws_.d_cur_mixed, n_tokens, qsa_ws_.d_moe_logits, nullptr, 0, stream));
 
     if (lfu_dma_pending_ && ev_lfu_sdma_ != nullptr) {
+        XCAL_HIP_RETURN_IF_ERR(hipStreamWaitEvent(stream, ev_lfu_sdma_, 0));
         XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(ev_lfu_sdma_));
         lfu_dma_pending_ = false;
     }
@@ -2757,7 +2758,7 @@ void MtpDrafter::adapt_gpu_hot_from_counts(const uint32_t* counts_256) noexcept 
     std::array<uint32_t, kNumExperts> order{};
     for (uint32_t e = 0; e < kNumExperts; ++e) order[e] = e;
     std::partial_sort(order.begin(), order.begin() + active_gpu_slots_, order.end(),
-                      [&](uint32_t a, uint32_t b) { return counts_256[a] > counts_256[b]; });
+                      [&](uint32_t a, uint32_t b) { return (counts_256[a] != counts_256[b]) ? (counts_256[a] > counts_256[b]) : (a < b); });
     std::array<bool, kNumExperts> want{};
     for (uint32_t i = 0; i < active_gpu_slots_; ++i) {
         if (counts_256[order[i]] > 0U) want[order[i]] = true;

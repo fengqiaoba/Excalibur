@@ -167,7 +167,7 @@ private:
     bool emit_token(const StreamEmitSink& sink, int32_t tok, bool* stopped_by_sink) noexcept;
     bool copy_logits_d2h(const float* d_logits, std::vector<float>* h_buf, std::string* err_out) const;
     bool copy_h_nextn_d2h(const float* d_h_nextn, std::vector<float>* h_buf, std::string* err_out) const;
-    void maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, bool force_persist);
+    void maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, bool force_persist, bool pause_bg_until_release = false);
 
     Engine* engine_ = nullptr;
     MtpDrafter* mtp_drafter_ = nullptr;

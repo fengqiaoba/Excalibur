@@ -2674,6 +2674,15 @@ hipError_t stage_qsa_cold_kv_host_fast(uint32_t n_tokens,
                     d_slab_k, bk, plane_bytes, hipMemcpyHostToDevice, stream));
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_v, bv, plane_bytes, hipMemcpyHostToDevice, stream));
+            } else if (bounce != nullptr && bounce_blks >= n_blks) {
+                // Full 27.6 GB/s pinned H2D per plane (2x faster than pageable staging!)
+                run_gather(bounce, nullptr);
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_slab_k, bounce, plane_bytes, hipMemcpyHostToDevice, stream));
+                XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+                run_gather(nullptr, bounce);
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_slab_v, bounce, plane_bytes, hipMemcpyHostToDevice, stream));
             } else if (h_stage_scratch != nullptr) {
                 if (h_stage_scratch->size() < 2U * plane_bytes) {
                     h_stage_scratch->resize(2U * plane_bytes);
@@ -5246,7 +5255,17 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
         const auto& pfc = impl_->prefill_pipeline_.config();
         const uint32_t total_ec = impl_->expert_cache_.total_slots();
         const uint32_t eff_span = (span_len > 0U) ? span_len : pfc.max_macro_tokens;
-        uint32_t eff_macro = pfc.max_chunk_tokens;
+        const bool use_cpu_cold_small =
+            (eff_span <= 256U) && impl_->trunk_arena_.is_loaded() && impl_->cpu_pool_.is_running();
+        const uint32_t eff_chunk = use_cpu_cold_small
+            ? ((eff_span <= 64U) ? 64U : std::min<uint32_t>(pfc.max_chunk_tokens, 256U))
+            : pfc.max_chunk_tokens;
+        const uint32_t eff_ctx = use_cpu_cold_small
+            ? std::min<uint32_t>(
+                  pfc.max_ctx,
+                  std::max<uint32_t>(4096U, ((impl_->state_mgr_.seq_len() + eff_span + 319U) & ~255U)))
+            : pfc.max_ctx;
+        uint32_t eff_macro = eff_chunk;
         if (eff_span > pfc.max_chunk_tokens) {
             if (eff_span <= 4096U) eff_macro = 4096U;
             else if (eff_span <= 12288U) eff_macro = 12288U;
@@ -5254,26 +5273,31 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
             else eff_macro = pfc.max_macro_tokens;
             eff_macro = std::min<uint32_t>(eff_macro, pfc.max_macro_tokens);
         }
-        const uint32_t epv = (eff_span <= 256U) ? 12U : ((eff_span <= pfc.max_chunk_tokens) ? 24U : pfc.streamer_experts_per_vbuf);
+        const uint32_t epv = (eff_span <= 64U) ? 12U :
+            ((eff_span <= pfc.max_chunk_tokens) ? 24U :
+             ((eff_span > 4096U && eff_span <= 12288U) ? 48U : pfc.streamer_experts_per_vbuf));
         const uint32_t n_vbufs = impl_->prefill_pipeline_.moe_streamer().num_vram_bufs();
-        const uint32_t need_st = n_vbufs * epv;
+        const uint32_t need_st = use_cpu_cold_small ? 0U : (n_vbufs * epv);
         const std::size_t sc_need_b =
-            PrefillScratchLayout::required_vram_bytes(pfc.max_chunk_tokens, pfc.max_ctx, eff_macro);
+            PrefillScratchLayout::required_vram_bytes(eff_chunk, eff_ctx, eff_macro);
         const uint32_t need_sc = static_cast<uint32_t>(
             (sc_need_b + kTrunkExpertStrideBytes - 1ULL) / kTrunkExpertStrideBytes);
         uint32_t cursor = total_ec;
         if (cursor > need_st + need_sc + 64U) {
-            cursor -= need_st;
-            auto* st_base = static_cast<uint8_t*>(
-                impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
-            (void)impl_->prefill_pipeline_.bind_external_streamer_vram(
-                st_base, static_cast<std::size_t>(need_st) * kTrunkExpertStrideBytes, epv);
+            if (need_st > 0U) {
+                cursor -= need_st;
+                auto* st_base = static_cast<uint8_t*>(
+                    impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
+                (void)impl_->prefill_pipeline_.bind_external_streamer_vram(
+                    st_base, static_cast<std::size_t>(need_st) * kTrunkExpertStrideBytes, epv);
+            }
 
             cursor -= need_sc;
             auto* sc_base = static_cast<uint8_t*>(
                 impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
             (void)impl_->prefill_pipeline_.bind_external_scratch_vram(
-                sc_base, static_cast<std::size_t>(need_sc) * kTrunkExpertStrideBytes, eff_macro);
+                sc_base, static_cast<std::size_t>(need_sc) * kTrunkExpertStrideBytes,
+                eff_macro, eff_chunk, eff_ctx);
 
             if (need_cold_kv && impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr && cursor > 512U) {
                 const uint32_t want_cold = (eff_span <= 256U) ? 16U : ((eff_span <= pfc.max_chunk_tokens) ? 24U : 168U);
@@ -5312,11 +5336,9 @@ void Engine::end_prefill_session(bool adapt_experts) noexcept {
     impl_->in_prefill_session_ = false;
     if (adapt_experts && impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
         impl_->prefill_session_has_counts_) {
+        const auto* ta = impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr;
         (void)impl_->expert_cache_.adapt_from_counts(
-            impl_->prefill_session_expert_counts_.data(),
-            &impl_->pack_,
-            impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
-            64U);
+            impl_->prefill_session_expert_counts_.data(), &impl_->pack_, ta, 64U);
     } else if (impl_->active_evict_start_slot_ != 0xffffffffU) {
         (void)impl_->expert_cache_.refill_evicted_tail_slots(
             &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
@@ -5421,7 +5443,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
             const uint32_t from_p = impl_->host_kv_synced_len_;
             const uint32_t span_p = pos_start - from_p;
             for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
-                if (qsa_mirror_host_kv_range_gpu(impl_->prefill_views_.qsa_kv[q], from_p, span_p, stream) != hipSuccess) {
+                if (qsa_mirror_host_kv_range_gpu(impl_->prefill_views_.qsa_kv[q], from_p, span_p, stream, nullptr, &impl_->cpu_pool_) != hipSuccess) {
                     return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
                 }
             }
@@ -6043,13 +6065,15 @@ void Engine::export_expert_ema(std::vector<uint32_t>* out) const {
 }
 
 uint32_t Engine::adapt_experts_from_counts(const uint32_t* counts_40x256,
-                                           uint32_t max_swaps) noexcept {
+                                           uint32_t max_swaps,
+                                           uint32_t min_delta) noexcept {
     if (impl_ == nullptr || counts_40x256 == nullptr) return 0U;
     return impl_->expert_cache_.adapt_from_counts(
         counts_40x256, &impl_->pack_,
         impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
-        max_swaps);
+        max_swaps, min_delta);
 }
+
 TrunkExpertArena& Engine::trunk_arena() noexcept { return impl_->trunk_arena_; }
 const TrunkExpertArena& Engine::trunk_arena() const noexcept { return impl_->trunk_arena_; }
 CpuThreadPool& Engine::cpu_pool() noexcept { return impl_->cpu_pool_; }
@@ -6267,38 +6291,35 @@ bool Engine::sync_state_to_state_manager() noexcept {
         const uint32_t win = impl_->state_mgr_.vram_kv_window();
         const uint32_t min_vram_pos = (seq_len > win) ? (seq_len - win) : 0U;
         const uint32_t from_pos = std::max(impl_->host_kv_synced_len_, min_vram_pos);
-        uint8_t* bounce = static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
-        auto sync_plane = [&](void* h_dst, const void* d_src, std::size_t total_b) -> bool {
-            if (bounce == nullptr) {
-                return hipMemcpy(h_dst, d_src, total_b, hipMemcpyDeviceToHost) == hipSuccess;
-            }
-            std::size_t off = 0U;
-            while (off < total_b) {
-                const std::size_t step = std::min<std::size_t>(kTrunkExpertStrideBytes, total_b - off);
-                if (hipMemcpyAsync(bounce, static_cast<const uint8_t*>(d_src) + off, step,
-                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                    hipStreamSynchronize(stream) != hipSuccess) {
-                    return false;
+        // Use the same two-slot pinned DMA ring as QSA prefill. Pipeline
+        // each D2H transfer with the CPU copy into non-pinned host KV.
+        struct MirrorEvents {
+            hipEvent_t events[2]{};
+            ~MirrorEvents() {
+                for (hipEvent_t event : events) {
+                    if (event != nullptr) (void)hipEventDestroy(event);
                 }
-                std::memcpy(static_cast<uint8_t*>(h_dst) + off, bounce, step);
-                off += step;
             }
-            return true;
-        };
+        } dma;
+        for (auto& event : dma.events) {
+            if (hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess) {
+                return false;
+            }
+        }
         for (uint32_t q = 0; q < num_qsa; ++q) {
-            uint32_t pos = from_pos;
-            while (pos < seq_len) {
-                const uint32_t slot = pos % win;
-                const uint32_t span = std::min<uint32_t>(seq_len - pos, win - slot);
-                const std::size_t span_b =
-                    static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
-                if (!sync_plane(impl_->state_mgr_.host_kv_k_by_slot(q, pos),
-                                impl_->state_mgr_.qsa_vram_k_by_slot(q, slot), span_b) ||
-                    !sync_plane(impl_->state_mgr_.host_kv_v_by_slot(q, pos),
-                                impl_->state_mgr_.qsa_vram_v_by_slot(q, slot), span_b)) {
-                    return false;
-                }
-                pos += span;
+            QsaKvCacheGpu kv{};
+            kv.d_k_f16 = impl_->state_mgr_.qsa_vram_k_by_slot(q, 0);
+            kv.d_v_f16 = impl_->state_mgr_.qsa_vram_v_by_slot(q, 0);
+            kv.h_k_host_kv = impl_->state_mgr_.host_kv_k_by_slot(q, 0);
+            kv.h_v_host_kv = impl_->state_mgr_.host_kv_v_by_slot(q, 0);
+            kv.vram_ring_capacity = win;
+            kv.h_spill_bounce_pinned =
+                static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
+            kv.spill_bounce_bytes = impl_->shared_dma_ring_.capacity();
+            if (qsa_mirror_host_kv_range_gpu(kv, from_pos, seq_len - from_pos,
+                                              stream, dma.events, &impl_->cpu_pool_) != hipSuccess) {
+                (void)hipStreamSynchronize(stream);
+                return false;
             }
         }
         impl_->host_kv_synced_len_ = seq_len;

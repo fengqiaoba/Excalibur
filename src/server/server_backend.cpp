@@ -948,7 +948,7 @@ bool ExcaliburBackend::copy_h_nextn_d2h(const float* d_h_nextn,
     return true;
 }
 
-void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, bool force_persist) {
+void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, bool force_persist, bool pause_bg_until_release) {
     if (prefix_cache_ == nullptr || !prefix_cache_->is_initialized() || engine_ == nullptr) {
         return;
     }
@@ -982,7 +982,9 @@ void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, 
                                             &nvme_path,
                                             &err,
                                             opt_h,
-                                            opt_exp);
+                                            opt_exp,
+                                            /*fresh_host_kv_synced=*/seq_len == new_tokens_since_ckpt,
+                                            pause_bg_until_release);
 }
 
 bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>& prompt_tokens,
@@ -1042,7 +1044,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                                               prompt_tokens.begin() + cache_n);
                 active_last_h_nextn_ = std::move(hyd.last_h_nextn);
                 if (!prev_same_doc && hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
-                    (void)engine_->adapt_experts_from_counts(hyd.expert_counts.data(), 320U);
+                    (void)engine_->adapt_experts_from_counts(hyd.expert_counts.data(), 320U, 64U);
                 }
                 pf_adapt_rest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
                 if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
@@ -1103,7 +1105,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
         const uint32_t n_parts = (span_len + step_cap - 1U) / step_cap;
         const uint32_t base_p = span_len / n_parts;
         const uint32_t rem_p = span_len % n_parts;
-        const bool use_pf_session = engine_->prefill_pipeline_enabled() && (base_p >= 64U || (cache_n > 0U && base_p >= 32U));
+        const bool use_pf_session =
+            engine_->prefill_pipeline_enabled() &&
+            (base_p >= 64U || (cache_n > 0U && base_p >= 32U));
         const bool span_needs_cold =
             (cache_n + span_off + span_len) > engine_->state_manager().vram_kv_window();
         if (use_pf_session) {
@@ -1123,7 +1127,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                     *end_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
                 }
             }
-        } pf_guard{engine_, use_pf_session, /*adapt=*/(span_len > 1024U || cache_n == 0U), &pf_end_ms};
+        } pf_guard{engine_, use_pf_session,
+                   /*adapt=*/(span_len > 1024U || (cache_n == 0U && span_off == 0U && span_len >= 128U)),
+                   &pf_end_ms};
         uint32_t rel = 0U;
         for (uint32_t pi = 0U; pi < n_parts; ++pi) {
             const uint32_t chunk_n = base_p + ((pi < rem_p) ? 1U : 0U);
@@ -1131,7 +1137,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
             const int32_t* chunk_ptr = prompt_tokens.data() + cache_n + span_off + rel;
             DecodeOutputs* chunk_out = is_last ? out_last : nullptr;
 
-            const bool fast_chunk = feed_mtp && use_fast_gpu_mtp && (chunk_n >= 64U || (cache_n > 0U && chunk_n >= 32U));
+            const bool fast_chunk =
+                feed_mtp && use_fast_gpu_mtp &&
+                (chunk_n >= 64U || (cache_n > 0U && chunk_n >= 32U));
             float* chunk_nextn_ptr = nullptr;
             if (feed_mtp && !fast_chunk) {
                 out_all_nextn->resize(static_cast<std::size_t>(chunk_n) * kHcTotalWidth);
@@ -1215,7 +1223,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
             active_session_tokens_.assign(prompt_tokens.begin(), prompt_tokens.begin() + cache_n + first_len);
             {
                 const auto tck0 = std::chrono::steady_clock::now();
-                maybe_capture_checkpoint(first_len, /*force_persist=*/false);
+                maybe_capture_checkpoint(first_len, /*force_persist=*/false, /*pause_bg_until_release=*/true);
                 pf_ckpt_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tck0).count();
             }
             if (!run_span(first_len, prompt_n - first_len, /*span_is_final=*/true)) {
@@ -1254,6 +1262,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
 
     if (cfg_.save_checkpoint_after_prefill && !do_split_ckpt) {
         maybe_capture_checkpoint(prompt_n, /*force_persist=*/false);
+    }
+    if (prefix_cache_ != nullptr) {
+        prefix_cache_->release_deferred_bg_copy();
     }
     return true;
 }

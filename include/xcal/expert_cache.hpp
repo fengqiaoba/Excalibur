@@ -141,7 +141,8 @@ public:
     uint32_t adapt_from_counts(const uint32_t* counts_40x256,
                                const PackLoader* pack,
                                const TrunkExpertArena* arena,
-                               uint32_t max_swaps) noexcept;
+                               uint32_t max_swaps,
+                               uint32_t min_delta = 64U) noexcept;
 
     void export_freq_ema(std::vector<uint32_t>* out) const;
     void reset_session_counts() noexcept;

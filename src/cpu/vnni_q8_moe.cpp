@@ -1065,4 +1065,362 @@ void run_vnni_q8_moe_layer(const TrunkExpertArena& arena,
                          accumulate_into_out);
 }
 
+
+// ============================================================================
+// Small-Batch Prefill (n_tokens <= 256) CPU AVX-VNNI Cold-Expert Engine (Q23 i32)
+// ============================================================================
+
+namespace {
+
+struct PrefillColdExpertEntry {
+    uint32_t expert_id = 0;
+    uint32_t offset = 0;
+    uint32_t count = 0;
+};
+
+struct PrefillColdVnniState {
+    static constexpr uint32_t kMaxTokens = 256U;
+    std::vector<uint8_t> x_u8;
+    std::vector<float> x_d;
+    std::array<std::vector<int32_t>, kNumCpuPoolWorkers> worker_acc;
+    std::array<std::vector<float>, kNumCpuPoolWorkers> worker_h_fp32;
+    std::array<std::vector<uint8_t>, kNumCpuPoolWorkers> worker_h_u8;
+    std::array<std::vector<float>, kNumCpuPoolWorkers> worker_h_d;
+    std::array<uint8_t, kNumCpuPoolWorkers> worker_dirty{};
+
+    void ensure_capacity(uint32_t n_tokens) {
+        const std::size_t need_x = static_cast<std::size_t>(n_tokens) * kHiddenDim;
+        const std::size_t need_d = static_cast<std::size_t>(n_tokens) * (kHiddenDim / kQ8BlockSize);
+        const std::size_t need_h = static_cast<std::size_t>(n_tokens) * kExpertFfnDim;
+        const std::size_t need_hd = static_cast<std::size_t>(n_tokens) * (kExpertFfnDim / kQ8BlockSize);
+        if (x_u8.size() < need_x) x_u8.resize(need_x);
+        if (x_d.size() < need_d) x_d.resize(need_d);
+        for (uint32_t w = 0; w < kNumCpuPoolWorkers; ++w) {
+            if (worker_acc[w].size() < need_x) worker_acc[w].resize(need_x);
+            if (worker_h_fp32[w].size() < need_h) worker_h_fp32[w].resize(need_h);
+            if (worker_h_u8[w].size() < need_h) worker_h_u8[w].resize(need_h);
+            if (worker_h_d[w].size() < need_hd) worker_h_d[w].resize(need_hd);
+            worker_dirty[w] = 0U;
+        }
+    }
+};
+
+struct PrefillColdMoEJob {
+    const TrunkExpertArena* arena = nullptr;
+    uint32_t layer = 0;
+    uint32_t n_tokens = 0;
+    const PrefillColdExpertEntry* experts = nullptr;
+    uint32_t num_experts = 0;
+    const uint32_t* pair_tok = nullptr;
+    const float* pair_w = nullptr;
+    PrefillColdVnniState* st = nullptr;
+    CpuThreadPool* pool = nullptr;
+    XCAL_CACHELINE_ALIGN std::atomic<uint32_t> next_exp{0};
+};
+
+void prefill_cold_moe_worker(uint32_t worker_idx, bool /*is_p_core*/, void* raw_ctx) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    auto& job = *static_cast<PrefillColdMoEJob*>(raw_ctx);
+    PrefillColdVnniState& st = *job.st;
+    const std::size_t out_elems = static_cast<std::size_t>(job.n_tokens) * kHiddenDim;
+    int32_t* w_acc = st.worker_acc[worker_idx].data();
+    bool zeroed = false;
+    uint64_t local_exps = 0;
+
+    float* h_fp32 = st.worker_h_fp32[worker_idx].data();
+    uint8_t* h_u8 = st.worker_h_u8[worker_idx].data();
+    float* h_d = st.worker_h_d[worker_idx].data();
+
+    const __m256 v_pos_lim = _mm256_set1_ps(56.0f);
+    const __m256 v_neg_lim = _mm256_set1_ps(-56.0f);
+    const __m256 v_q22 = _mm256_set1_ps(4194304.0f);
+
+    while (true) {
+        const uint32_t idx = job.next_exp.fetch_add(1U, std::memory_order_relaxed);
+        if (idx >= job.num_experts) {
+            break;
+        }
+        if (!zeroed) {
+            std::memset(w_acc, 0, out_elems * sizeof(int32_t));
+            st.worker_dirty[worker_idx] = 1U;
+            zeroed = true;
+        }
+        ++local_exps;
+
+        const PrefillColdExpertEntry& ent = job.experts[idx];
+        const Q8_0SView gu = job.arena->gate_up_view(job.layer, ent.expert_id);
+        const Q8_0SView dn = job.arena->down_view(job.layer, ent.expert_id);
+        const int16_t* gu_tiled_base = job.arena->gate_up_tiled_wsum(job.layer, ent.expert_id);
+        const int16_t* dn_tiled_base = job.arena->down_tiled_wsum(job.layer, ent.expert_id);
+        const bool gu_has_ws = (gu_tiled_base != nullptr) || (gu.w_sum_plane != nullptr);
+        const bool dn_has_ws = (dn_tiled_base != nullptr) || (dn.w_sum_plane != nullptr);
+
+        // Stage 1: Weight-outer / Token-inner! Each 16 KiB Gate+Up slab stays 100% L1d-resident
+        // across ALL tokens routed to this expert -> 1.00x DRAM weight load regardless of ent.count!
+        for (uint32_t c0 = 0U; c0 < kExpertFfnDim; c0 += 4U) {
+            const uint32_t sub8 = c0 / 4U;
+            const uint32_t tile16 = c0 / kGateUpTileRows;
+            const uint32_t lane16 = c0 % kGateUpTileRows;
+            const uint32_t gate_r0 = tile16 * (2U * kGateUpTileRows) + lane16;
+            const uint32_t up_r0 = gate_r0 + kGateUpTileRows;
+
+            const int8_t* qs_ptrs[8] = {
+                gu.row_qs(gate_r0 + 0), gu.row_qs(gate_r0 + 1), gu.row_qs(gate_r0 + 2), gu.row_qs(gate_r0 + 3),
+                gu.row_qs(up_r0 + 0),   gu.row_qs(up_r0 + 1),   gu.row_qs(up_r0 + 2),   gu.row_qs(up_r0 + 3)};
+            const fp16_t* d_ptrs[8] = {
+                gu.row_d(gate_r0 + 0), gu.row_d(gate_r0 + 1), gu.row_d(gate_r0 + 2), gu.row_d(gate_r0 + 3),
+                gu.row_d(up_r0 + 0),   gu.row_d(up_r0 + 1),   gu.row_d(up_r0 + 2),   gu.row_d(up_r0 + 3)};
+            const int16_t* wsum_ptrs[8] = {
+                gu.row_w_sum(gate_r0 + 0), gu.row_w_sum(gate_r0 + 1), gu.row_w_sum(gate_r0 + 2), gu.row_w_sum(gate_r0 + 3),
+                gu.row_w_sum(up_r0 + 0),   gu.row_w_sum(up_r0 + 1),   gu.row_w_sum(up_r0 + 2),   gu.row_w_sum(up_r0 + 3)};
+            const int16_t* tiled_ws = (gu_tiled_base != nullptr) ? (gu_tiled_base + sub8 * 64U * 8U) : nullptr;
+
+            for (uint32_t k0 = 0U; k0 < ent.count; k0 += kMaxVerifyTokens) {
+                const uint32_t m = std::min<uint32_t>(kMaxVerifyTokens, ent.count - k0);
+                const uint8_t* x_u8_ptrs[kMaxVerifyTokens];
+                const float* x_d_ptrs[kMaxVerifyTokens];
+                for (uint32_t k = 0; k < m; ++k) {
+                    const uint32_t t = job.pair_tok[ent.offset + k0 + k];
+                    x_u8_ptrs[k] = st.x_u8.data() + static_cast<std::size_t>(t) * kHiddenDim;
+                    x_d_ptrs[k] = st.x_d.data() + static_cast<std::size_t>(t) * (kHiddenDim / kQ8BlockSize);
+                }
+                __m256 acc[kMaxVerifyTokens];
+                switch (m) {
+                    case 1: dot_8rows_vnni<1>(qs_ptrs, d_ptrs, wsum_ptrs, gu_has_ws, x_u8_ptrs, x_d_ptrs, 64U, acc, tiled_ws); break;
+                    case 2: dot_8rows_vnni<2>(qs_ptrs, d_ptrs, wsum_ptrs, gu_has_ws, x_u8_ptrs, x_d_ptrs, 64U, acc, tiled_ws); break;
+                    case 3: dot_8rows_vnni<3>(qs_ptrs, d_ptrs, wsum_ptrs, gu_has_ws, x_u8_ptrs, x_d_ptrs, 64U, acc, tiled_ws); break;
+                    case 4: dot_8rows_vnni<4>(qs_ptrs, d_ptrs, wsum_ptrs, gu_has_ws, x_u8_ptrs, x_d_ptrs, 64U, acc, tiled_ws); break;
+                    default: dot_8rows_vnni<5>(qs_ptrs, d_ptrs, wsum_ptrs, gu_has_ws, x_u8_ptrs, x_d_ptrs, 64U, acc, tiled_ws); break;
+                }
+                for (uint32_t k = 0; k < m; ++k) {
+                    alignas(32) float gu_vals[8];
+                    _mm256_store_ps(gu_vals, acc[k]);
+                    float* hk = h_fp32 + static_cast<std::size_t>(k0 + k) * kExpertFfnDim + c0;
+                    for (uint32_t j = 0; j < 4U; ++j) {
+                        const float g = gu_vals[j];
+                        hk[j] = (g / (1.0f + std::exp(-g))) * gu_vals[4U + j];
+                    }
+                }
+            }
+        }
+
+        quantize_act_q8_u8(h_fp32, ent.count, kExpertFfnDim, h_u8, h_d);
+
+        // Stage 2: Weight-outer / Token-inner! Each 4 KiB Down slab stays 100% L1d-resident!
+        for (uint32_t r0 = 0U; r0 < kHiddenDim; r0 += 8U) {
+            const int8_t* qs_ptrs[8] = {
+                dn.row_qs(r0 + 0), dn.row_qs(r0 + 1), dn.row_qs(r0 + 2), dn.row_qs(r0 + 3),
+                dn.row_qs(r0 + 4), dn.row_qs(r0 + 5), dn.row_qs(r0 + 6), dn.row_qs(r0 + 7)};
+            const fp16_t* d_ptrs[8] = {
+                dn.row_d(r0 + 0), dn.row_d(r0 + 1), dn.row_d(r0 + 2), dn.row_d(r0 + 3),
+                dn.row_d(r0 + 4), dn.row_d(r0 + 5), dn.row_d(r0 + 6), dn.row_d(r0 + 7)};
+            const int16_t* wsum_ptrs[8] = {
+                dn.row_w_sum(r0 + 0), dn.row_w_sum(r0 + 1), dn.row_w_sum(r0 + 2), dn.row_w_sum(r0 + 3),
+                dn.row_w_sum(r0 + 4), dn.row_w_sum(r0 + 5), dn.row_w_sum(r0 + 6), dn.row_w_sum(r0 + 7)};
+            const int16_t* tiled_ws = (dn_tiled_base != nullptr) ? (dn_tiled_base + (r0 / 8U) * 16U * 8U) : nullptr;
+
+            for (uint32_t k0 = 0U; k0 < ent.count; k0 += kMaxVerifyTokens) {
+                const uint32_t m = std::min<uint32_t>(kMaxVerifyTokens, ent.count - k0);
+                const uint8_t* h_u8_ptrs[kMaxVerifyTokens];
+                const float* h_d_ptrs[kMaxVerifyTokens];
+                for (uint32_t k = 0; k < m; ++k) {
+                    h_u8_ptrs[k] = h_u8 + static_cast<std::size_t>(k0 + k) * kExpertFfnDim;
+                    h_d_ptrs[k] = h_d + static_cast<std::size_t>(k0 + k) * (kExpertFfnDim / kQ8BlockSize);
+                }
+                __m256 acc[kMaxVerifyTokens];
+                switch (m) {
+                    case 1: dot_8rows_vnni<1>(qs_ptrs, d_ptrs, wsum_ptrs, dn_has_ws, h_u8_ptrs, h_d_ptrs, 16U, acc, tiled_ws); break;
+                    case 2: dot_8rows_vnni<2>(qs_ptrs, d_ptrs, wsum_ptrs, dn_has_ws, h_u8_ptrs, h_d_ptrs, 16U, acc, tiled_ws); break;
+                    case 3: dot_8rows_vnni<3>(qs_ptrs, d_ptrs, wsum_ptrs, dn_has_ws, h_u8_ptrs, h_d_ptrs, 16U, acc, tiled_ws); break;
+                    case 4: dot_8rows_vnni<4>(qs_ptrs, d_ptrs, wsum_ptrs, dn_has_ws, h_u8_ptrs, h_d_ptrs, 16U, acc, tiled_ws); break;
+                    default: dot_8rows_vnni<5>(qs_ptrs, d_ptrs, wsum_ptrs, dn_has_ws, h_u8_ptrs, h_d_ptrs, 16U, acc, tiled_ws); break;
+                }
+                for (uint32_t k = 0; k < m; ++k) {
+                    const uint32_t tok = job.pair_tok[ent.offset + k0 + k];
+                    const float wk = job.pair_w[ent.offset + k0 + k];
+                    const __m256 vw = _mm256_mul_ps(acc[k], _mm256_set1_ps(wk));
+                    const __m256 vc = _mm256_min_ps(_mm256_max_ps(vw, v_neg_lim), v_pos_lim);
+                    const __m256i vq = _mm256_cvtps_epi32(_mm256_mul_ps(vc, v_q22));
+                    int32_t* dst = w_acc + static_cast<std::size_t>(tok) * kHiddenDim + r0;
+                    const __m256i cur = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_add_epi32(cur, vq));
+                }
+            }
+        }
+    }
+    if (local_exps > 0 && job.pool != nullptr) {
+        job.pool->record_worker_tiles(worker_idx, local_exps);
+    }
+#else
+    (void)worker_idx; (void)raw_ctx;
+#endif
+}
+
+}  // namespace
+
+void run_vnni_q8_moe_prefill_cold_i32(const TrunkExpertArena& arena,
+                                      uint32_t layer,
+                                      const int32_t* top_k_ids,
+                                      const float* top_k_weights,
+                                      const uint8_t* is_cold_mask_256,
+                                      const float* x_f32,
+                                      uint32_t n_tokens,
+                                      int32_t* out_i32_q22,
+                                      CpuThreadPool& pool) noexcept {
+    if (n_tokens == 0U || n_tokens > PrefillColdVnniState::kMaxTokens ||
+        !arena.is_loaded() || !top_k_ids || !top_k_weights ||
+        !is_cold_mask_256 || !x_f32 || !out_i32_q22) {
+        return;
+    }
+
+    uint32_t counts[kNumExperts]{};
+    uint32_t total_pairs = 0U;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        for (uint32_t k = 0; k < kNumExpertsUsed; ++k) {
+            const int32_t raw_e = top_k_ids[static_cast<std::size_t>(t) * kNumExpertsUsed + k];
+            if (raw_e >= 0 && static_cast<uint32_t>(raw_e) < kNumExperts &&
+                is_cold_mask_256[static_cast<uint32_t>(raw_e)] != 0U) {
+                ++counts[static_cast<uint32_t>(raw_e)];
+                ++total_pairs;
+            }
+        }
+    }
+    if (total_pairs == 0U) {
+        std::memset(out_i32_q22, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int32_t));
+        return;
+    }
+
+    uint32_t cursors[kNumExperts]{};
+    std::array<PrefillColdExpertEntry, kNumExperts> entries{};
+    uint32_t num_cold = 0U;
+    uint32_t run_off = 0U;
+    for (uint32_t e = 0; e < kNumExperts; ++e) {
+        if (counts[e] > 0U) {
+            cursors[e] = run_off;
+            entries[num_cold++] = PrefillColdExpertEntry{e, run_off, counts[e]};
+            run_off += counts[e];
+        }
+    }
+    std::sort(entries.begin(), entries.begin() + num_cold,
+              [](const PrefillColdExpertEntry& a, const PrefillColdExpertEntry& b) {
+                  return (a.count != b.count) ? (a.count > b.count) : (a.expert_id < b.expert_id);
+              });
+
+    std::array<uint32_t, PrefillColdVnniState::kMaxTokens * kNumExpertsUsed> pair_tok{};
+    std::array<float, PrefillColdVnniState::kMaxTokens * kNumExpertsUsed> pair_w{};
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        for (uint32_t k = 0; k < kNumExpertsUsed; ++k) {
+            const std::size_t idx = static_cast<std::size_t>(t) * kNumExpertsUsed + k;
+            const int32_t raw_e = top_k_ids[idx];
+            if (raw_e >= 0 && static_cast<uint32_t>(raw_e) < kNumExperts &&
+                is_cold_mask_256[static_cast<uint32_t>(raw_e)] != 0U) {
+                const uint32_t pos = cursors[static_cast<uint32_t>(raw_e)]++;
+                pair_tok[pos] = t;
+                pair_w[pos] = top_k_weights[idx];
+            }
+        }
+    }
+
+    static PrefillColdVnniState st;
+    st.ensure_capacity(n_tokens);
+
+    {
+        struct QCtx {
+            const float* x_f32;
+            uint8_t* x_u8;
+            float* x_d;
+            uint32_t n_tokens;
+        } qctx{x_f32, st.x_u8.data(), st.x_d.data(), n_tokens};
+        static constexpr uint32_t kTokPerTile = 4U;
+        const uint32_t n_tiles = (n_tokens + kTokPerTile - 1U) / kTokPerTile;
+        pool.run_tiles(
+            [](uint32_t tile, uint32_t, bool, void* p) {
+                const auto& c = *static_cast<const QCtx*>(p);
+                const uint32_t beg = tile * kTokPerTile;
+                const uint32_t cnt = std::min<uint32_t>(kTokPerTile, c.n_tokens - beg);
+                quantize_act_q8_u8(c.x_f32 + static_cast<std::size_t>(beg) * kHiddenDim,
+                                   cnt, kHiddenDim,
+                                   c.x_u8 + static_cast<std::size_t>(beg) * kHiddenDim,
+                                   c.x_d + static_cast<std::size_t>(beg) * (kHiddenDim / kQ8BlockSize));
+            },
+            &qctx,
+            n_tiles);
+    }
+
+    std::sort(entries.data(), entries.data() + num_cold,
+              [](const PrefillColdExpertEntry& a, const PrefillColdExpertEntry& b) {
+                  if (a.count != b.count) return a.count > b.count;
+                  return a.expert_id < b.expert_id;
+              });
+
+    PrefillColdMoEJob job{};
+    job.arena = &arena;
+    job.layer = layer;
+    job.n_tokens = n_tokens;
+    job.experts = entries.data();
+    job.num_experts = num_cold;
+    job.pair_tok = pair_tok.data();
+    job.pair_w = pair_w.data();
+    job.st = &st;
+    job.pool = &pool;
+    pool.run_custom(prefill_cold_moe_worker, &job);
+
+    uint32_t dirty_ids[kNumCpuPoolWorkers];
+    uint32_t n_dirty = 0U;
+    for (uint32_t w = 0; w < kNumCpuPoolWorkers; ++w) {
+        if (st.worker_dirty[w] != 0U) {
+            dirty_ids[n_dirty++] = w;
+        }
+    }
+    if (n_dirty == 0U) {
+        std::memset(out_i32_q22, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int32_t));
+        return;
+    }
+    if (n_dirty == 1U) {
+        std::memcpy(out_i32_q22, st.worker_acc[dirty_ids[0]].data(),
+                    static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int32_t));
+        return;
+    }
+
+    struct RedCtx {
+        const PrefillColdVnniState* st;
+        const uint32_t* dirty_ids;
+        uint32_t n_dirty;
+        uint32_t n_tokens;
+        int32_t* out;
+    } rctx{&st, dirty_ids, n_dirty, n_tokens, out_i32_q22};
+    static constexpr uint32_t kRedTokTile = 4U;
+    const uint32_t r_tiles = (n_tokens + kRedTokTile - 1U) / kRedTokTile;
+    pool.run_tiles(
+        [](uint32_t tile, uint32_t, bool, void* p) {
+            const auto& c = *static_cast<const RedCtx*>(p);
+            const uint32_t t_beg = tile * kRedTokTile;
+            const uint32_t t_end = std::min<uint32_t>(c.n_tokens, t_beg + kRedTokTile);
+            const std::size_t off0 = static_cast<std::size_t>(t_beg) * kHiddenDim;
+            const std::size_t cnt = static_cast<std::size_t>(t_end - t_beg) * kHiddenDim;
+            const int32_t* src0 = c.st->worker_acc[c.dirty_ids[0]].data() + off0;
+            int32_t* dst = c.out + off0;
+#if defined(__x86_64__) || defined(_M_X64)
+            for (std::size_t i = 0; i < cnt; i += 8U) {
+                __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src0 + i));
+                for (uint32_t d = 1U; d < c.n_dirty; ++d) {
+                    const int32_t* sd = c.st->worker_acc[c.dirty_ids[d]].data() + off0 + i;
+                    acc = _mm256_add_epi32(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sd)));
+                }
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), acc);
+            }
+#else
+            for (std::size_t i = 0; i < cnt; ++i) {
+                int32_t sum = src0[i];
+                for (uint32_t d = 1U; d < c.n_dirty; ++d) {
+                    sum += c.st->worker_acc[c.dirty_ids[d]][off0 + i];
+                }
+                dst[i] = sum;
+            }
+#endif
+        },
+        &rctx,
+        r_tiles);
+}
+
 }  // namespace xcal

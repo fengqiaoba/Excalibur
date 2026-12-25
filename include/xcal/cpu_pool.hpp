@@ -261,6 +261,17 @@ void run_vnni_q8_moe_layer(const TrunkExpertArena& arena,
                            CpuThreadPool& pool,
                            bool accumulate_into_out = false) noexcept;
 
+// Small-batch Prefill (n_tokens <= 256) CPU AVX-VNNI cold-expert compute in bit-exact Q23 int32.
+void run_vnni_q8_moe_prefill_cold_i32(const TrunkExpertArena& arena,
+                                      uint32_t layer,
+                                      const int32_t* top_k_ids,
+                                      const float* top_k_weights,
+                                      const uint8_t* is_cold_mask_256,
+                                      const float* x_f32,
+                                      uint32_t n_tokens,
+                                      int32_t* out_i32_q22,
+                                      CpuThreadPool& pool) noexcept;
+
 // ============================================================================
 // 3. Host Token Embedding & Async 16-Head Prime-Modulo N-Gram Hash PLE Lookup
 // ============================================================================

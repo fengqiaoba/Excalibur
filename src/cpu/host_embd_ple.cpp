@@ -85,6 +85,7 @@ bool HostEmbdPle::init(const PackLoader& pack, bool mlock_tok_embd, std::string*
         return set_ple_err(err_out, "Direct-mapped shard2 PLE table missing or truncated");
     }
 
+    (void)::madvise(const_cast<uint8_t*>(s2_base), s2_size, MADV_RANDOM);
     ple_table_base_ = s2_base + ple_meta_.shard2_data_offset;
     async_indices_.reserve(static_cast<std::size_t>(kPrefillChunkTokens) * kPleNumHeads);
     pack_ = &pack;

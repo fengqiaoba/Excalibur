@@ -13,6 +13,7 @@
 #endif
 
 #include "src/hip/hip_utils.hpp"
+#include "xcal/cpu_pool.hpp"
 #include "xcal/telemetry.hpp"
 
 namespace xcal {
@@ -1439,7 +1440,10 @@ __global__ __launch_bounds__(256, 2) void k_wmma_iu8_grouped_down_scatter_v4(
             #pragma unroll
             for (uint32_t n = 0; n < 4U; ++n) {
                 const uint32_t gn = bn + wn + n * 16U + idx;
-                atomicAdd(&out_moe_f32[tok_base + gn], acc[n][i] * w_scale);
+                const float val = acc[n][i] * w_scale;
+                const float clamped = fminf(fmaxf(val, -56.0f), 56.0f);
+                const uint32_t q = static_cast<uint32_t>(__float2int_rn(clamped * 4194304.0f));
+                atomicAdd(reinterpret_cast<uint32_t*>(&out_moe_f32[tok_base + gn]), q);
             }
         }
     }
@@ -1663,7 +1667,10 @@ __global__ __launch_bounds__(Threads, MinWgs) void k_wmma_iu8_grouped_down_scatt
             #pragma unroll
             for (uint32_t n = 0; n < 4U; ++n) {
                 const uint32_t gn = bn + wn + n * 16U + idx;
-                atomicAdd(&out_moe_f32[tok_base + gn], acc[n][i] * w_scale);
+                const float val = acc[n][i] * w_scale;
+                const float clamped = fminf(fmaxf(val, -56.0f), 56.0f);
+                const uint32_t q = static_cast<uint32_t>(__float2int_rn(clamped * 4194304.0f));
+                atomicAdd(reinterpret_cast<uint32_t*>(&out_moe_f32[tok_base + gn]), q);
             }
         }
     }
@@ -1689,6 +1696,63 @@ __global__ __launch_bounds__(256, 4) void k_add_tensors_f32(
 #endif
 }
 
+
+__global__ __launch_bounds__(256, 4) void k_moe_f32_to_i32_q22_inplace(
+    float* __restrict__ buf,
+    std::size_t count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    auto* ibuf = reinterpret_cast<int32_t*>(buf);
+    for (std::size_t i = tid; i < count; i += stride) {
+        const float clamped = fminf(fmaxf(buf[i], -56.0f), 56.0f);
+        ibuf[i] = __float2int_rn(clamped * 4194304.0f);
+    }
+#else
+    (void)buf; (void)count;
+#endif
+}
+
+__global__ __launch_bounds__(256, 4) void k_moe_merge_i32_q22_cpu_shexp(
+    float* __restrict__ moe_out_io,
+    const int32_t* cpu_i32,
+    const float* __restrict__ shexp_f32,
+    float* ffn_out,
+    std::size_t count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr float kInvQ22 = 1.0f / 4194304.0f;
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    const auto* gpu_i32 = reinterpret_cast<const int32_t*>(moe_out_io);
+    for (std::size_t i = tid; i < count; i += stride) {
+        const int32_t sum_q = gpu_i32[i] + cpu_i32[i];
+        const float moe_v = static_cast<float>(sum_q) * kInvQ22;
+        const float sh_v = (shexp_f32 != nullptr) ? shexp_f32[i] : 0.0f;
+        moe_out_io[i] = moe_v;
+        if (ffn_out != nullptr) {
+            ffn_out[i] = moe_v + sh_v;
+        }
+    }
+#else
+    (void)moe_out_io; (void)cpu_i32; (void)shexp_f32; (void)ffn_out; (void)count;
+#endif
+}
+
+__global__ __launch_bounds__(256, 4) void k_moe_i32_q22_to_f32_inplace(
+    float* __restrict__ buf,
+    std::size_t count) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr float kInvQ22 = 1.0f / 4194304.0f;
+    const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    const auto* ibuf = reinterpret_cast<const int32_t*>(buf);
+    for (std::size_t i = tid; i < count; i += stride) {
+        buf[i] = static_cast<float>(ibuf[i]) * kInvQ22;
+    }
+#else
+    (void)buf; (void)count;
+#endif
+}
 
 template <bool AddToExisting>
 __global__ __launch_bounds__(256, 4) void k_moe_i64_to_f32_finalize(
@@ -2139,6 +2203,7 @@ bool run_iu8_wmma_abba_screen(VramArena& arena,
     (void)hipMemset(d_ref, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
     (void)hipMemset(d_ref, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
     launch_iu8_moe_arm(0, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_ref, nullptr);
+    (void)moe_i32_to_f32_inplace_gpu(d_ref, M, nullptr);
     (void)hipDeviceSynchronize();
     (void)hipMemcpy(h_ref.data(), d_ref, 4096 * sizeof(float), hipMemcpyDeviceToHost);
 
@@ -2151,6 +2216,7 @@ bool run_iu8_wmma_abba_screen(VramArena& arena,
         (void)hipMemset(d_cand, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
         (void)hipMemset(d_cand, 0, static_cast<std::size_t>(M) * kHiddenDim * sizeof(float));
         launch_iu8_moe_arm(arm, d_x_qs, d_x_d, mws.d_topk_ids, mws.d_topk_w, M, mws.d_slot_ptrs, mws, d_cand, nullptr);
+        (void)moe_i32_to_f32_inplace_gpu(d_cand, M, nullptr);
         (void)hipDeviceSynchronize();
         (void)hipMemcpy(h_cand.data(), d_cand, 4096 * sizeof(float), hipMemcpyDeviceToHost);
         bool ok = true;
@@ -2609,6 +2675,28 @@ hipError_t PrefillMoeStreamer::mark_consumed_on_compute(uint32_t buf_idx,
 // 6. Grouped MoE Execution (VRAM Hot Cache + stream_sdma 2x96 MiB Streaming)
 // ============================================================================
 
+hipError_t moe_f32_to_i32_inplace_gpu(float* d_buf_f32,
+                                      uint32_t n_tokens,
+                                      hipStream_t stream) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    if (!d_buf_f32) return hipErrorInvalidValue;
+    const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+    k_moe_f32_to_i32_q22_inplace<<<dim3(grid), dim3(256), 0, stream>>>(d_buf_f32, cnt);
+    return hipGetLastError();
+}
+
+hipError_t moe_i32_to_f32_inplace_gpu(float* d_buf_f32,
+                                      uint32_t n_tokens,
+                                      hipStream_t stream) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    if (!d_buf_f32) return hipErrorInvalidValue;
+    const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+    k_moe_i32_q22_to_f32_inplace<<<dim3(grid), dim3(256), 0, stream>>>(d_buf_f32, cnt);
+    return hipGetLastError();
+}
+
 hipError_t moe_i64_finalize_gpu(const int64_t* d_acc_i64,
                                 uint32_t n_tokens,
                                 float* d_out_f32,
@@ -2659,7 +2747,11 @@ hipError_t moe_grouped_iu8_on_ptrs_gpu(const int8_t* d_x_qs,
         launch_iu8_moe_arm<true>(arm, d_x_qs, d_x_d, d_topk_ids, d_topk_weights, n_tokens,
                                  d_slot_ptrs_256, ws, d_moe_out_f32, stream, max_active_experts);
     }
-    return hipGetLastError();
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    if (!accumulate_only) {
+        return moe_i32_to_f32_inplace_gpu(d_moe_out_f32, n_tokens, stream);
+    }
+    return hipSuccess;
 }
 
 
@@ -2757,6 +2849,9 @@ hipError_t moe_grouped_iu8_on_presorted_gpu(const int8_t* d_x_qs,
                 ws.d_work_tiles, ws.d_num_work_tiles, d_moe_out_f32);
     }
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    if (!accumulate_only) {
+        return moe_i32_to_f32_inplace_gpu(d_moe_out_f32, n_tokens, stream);
+    }
     return hipSuccess;
 }
 
@@ -2779,7 +2874,12 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                                     Q8ScaleMode q8_scale_mode,
                                     Bf16OutRounding bf16_rounding,
                                     hipStream_t stream_compute,
-                                    uint32_t* h_expert_counts_out_256) noexcept {
+                                    uint32_t* h_expert_counts_out_256,
+                                    const TrunkExpertArena* cpu_trunk_arena,
+                                    uint32_t layer_idx,
+                                    CpuThreadPool* cpu_pool,
+                                    uint8_t* pinned_bounce_4m,
+                                    std::size_t pinned_bounce_bytes) noexcept {
     if (n_tokens == 0) return hipSuccess;
     if (!d_x_f32 || !d_moe_out_f32) return hipErrorInvalidValue;
 
@@ -2855,6 +2955,125 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
             d_moe_out_f32, /*zero_output_first=*/true, -1, q8_scale_mode, stream_compute));
         zeroed = true;
+    } else if (n_tokens <= 256U &&
+               cpu_trunk_arena != nullptr && cpu_trunk_arena->is_loaded() &&
+               cpu_pool != nullptr && cpu_pool->is_running() &&
+               d_ffn_out_f32 != nullptr && d_ffn_out_f32 != d_moe_out_f32) {
+        // Fast Small-Batch Prefill (n_tokens <= 256) Hybrid GPU-Hot + CPU AVX-VNNI Cold Path:
+        // Streams cold experts directly from 2 MiB HugeTLB DRAM at ~37.5 GB/s concurrently with
+        // GPU VRAM hot experts + BF16 shared expert, zero PCIe expert DMA, 100% bit-exact Q23!
+        const std::size_t x_bytes = static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float);
+        const std::size_t ids_count = static_cast<std::size_t>(n_tokens) * kNumExpertsUsed;
+        const std::size_t ids_bytes = ids_count * sizeof(int32_t);
+        const std::size_t w_bytes = ids_count * sizeof(float);
+        const std::size_t need_pin = align_up(x_bytes, 256) + align_up(ids_bytes, 256) + align_up(w_bytes, 256);
+        const bool use_pin = (pinned_bounce_4m != nullptr && pinned_bounce_bytes >= need_pin);
+
+        std::vector<float> h_x_fb;
+        std::vector<int32_t> h_ids_fb;
+        std::vector<float> h_w_fb;
+        float* h_x_ptr = nullptr;
+        int32_t* h_ids_ptr = nullptr;
+        float* h_w_ptr = nullptr;
+        if (use_pin) {
+            h_x_ptr = reinterpret_cast<float*>(pinned_bounce_4m);
+            h_ids_ptr = reinterpret_cast<int32_t*>(pinned_bounce_4m + align_up(x_bytes, 256));
+            h_w_ptr = reinterpret_cast<float*>(pinned_bounce_4m + align_up(x_bytes, 256) + align_up(ids_bytes, 256));
+        } else {
+            h_x_fb.resize(static_cast<std::size_t>(n_tokens) * kHiddenDim);
+            h_ids_fb.resize(ids_count);
+            h_w_fb.resize(ids_count);
+            h_x_ptr = h_x_fb.data();
+            h_ids_ptr = h_ids_fb.data();
+            h_w_ptr = h_w_fb.data();
+        }
+
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_x_ptr, d_x_f32, x_bytes, hipMemcpyDeviceToHost, stream_compute));
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_ids_ptr, d_ids, ids_bytes, hipMemcpyDeviceToHost, stream_compute));
+        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_w_ptr, d_w, w_bytes, hipMemcpyDeviceToHost, stream_compute));
+        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream_compute));
+
+        uint8_t is_cold_mask[kNumExperts]{};
+        bool any_active_cold = false;
+        for (std::size_t i = 0; i < ids_count; ++i) {
+            const uint32_t e = static_cast<uint32_t>(h_ids_ptr[i]);
+            if (e < kNumExperts) {
+                if (h_expert_counts_out_256 != nullptr) {
+                    ++h_expert_counts_out_256[e];
+                }
+                const bool in_vram = (vram_hot_ptrs_256 != nullptr && vram_hot_ptrs_256[e].gu_qs != nullptr);
+                if (!in_vram) {
+                    is_cold_mask[e] = 1U;
+                    any_active_cold = true;
+                }
+            }
+        }
+
+        // Launch GPU VRAM Hot Experts + BF16 Shared Expert FIRST so they overlap 100% with CPU AVX-VNNI!
+        if (any_present_in_vram) {
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                ws.d_slot_ptrs, vram_hot_ptrs_256, kNumExperts * sizeof(DeviceExpertPtrs),
+                hipMemcpyHostToDevice, stream_compute));
+            XCAL_HIP_RETURN_IF_ERR(moe_grouped_iu8_on_ptrs_gpu(
+                ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
+                d_moe_out_f32, /*zero_output_first=*/true, -1, q8_scale_mode, stream_compute,
+                kNumExperts, /*accumulate_only=*/true));
+        } else {
+            XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
+                d_moe_out_f32, 0, x_bytes, stream_compute));
+        }
+
+        bool shexp_done = false;
+        if (d_shexp_gu_bf16 != nullptr && d_shexp_dn_bf16 != nullptr && bf16_ctx != nullptr) {
+            XCAL_HIP_RETURN_IF_ERR(swiglu_shexp_bf16_prefill_gpu(
+                *bf16_ctx, d_shexp_gu_bf16, d_shexp_dn_bf16, d_shexp_gate_inp_f32,
+                d_x_f32, n_tokens, kHiddenDim, kSharedExpertFfnDim,
+                ws.d_shexp_gu, ws.d_shexp_h, ws.d_shexp_out,
+                d_shexp_unscaled_out_f32, bf16_rounding, stream_compute));
+            shexp_done = true;
+        }
+
+        const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
+        const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+        if (any_active_cold) {
+            std::vector<int32_t> h_cpu_fb;
+            int32_t* h_cpu_i32 = nullptr;
+            if (use_pin) {
+                // Safe: run_vnni_q8_moe_prefill_cold_i32 finishes reading h_x_ptr during Step 2
+                // quantization into its internal x_u8 buffer before writing out_i32_q22 in Step 4!
+                h_cpu_i32 = reinterpret_cast<int32_t*>(pinned_bounce_4m);
+            } else {
+                h_cpu_fb.resize(cnt);
+                h_cpu_i32 = h_cpu_fb.data();
+            }
+            run_vnni_q8_moe_prefill_cold_i32(
+                *cpu_trunk_arena, layer_idx, h_ids_ptr, h_w_ptr, is_cold_mask,
+                h_x_ptr, n_tokens, h_cpu_i32, *cpu_pool);
+            // Upload CPU Q23 i32 into d_ffn_out_f32 (unused until merge!) and fuse merge + shexp!
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                d_ffn_out_f32, h_cpu_i32, x_bytes, hipMemcpyHostToDevice, stream_compute));
+            k_moe_merge_i32_q22_cpu_shexp<<<dim3(grid), dim3(256), 0, stream_compute>>>(
+                d_moe_out_f32,
+                reinterpret_cast<const int32_t*>(d_ffn_out_f32),
+                shexp_done ? ws.d_shexp_out : nullptr,
+                d_ffn_out_f32,
+                cnt);
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            if (!use_pin) {
+                XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream_compute));
+            }
+        } else {
+            XCAL_HIP_RETURN_IF_ERR(moe_i32_to_f32_inplace_gpu(d_moe_out_f32, n_tokens, stream_compute));
+            if (shexp_done) {
+                k_add_tensors_f32<<<dim3(grid), dim3(256), 0, stream_compute>>>(
+                    d_moe_out_f32, ws.d_shexp_out, cnt, d_ffn_out_f32);
+                XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            } else {
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_ffn_out_f32, d_moe_out_f32, x_bytes, hipMemcpyDeviceToDevice, stream_compute));
+            }
+        }
+        return hipSuccess;
     } else {
         if (host_raw_slots_256 == nullptr || streamer == nullptr || !streamer->is_initialized()) {
             return hipErrorInvalidValue;
@@ -2866,18 +3085,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             h_ids.data(), d_ids, h_ids.size() * sizeof(int32_t),
             hipMemcpyDeviceToHost, stream_compute));
 
-        // Launch VRAM-resident hot experts IMMEDIATELY before waiting on hipStreamSynchronize
-        if (any_present_in_vram) {
-            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                ws.d_slot_ptrs, vram_hot_ptrs_256, kNumExperts * sizeof(DeviceExpertPtrs),
-                hipMemcpyHostToDevice, stream_compute));
-            XCAL_HIP_RETURN_IF_ERR(moe_grouped_iu8_on_ptrs_gpu(
-                ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
-                d_moe_out_f32, /*zero_output_first=*/true, -1, q8_scale_mode, stream_compute,
-                kNumExperts, /*accumulate_only=*/true));
-            zeroed = true;
-        }
-
+        // Resolve routes before launching hot experts so cold DMA can start
+        // concurrently with hot-expert compute on the independent SDMA stream.
         XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream_compute));
 
         uint8_t seen_cold[kNumExperts]{};
@@ -2925,6 +3134,17 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             return hipErrorRuntimeMemory;
         }
 
+        if (any_present_in_vram) {
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                ws.d_slot_ptrs, vram_hot_ptrs_256, kNumExperts * sizeof(DeviceExpertPtrs),
+                hipMemcpyHostToDevice, stream_compute));
+            XCAL_HIP_RETURN_IF_ERR(moe_grouped_iu8_on_ptrs_gpu(
+                ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
+                d_moe_out_f32, /*zero_output_first=*/true, -1, q8_scale_mode, stream_compute,
+                kNumExperts, /*accumulate_only=*/true));
+            zeroed = true;
+        }
+
         // Overlap BF16 Shared Expert on stream_compute with Batch 0 PCIe SDMA H2D transfer!
         bool shexp_done = false;
         if (d_shexp_gu_bf16 != nullptr && d_shexp_dn_bf16 != nullptr && bf16_ctx != nullptr) {
@@ -2951,7 +3171,7 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             XCAL_HIP_RETURN_IF_ERR(moe_grouped_iu8_on_ptrs_gpu(
                 ws.d_x_qs, ws.d_x_d, d_ids, d_w, n_tokens, ws.d_slot_ptrs, ws,
                 d_moe_out_f32, /*zero_output_first=*/(!zeroed), -1, q8_scale_mode, stream_compute,
-                std::min<uint32_t>(batch_cap, n_cold - b * batch_cap), /*accumulate_only=*/false));
+                std::min<uint32_t>(batch_cap, n_cold - b * batch_cap), /*accumulate_only=*/true));
             XCAL_HIP_RETURN_IF_ERR(streamer->mark_consumed_on_compute(slot, stream_compute));
             if (b + n_vbufs_c < n_batches && !enqueue_batch(b + n_vbufs_c)) {
                 return hipErrorRuntimeMemory;
@@ -2963,6 +3183,8 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
                 d_moe_out_f32, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float),
                 stream_compute));
+        } else {
+            XCAL_HIP_RETURN_IF_ERR(moe_i32_to_f32_inplace_gpu(d_moe_out_f32, n_tokens, stream_compute));
         }
         if (n_batches > 0U) {
             // Ensure hipMemcpyAsync from stack-local stage_ptrs completed before returning

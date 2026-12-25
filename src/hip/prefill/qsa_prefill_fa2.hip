@@ -2216,13 +2216,35 @@ void cold_gather_worker(uint32_t worker_idx, bool /*is_p_core*/, void* raw_ctx) 
     }
 }
 
+inline void fast_d2h_copy(void* dst, const void* src, std::size_t bytes, CpuThreadPool* pool) noexcept {
+    if (pool == nullptr || !pool->is_running() || bytes < (1ULL << 20)) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    struct Job {
+        uint8_t* dst;
+        const uint8_t* src;
+        std::size_t bytes;
+    } job{static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes};
+    static constexpr std::size_t kTile = 128ULL * 1024ULL;
+    pool->run_tiles(
+        [](uint32_t tile, uint32_t, bool, void* ctx) {
+            const auto& j = *static_cast<const Job*>(ctx);
+            const std::size_t off = static_cast<std::size_t>(tile) * kTile;
+            std::memcpy(j.dst + off, j.src + off, std::min(kTile, j.bytes - off));
+        },
+        &job,
+        static_cast<uint32_t>((bytes + kTile - 1ULL) / kTile));
+}
+
 hipError_t d2h_double_buffered(void* h_dst,
                                const void* d_src,
                                std::size_t nbytes,
                                void* h_bounce,
                                std::size_t bounce_bytes,
                                hipStream_t stream,
-                               hipEvent_t* opt_ev2) noexcept {
+                               hipEvent_t* opt_ev2,
+                               CpuThreadPool* opt_pool = nullptr) noexcept {
     if (nbytes == 0U) return hipSuccess;
     if (h_bounce == nullptr || bounce_bytes < (512ULL * 1024ULL) || opt_ev2 == nullptr ||
         opt_ev2[0] == nullptr || opt_ev2[1] == nullptr) {
@@ -2237,7 +2259,7 @@ hipError_t d2h_double_buffered(void* h_dst,
             const std::size_t step = std::min(bounce_bytes, nbytes - off);
             XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(h_bounce, src_b + off, step, hipMemcpyDeviceToHost, stream));
             XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
-            std::memcpy(dst_b + off, h_bounce, step);
+            fast_d2h_copy(dst_b + off, h_bounce, step, opt_pool);
             off += step;
         }
         return hipSuccess;
@@ -2258,7 +2280,7 @@ hipError_t d2h_double_buffered(void* h_dst,
         const uint32_t slot = idx & 1U;
         if (in_flight[slot]) {
             XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(opt_ev2[slot]));
-            std::memcpy(dst_b + issued_off[slot], pins[slot], issued_sz[slot]);
+            fast_d2h_copy(dst_b + issued_off[slot], pins[slot], issued_sz[slot], opt_pool);
             in_flight[slot] = false;
         }
         const std::size_t step = std::min(half, nbytes - off);
@@ -2274,7 +2296,7 @@ hipError_t d2h_double_buffered(void* h_dst,
         const uint32_t slot = (idx + s) & 1U;
         if (in_flight[slot]) {
             XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(opt_ev2[slot]));
-            std::memcpy(dst_b + issued_off[slot], pins[slot], issued_sz[slot]);
+            fast_d2h_copy(dst_b + issued_off[slot], pins[slot], issued_sz[slot], opt_pool);
             in_flight[slot] = false;
         }
     }
@@ -2287,7 +2309,8 @@ hipError_t qsa_mirror_host_kv_range_gpu(QsaKvCacheGpu& kv_cache,
                                         uint32_t pos_start,
                                         uint32_t n_tokens,
                                         hipStream_t stream,
-                                        hipEvent_t* opt_ev2) noexcept {
+                                        hipEvent_t* opt_ev2,
+                                        CpuThreadPool* opt_pool) noexcept {
     if (n_tokens == 0U || kv_cache.h_k_host_kv == nullptr || kv_cache.h_v_host_kv == nullptr) {
         return hipSuccess;
     }
@@ -2304,10 +2327,10 @@ hipError_t qsa_mirror_host_kv_range_gpu(QsaKvCacheGpu& kv_cache,
         const std::size_t bytes = static_cast<std::size_t>(span) * kAttnKVWidth * sizeof(fp16_t);
         XCAL_HIP_RETURN_IF_ERR(d2h_double_buffered(
             kv_cache.h_k_host_kv + h_off, kv_cache.d_k_f16 + d_off, bytes,
-            kv_cache.h_spill_bounce_pinned, kv_cache.spill_bounce_bytes, stream, opt_ev2));
+            kv_cache.h_spill_bounce_pinned, kv_cache.spill_bounce_bytes, stream, opt_ev2, opt_pool));
         XCAL_HIP_RETURN_IF_ERR(d2h_double_buffered(
             kv_cache.h_v_host_kv + h_off, kv_cache.d_v_f16 + d_off, bytes,
-            kv_cache.h_spill_bounce_pinned, kv_cache.spill_bounce_bytes, stream, opt_ev2));
+            kv_cache.h_spill_bounce_pinned, kv_cache.spill_bounce_bytes, stream, opt_ev2, opt_pool));
         done += span;
     }
     return hipSuccess;

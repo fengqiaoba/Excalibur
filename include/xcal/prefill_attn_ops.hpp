@@ -390,7 +390,8 @@ hipError_t qsa_mirror_host_kv_range_gpu(QsaKvCacheGpu& kv_cache,
                                         uint32_t pos_start,
                                         uint32_t n_tokens,
                                         hipStream_t stream,
-                                        hipEvent_t* opt_ev2 = nullptr) noexcept;
+                                        hipEvent_t* opt_ev2 = nullptr,
+                                        CpuThreadPool* opt_pool = nullptr) noexcept;
 
 hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                uint32_t n_tokens,

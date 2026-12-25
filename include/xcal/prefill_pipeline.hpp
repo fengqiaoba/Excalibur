@@ -387,12 +387,18 @@ public:
         return moe_streamer_.bind_external_vram_bufs(base, bytes, opt_experts_per_vbuf);
     }
     bool bind_external_scratch_vram(void* base, std::size_t bytes,
-                                    uint32_t opt_eff_macro = 0U) noexcept {
+                                    uint32_t opt_eff_macro = 0U,
+                                    uint32_t opt_eff_chunk = 0U,
+                                    uint32_t opt_eff_ctx = 0U) noexcept {
+        const uint32_t eff_chunk = (opt_eff_chunk > 0U && opt_eff_chunk <= cfg_.max_chunk_tokens)
+                                       ? opt_eff_chunk : cfg_.max_chunk_tokens;
         const uint32_t default_macro =
-            (cfg_.max_macro_tokens > cfg_.max_chunk_tokens) ? cfg_.max_macro_tokens : cfg_.max_chunk_tokens;
+            (cfg_.max_macro_tokens > eff_chunk) ? cfg_.max_macro_tokens : eff_chunk;
         const uint32_t eff_macro =
-            (opt_eff_macro >= cfg_.max_chunk_tokens) ? opt_eff_macro : default_macro;
-        return scratch_.bind_vram(base, bytes, cfg_.max_chunk_tokens, cfg_.max_ctx, eff_macro);
+            (opt_eff_macro >= eff_chunk) ? opt_eff_macro : default_macro;
+        const uint32_t eff_ctx = (opt_eff_ctx > 0U && opt_eff_ctx <= cfg_.max_ctx)
+                                     ? opt_eff_ctx : cfg_.max_ctx;
+        return scratch_.bind_vram(base, bytes, eff_chunk, eff_ctx, eff_macro);
     }
     void bind_external_cold_kv_slab(void* base, std::size_t bytes, CpuThreadPool* cpu_pool) noexcept {
         cold_kv_ctx_.d_ext_cold_slab = base;

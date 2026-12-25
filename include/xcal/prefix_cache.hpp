@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
 #include <thread>
 #include <span>
@@ -18,6 +19,8 @@
 #include "xcal/types.hpp"
 
 namespace xcal {
+
+class CpuThreadPool;
 
 // ============================================================================
 // M7.1 8-Slot Host RAM Prefix Checkpoint Cache + NVMe Atomic Session Hydration
@@ -73,6 +76,7 @@ struct PrefixCacheConfig {
     std::size_t dma_ring_slot_bytes = 4ULL * 1024 * 1024;  // 2 x 4 MiB = 8 MiB pinned (GTT safe!)
     void* external_dma_ring_host = nullptr;   // Optional Engine::shared_dma_ring_ (0 B extra GTT!)
     std::size_t external_dma_ring_bytes = 0;
+    CpuThreadPool* dma_cpu_pool = nullptr;  // Optional idle Engine pool for large bounce copies.
     uint64_t model_fingerprint = 0;    // 0 -> auto-derived from StateManagerConfig
 };
 
@@ -177,7 +181,10 @@ public:
                             std::string* nvme_path_out = nullptr,
                             std::string* err_out = nullptr,
                             const float* opt_last_h_nextn = nullptr,
-                            const uint32_t* opt_expert_counts = nullptr);
+                            const uint32_t* opt_expert_counts = nullptr,
+                            bool fresh_host_kv_synced = false,
+                            bool pause_bg_until_release = false);
+    void release_deferred_bg_copy() noexcept;
 
     void update_ram_expert_counts(std::span<const int32_t> prefix_tokens,
                                   const uint32_t* counts_40x256,
@@ -272,6 +279,9 @@ private:
     bool dma_external_ = false;
     bool dma_ready_ = false;
 
+    mutable std::mutex bg_kv_mu_;
+    mutable std::condition_variable bg_kv_cv_;
+    mutable bool bg_kv_go_ = true;
     mutable std::thread bg_kv_thread_;
     mutable PrefixCacheStats stats_{};
 };

@@ -1312,7 +1312,7 @@ __global__ __launch_bounds__(256, 4) void k_hc_prefill_inject4_q8(
 #endif
 }
 
-template <bool EmitBf16Lo>
+template <bool EmitBf16Lo, uint32_t SplitKPlanes = 1U>
 __global__ __launch_bounds__(256, 4) void k_hc_prefill_split_silu_inject(
     const float* __restrict__ down_out,
     uint32_t down_rows,
@@ -1324,8 +1324,14 @@ __global__ __launch_bounds__(256, 4) void k_hc_prefill_split_silu_inject(
     const uint32_t t = blockIdx.x;
     const uint32_t tid = threadIdx.x;  // 0..255
     if (t >= n_tokens) return;
+    const std::size_t plane_stride = static_cast<std::size_t>(n_tokens) * down_rows;
     const float* row = down_out + static_cast<std::size_t>(t) * down_rows;
-    const float v = 0.25f * row[tid];
+    float acc = row[tid];
+    if constexpr (SplitKPlanes == 4U) {
+        acc = (acc + row[plane_stride + tid]) +
+              (row[2ULL * plane_stride + tid] + row[3ULL * plane_stride + tid]);
+    }
+    const float v = 0.25f * acc;
     const float lo = v / (1.0f + expf(-v));
     if constexpr (EmitBf16Lo) {
         out_lo_bf16[static_cast<std::size_t>(t) * kHcLowRank + tid] =
@@ -1338,6 +1344,167 @@ __global__ __launch_bounds__(256, 4) void k_hc_prefill_split_silu_inject(
     }
 #else
     (void)down_out; (void)down_rows; (void)n_tokens; (void)out_lo_f32; (void)out_lo_bf16; (void)out_inject;
+#endif
+}
+
+// Fused HC_Up BF16 WMMA [8192, 256] + Sigmoid + 4-Stream Collapse (+ optional BF16 emit)
+// BM=64, BE=64, 256 threads (8 waves: 4x2, WM=16, WN=32): only 1 uint4 load/thread for A & B,
+// 16 VGPRs acc + 16 VGPRs mixed -> ~100 VGPRs, LDS=16 KiB -> 2 WGs/CU (16 waves/CU!), 0 scratch!
+template <bool EmitOutBf16>
+__global__ __launch_bounds__(256, 2) void k_wmma_bf16_hc_up_collapse_fused(
+    const bf16_t* __restrict__ lo_bf16,      // [M, 256]
+    const bf16_t* __restrict__ w_up_bf16,    // [4 * 2048, 256]
+    const float* __restrict__ res_hc,        // [M, 4 * 2048]
+    const float* __restrict__ w_norm,        // [4 * 2048]
+    const float* __restrict__ inv_rms_arr,   // [M, 4]
+    uint32_t M,
+    float* __restrict__ out_mixed,           // [M, 2048]
+    bf16_t* __restrict__ out_mixed_bf16) {   // optional [M, 2048]
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr uint32_t BM = 64U;
+    constexpr uint32_t BE = 64U;
+    constexpr uint32_t kK = kHcLowRank;      // 256
+    constexpr uint32_t kBK = 32U;
+
+    __shared__ uint4 s_a[2][BM][4];          //  8,192 B
+    __shared__ uint4 s_b[2][BE][4];          //  8,192 B (Total LDS = 16,384 B)
+
+    const uint32_t num_pid_m = (M + BM - 1U) / BM;
+    constexpr uint32_t num_pid_e = kHiddenDim / BE;  // 32
+    const uint32_t pid = blockIdx.x;
+    const uint32_t group_span = 8U * num_pid_e;
+    const uint32_t group_id = pid / group_span;
+    const uint32_t first_m = group_id * 8U;
+    const uint32_t group_m = min(num_pid_m - first_m, 8U);
+    const uint32_t local_pid = pid % group_span;
+    const uint32_t pid_m = first_m + (local_pid % group_m);
+    const uint32_t pid_e = local_pid / group_m;
+
+    const uint32_t bm = pid_m * BM;
+    const uint32_t be = pid_e * BE;
+    if (bm >= M) return;
+
+    const uint32_t tid = threadIdx.x;        // 0..255 (exact 1:1 with 64*4=256 uint4s!)
+    const uint32_t wave_id = tid >> 5U;      // 0..7
+    const uint32_t lane = tid & 31U;
+    const uint32_t idx = lane & 15U;
+    const uint32_t half = lane >> 4U;
+
+    const uint32_t wm = (wave_id >> 1U) * 16U;  // 0, 16, 32, 48
+    const uint32_t wn = (wave_id & 1U) * 32U;   // 0, 32
+    const bool full_m = (bm + BM <= M);
+
+    const uint32_t ld_r = tid >> 2U;         // 0..63
+    const uint32_t ld_u4 = tid & 3U;         // 0..3
+    const uint32_t ld_sw = ld_u4 ^ ((ld_r >> 1U) & 3U);
+    const uint32_t gm_ld = min(bm + ld_r, M - 1U);
+    const uint32_t ra_row = wm + idx;
+    const uint32_t ra_sw = (ra_row >> 1U) & 3U;
+    const uint32_t rb_c0 = wn + idx;
+    const uint32_t rb_c1 = wn + 16U + idx;
+    const uint32_t rb_sw0 = (rb_c0 >> 1U) & 3U;
+    const uint32_t rb_sw1 = (rb_c1 >> 1U) & 3U;
+    const uint32_t gn0 = be + wn + idx;
+    const uint32_t gn1 = gn0 + 16U;
+
+    v8f mixed0 = v8f{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    v8f mixed1 = v8f{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    auto load_a = [&](uint32_t k0) noexcept -> uint4 {
+        return *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(lo_bf16) +
+            static_cast<std::size_t>(gm_ld) * kK + k0 + ld_u4 * 8U);
+    };
+    auto load_b = [&](uint32_t c_stream, uint32_t k0) noexcept -> uint4 {
+        return *reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(w_up_bf16) +
+            static_cast<std::size_t>(c_stream * kHiddenDim + be + ld_r) * kK + k0 + ld_u4 * 8U);
+    };
+
+    // Prime c = 0, k0 = 0
+    s_a[0][ld_r][ld_sw] = load_a(0U);
+    s_b[0][ld_r][ld_sw] = load_b(0U, 0U);
+    __syncthreads();
+    uint32_t stage = 0U;
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t c = 0; c < kHcStreams; ++c) {
+        v8f acc0 = v8f{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        v8f acc1 = v8f{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (uint32_t k0 = 0; k0 < kK; k0 += kBK) {
+            const uint32_t next_k = k0 + kBK;
+            uint4 pa{}, pb{};
+            const bool has_next_k = (next_k < kK);
+            const bool has_next_c = (!has_next_k && (c + 1U < kHcStreams));
+            if (has_next_k) {
+                pa = load_a(next_k);
+                pb = load_b(c, next_k);
+            } else if (has_next_c) {
+                pa = load_a(0U);
+                pb = load_b(c + 1U, 0U);
+            }
+
+            #pragma unroll
+            for (uint32_t kp = 0; kp < 2U; ++kp) {
+                const uint32_t u0 = kp * 2U;
+                const uint32_t u1 = u0 + 1U;
+                const v16s ra = __builtin_bit_cast(
+                    v16s, PairU4{s_a[stage][ra_row][u0 ^ ra_sw], s_a[stage][ra_row][u1 ^ ra_sw]});
+                const v16s rb0 = __builtin_bit_cast(
+                    v16s, PairU4{s_b[stage][rb_c0][u0 ^ rb_sw0], s_b[stage][rb_c0][u1 ^ rb_sw0]});
+                const v16s rb1 = __builtin_bit_cast(
+                    v16s, PairU4{s_b[stage][rb_c1][u0 ^ rb_sw1], s_b[stage][rb_c1][u1 ^ rb_sw1]});
+                acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ra, rb0, acc0);
+                acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ra, rb1, acc1);
+            }
+
+            if (has_next_k || has_next_c) {
+                const uint32_t nxt = stage ^ 1U;
+                s_a[nxt][ld_r][ld_sw] = pa;
+                s_b[nxt][ld_r][ld_sw] = pb;
+                stage = nxt;
+                __syncthreads();
+            }
+        }
+
+        const std::size_t c_off = static_cast<std::size_t>(c) * kHiddenDim;
+        const float wn0 = w_norm[c_off + gn0];
+        const float wn1 = w_norm[c_off + gn1];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t gm = bm + wm + static_cast<uint32_t>(i * 2) + half;
+            if (full_m || gm < M) {
+                const float ir = inv_rms_arr[static_cast<std::size_t>(gm) * kHcStreams + c];
+                const std::size_t rbase = static_cast<std::size_t>(gm) * kHcTotalWidth + c_off;
+                const float x0 = (res_hc[rbase + gn0] * ir) * wn0;
+                const float x1 = (res_hc[rbase + gn1] * ir) * wn1;
+                const float g0 = hip_detail::dev_bf16_bits_to_f32(dev_f32_to_bf16_rne(acc0[i]));
+                const float g1 = hip_detail::dev_bf16_bits_to_f32(dev_f32_to_bf16_rne(acc1[i]));
+                mixed0[i] += x0 * (1.0f / (1.0f + expf(-g0)));
+                mixed1[i] += x1 * (1.0f / (1.0f + expf(-g1)));
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t gm = bm + wm + static_cast<uint32_t>(i * 2) + half;
+        if (full_m || gm < M) {
+            const std::size_t obase = static_cast<std::size_t>(gm) * kHiddenDim;
+            const float v0 = 0.25f * mixed0[i];
+            const float v1 = 0.25f * mixed1[i];
+            out_mixed[obase + gn0] = v0;
+            out_mixed[obase + gn1] = v1;
+            if constexpr (EmitOutBf16) {
+                out_mixed_bf16[obase + gn0].bits = dev_f32_to_bf16_rne(v0);
+                out_mixed_bf16[obase + gn1].bits = dev_f32_to_bf16_rne(v1);
+            }
+        }
+    }
+#else
+    (void)lo_bf16; (void)w_up_bf16; (void)res_hc; (void)w_norm; (void)inv_rms_arr;
+    (void)M; (void)out_mixed; (void)out_mixed_bf16;
 #endif
 }
 
@@ -1449,7 +1616,8 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
                               hipStream_t stream,
                               const float* d_combine_block_out,
                               const float* d_combine_inject,
-                              float* d_res_hc_inout) noexcept {
+                              float* d_res_hc_inout,
+                              bf16_t* d_out_mixed_bf16) noexcept {
     if (n_tokens == 0U) return hipSuccess;
     const bool do_fused_combine =
         (d_combine_block_out != nullptr && d_combine_inject != nullptr && d_res_hc_inout != nullptr);
@@ -1458,9 +1626,14 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
             XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(
                 d_res_hc, d_combine_block_out, d_combine_inject, n_tokens, d_res_hc_inout, stream));
         }
-        return hc_mix_fused_gpu(do_fused_combine ? d_res_hc_inout : d_res_hc,
+        XCAL_HIP_RETURN_IF_ERR(hc_mix_fused_gpu(do_fused_combine ? d_res_hc_inout : d_res_hc,
                                 n_tokens, weights, hc_ws, d_out_mixed, d_out_inject,
-                                eps, HcPrecisionMode::kAutoLlamaCpp, stream);
+                                eps, HcPrecisionMode::kAutoLlamaCpp, stream));
+        if (d_out_mixed_bf16 != nullptr) {
+            return cast_f32_to_bf16_gpu(
+                d_out_mixed, d_out_mixed_bf16, static_cast<std::size_t>(n_tokens) * kHiddenDim, stream);
+        }
+        return hipSuccess;
     }
     if (!d_res_hc || !weights.w_norm_f32 || !d_gate_scratch || !d_out_mixed ||
         hc_ws.max_tokens < n_tokens) {
@@ -1532,6 +1705,7 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
     //    Split Q8_0S [260, 8192] -> exact [256, 8192] (2 BN=128 tiles, 0 dead compute!) + fast 4-row inject!
     uint32_t down_rows = weights.has_inject ? kHcDownInjectDim : kHcLowRank;
     float* split_inj_ptr = weights.has_inject ? d_out_inject : nullptr;
+    bool down_used_splitk4 = false;
     if (weights.down_is_bf16) {
         XCAL_HIP_RETURN_IF_ERR(gemm_bf16_prefill_gpu(
             bf16_ctx, weights.w_down_inject_bf16, down_rows, kHcTotalWidth,
@@ -1539,8 +1713,11 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
     } else if (weights.has_inject && d_out_inject != nullptr && weights.w_down_inject_q8.rows >= kHcDownInjectDim) {
         Q8_0SView w_lo = weights.w_down_inject_q8;
         w_lo.rows = kHcLowRank;
+        // Planar SplitK=4 fills all 60 CUs (256 WGs vs 64 WGs -> ~1.7x faster, 0 atomicAdd, 100% deterministic!)
+        const bool use_sk4 = (n_tokens >= 1024U && (w_lo.cols % 512U) == 0U);
         XCAL_HIP_RETURN_IF_ERR(gemm_q8s_wmma_prequant_prefill_gpu(
-            w_lo, hc_ws.d_xn_q8, hc_ws.d_xn_d, n_tokens, d_gate_scratch, -1, stream));
+            w_lo, hc_ws.d_xn_q8, hc_ws.d_xn_d, n_tokens, d_gate_scratch, use_sk4 ? 104 : -1, stream));
+        down_used_splitk4 = use_sk4;
         const int8_t* w_inj_qs = weights.w_down_inject_q8.qs_plane +
                                  static_cast<std::size_t>(kHcLowRank) * kHcTotalWidth;
         const fp16_t* w_inj_d = weights.w_down_inject_q8.d_plane +
@@ -1556,14 +1733,43 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
             n_tokens, d_gate_scratch, -1, stream));
     }
 
-    // 3. Stage B: w_up [8192, 256] @ lo^T -> direct BF16 output (0 cast_bf16_to_f32!) + float4 collapse
+    // 3. Stage B: Fused w_up [8192, 256] @ lo^T + Sigmoid + 4-Stream Collapse (+ optional BF16 emit)!
     if (fast_bf16_up) {
-        k_hc_prefill_split_silu_inject<true><<<dim3(n_tokens), dim3(256), 0, stream>>>(
-            d_gate_scratch, down_rows, n_tokens, nullptr, bf16_ctx.tmp_x_bf16(),
-            split_inj_ptr);
+        if (skip_xn_write && (bf16_backend == Bf16GemmBackend::kAutoBest ||
+                              bf16_backend == Bf16GemmBackend::kCustomWmma64)) {
+            // Write lo_bf16 into tmp_y_bf16 so d_out_mixed_bf16 can safely alias tmp_x_bf16!
+            bf16_t* d_lo_bf16 = bf16_ctx.tmp_y_bf16();
+            if (down_used_splitk4) {
+                k_hc_prefill_split_silu_inject<true, 4U><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+                    d_gate_scratch, down_rows, n_tokens, nullptr, d_lo_bf16, split_inj_ptr);
+            } else {
+                k_hc_prefill_split_silu_inject<true, 1U><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+                    d_gate_scratch, down_rows, n_tokens, nullptr, d_lo_bf16, split_inj_ptr);
+            }
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+            const uint32_t grid_fused = ((n_tokens + 63U) / 64U) * (kHiddenDim / 64U);
+            const float* res_src = do_fused_combine ? d_res_hc_inout : d_res_hc;
+            if (d_out_mixed_bf16 != nullptr) {
+                k_wmma_bf16_hc_up_collapse_fused<true><<<dim3(grid_fused), dim3(256), 0, stream>>>(
+                    d_lo_bf16, weights.w_up_bf16, res_src, weights.w_norm_f32, hc_ws.d_xn_f32,
+                    n_tokens, d_out_mixed, d_out_mixed_bf16);
+            } else {
+                k_wmma_bf16_hc_up_collapse_fused<false><<<dim3(grid_fused), dim3(256), 0, stream>>>(
+                    d_lo_bf16, weights.w_up_bf16, res_src, weights.w_norm_f32, hc_ws.d_xn_f32,
+                    n_tokens, d_out_mixed, nullptr);
+            }
+            return hipGetLastError();
+        }
+        if (down_used_splitk4) {
+            k_hc_prefill_split_silu_inject<true, 4U><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+                d_gate_scratch, down_rows, n_tokens, nullptr, bf16_ctx.tmp_x_bf16(), split_inj_ptr);
+        } else {
+            k_hc_prefill_split_silu_inject<true, 1U><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+                d_gate_scratch, down_rows, n_tokens, nullptr, bf16_ctx.tmp_x_bf16(), split_inj_ptr);
+        }
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
-        // M6.1 bakeoff proved kCustomWmma64 wins HC_Up [8192, 256] (36.34T vs 26.98T hipBLASLt)!
         const Bf16GemmBackend up_be =
             (bf16_backend == Bf16GemmBackend::kAutoBest)
                 ? Bf16GemmBackend::kCustomWmma64
@@ -1580,12 +1786,21 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
             k_hc_prefill_collapse_4stream<true, false><<<dim3(kHiddenDim / 1024U, n_tokens), dim3(256), 0, stream>>>(
                 hc_ws.d_xn_f32, bf16_ctx.tmp_y_bf16(), n_tokens, d_out_mixed);
         }
+        if (d_out_mixed_bf16 != nullptr) {
+            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            return cast_f32_to_bf16_gpu(
+                d_out_mixed, d_out_mixed_bf16, static_cast<std::size_t>(n_tokens) * kHiddenDim, stream);
+        }
         return hipGetLastError();
     }
 
-    k_hc_prefill_split_silu_inject<false><<<dim3(n_tokens), dim3(256), 0, stream>>>(
-        d_gate_scratch, down_rows, n_tokens, hc_ws.d_lo_f32, nullptr,
-        weights.has_inject ? d_out_inject : nullptr);
+    if (down_used_splitk4) {
+        k_hc_prefill_split_silu_inject<false, 4U><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+            d_gate_scratch, down_rows, n_tokens, hc_ws.d_lo_f32, nullptr, split_inj_ptr);
+    } else {
+        k_hc_prefill_split_silu_inject<false, 1U><<<dim3(n_tokens), dim3(256), 0, stream>>>(
+            d_gate_scratch, down_rows, n_tokens, hc_ws.d_lo_f32, nullptr, split_inj_ptr);
+    }
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     if (!weights.up_is_q8) {
@@ -1600,6 +1815,11 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
 
     k_hc_prefill_collapse_4stream<false><<<dim3(kHiddenDim / 1024U, n_tokens), dim3(256), 0, stream>>>(
         hc_ws.d_xn_f32, d_gate_scratch, n_tokens, d_out_mixed);
+    if (d_out_mixed_bf16 != nullptr) {
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+        return cast_f32_to_bf16_gpu(
+            d_out_mixed, d_out_mixed_bf16, static_cast<std::size_t>(n_tokens) * kHiddenDim, stream);
+    }
     return hipGetLastError();
 }
 

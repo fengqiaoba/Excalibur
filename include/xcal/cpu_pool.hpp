@@ -329,16 +329,23 @@ private:
     struct AsyncPleJob {
         const HostEmbdPle* self = nullptr;
         const int32_t* row_indices = nullptr;
+        const int32_t* tokens = nullptr;
         float* out_f32 = nullptr;
         uint32_t total_rows = 0;
+        uint32_t n_tokens = 0;
+        int32_t prev_minus2 = -1;
+        int32_t prev_minus1 = -1;
+        uint32_t tokens_per_tile = 4;
     };
     static void ple_tile_worker(uint32_t tile_idx, uint32_t worker_idx, bool is_p_core, void* ctx) noexcept;
+    static void ple_tok_tile_worker(uint32_t tile_idx, uint32_t worker_idx, bool is_p_core, void* ctx) noexcept;
 
     const PackLoader* pack_ = nullptr;
     Q8_0SView tok_embd_view_{};
     PleHashMeta ple_meta_{};
     const uint8_t* ple_table_base_ = nullptr;
     std::vector<int32_t> async_indices_;
+    std::vector<int32_t> async_tokens_;
     AsyncPleJob async_job_{};
 };
 

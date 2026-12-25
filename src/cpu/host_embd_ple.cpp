@@ -223,6 +223,76 @@ void HostEmbdPle::ple_tile_worker(uint32_t tile_idx,
     }
 }
 
+void HostEmbdPle::ple_tok_tile_worker(uint32_t tile_idx,
+                                      uint32_t /*worker_idx*/,
+                                      bool /*is_p_core*/,
+                                      void* ctx) noexcept {
+    const auto& job = *static_cast<const AsyncPleJob*>(ctx);
+    const uint32_t t_beg = tile_idx * job.tokens_per_tile;
+    const uint32_t t_end = std::min(job.n_tokens, t_beg + job.tokens_per_tile);
+    const uint32_t n_tok = t_end - t_beg;
+    if (n_tok == 0U) return;
+
+    const auto& meta = job.self->ple_meta_;
+    const int64_t eos = static_cast<int64_t>(meta.eos_token_id);
+    const int64_t img_tok = (meta.image_token_id != 0U) ? static_cast<int64_t>(meta.image_token_id) : eos;
+    const uint64_t m0 = meta.layer_multipliers[0];
+    const uint64_t m1 = meta.layer_multipliers[1];
+    const uint64_t m2 = meta.layer_multipliers[2];
+    const int32_t* tokens = job.tokens;
+    const uint8_t* base = job.self->ple_table_base_;
+
+    // Compute all 16*n_tok row indices on stack (n_tok <= 4 -> <= 64 ints = 256 B)
+    int32_t row_ids[64];
+    for (uint32_t lt = 0U; lt < n_tok; ++lt) {
+        const uint32_t i = t_beg + lt;
+        const int64_t ctx0 = (tokens[i] < 0) ? img_tok : static_cast<int64_t>(tokens[i]);
+        const int32_t p1 = (i >= 1U) ? tokens[i - 1U] : job.prev_minus1;
+        const int32_t p2 = (i >= 2U) ? tokens[i - 2U] : ((i == 1U) ? job.prev_minus1 : job.prev_minus2);
+        bool cut = false;
+        const int32_t t1 = cut ? -1 : p1;
+        cut = cut || (t1 < 0) || (static_cast<int64_t>(t1) == eos);
+        const int64_t ctx1 = cut ? eos : static_cast<int64_t>(t1);
+        const int32_t t2 = cut ? -1 : p2;
+        cut = cut || (t2 < 0) || (static_cast<int64_t>(t2) == eos);
+        const int64_t ctx2 = cut ? eos : static_cast<int64_t>(t2);
+        const uint64_t mixed2 = (static_cast<uint64_t>(ctx0) * m0) ^ (static_cast<uint64_t>(ctx1) * m1);
+        const uint64_t mixed3 = mixed2 ^ (static_cast<uint64_t>(ctx2) * m2);
+        int32_t* dst = row_ids + lt * kPleNumHeads;
+        for (uint32_t h = 0U; h < 8U; ++h) {
+            dst[h] = static_cast<int32_t>((mixed2 % meta.head_vocab_sizes[h]) + meta.head_offsets[h]);
+        }
+        for (uint32_t h = 8U; h < 16U; ++h) {
+            dst[h] = static_cast<int32_t>((mixed3 % meta.head_vocab_sizes[h]) + meta.head_offsets[h]);
+        }
+    }
+
+    const uint32_t n_rows = n_tok * kPleNumHeads;
+    const std::size_t out_row_base = static_cast<std::size_t>(t_beg) * kPleNumHeads;
+    constexpr uint32_t kPrefetchDist = 8U;
+#if defined(__x86_64__) || defined(_M_X64)
+    const uint32_t init_pf = std::min(n_rows, kPrefetchDist);
+    for (uint32_t r = 0U; r < init_pf; ++r) {
+        const uint8_t* p = base + static_cast<uint64_t>(row_ids[r]) * kPleRowBytes;
+        _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(p + 64), _MM_HINT_T0);
+        _mm_prefetch(reinterpret_cast<const char*>(p + 128), _MM_HINT_T0);
+    }
+#endif
+    for (uint32_t r = 0U; r < n_rows; ++r) {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (r + kPrefetchDist < n_rows) {
+            const uint8_t* p = base + static_cast<uint64_t>(row_ids[r + kPrefetchDist]) * kPleRowBytes;
+            _mm_prefetch(reinterpret_cast<const char*>(p), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p + 64), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p + 128), _MM_HINT_T0);
+        }
+#endif
+        dequant_ple_row_128(base, static_cast<uint64_t>(row_ids[r]),
+                            job.out_f32 + (out_row_base + r) * kPleHeadDim);
+    }
+}
+
 bool HostEmbdPle::dispatch_ple_async(const int32_t* tokens,
                                      uint32_t n_tokens,
                                      int32_t prev_minus2,
@@ -238,14 +308,33 @@ bool HostEmbdPle::dispatch_ple_async(const int32_t* tokens,
         return true;
     }
 
+    if (n_tokens >= 64U) {
+        async_tokens_.assign(tokens, tokens + n_tokens);
+        constexpr uint32_t kTokensPerTile = 4U;  // 64 PLE rows/tile -> 16x less atomic contention + 8-row prefetch
+        async_job_.self = this;
+        async_job_.row_indices = nullptr;
+        async_job_.tokens = async_tokens_.data();
+        async_job_.out_f32 = out_f32;
+        async_job_.total_rows = n_tokens * kPleNumHeads;
+        async_job_.n_tokens = n_tokens;
+        async_job_.prev_minus2 = prev_minus2;
+        async_job_.prev_minus1 = prev_minus1;
+        async_job_.tokens_per_tile = kTokensPerTile;
+        const uint32_t n_tiles = (n_tokens + kTokensPerTile - 1U) / kTokensPerTile;
+        pool.dispatch_tiles_async(&HostEmbdPle::ple_tok_tile_worker, &async_job_, n_tiles);
+        return true;
+    }
+
     const uint32_t total_rows = n_tokens * kPleNumHeads;
     async_indices_.resize(total_rows);
     compute_ple_row_indices(tokens, n_tokens, prev_minus2, prev_minus1, async_indices_.data());
 
     async_job_.self = this;
     async_job_.row_indices = async_indices_.data();
+    async_job_.tokens = nullptr;
     async_job_.out_f32 = out_f32;
     async_job_.total_rows = total_rows;
+    async_job_.n_tokens = n_tokens;
 
     constexpr uint32_t kRowsPerTile = 4U;
     const uint32_t n_tiles = (total_rows + kRowsPerTile - 1U) / kRowsPerTile;

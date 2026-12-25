@@ -554,20 +554,19 @@ __global__ __launch_bounds__(Threads, MinWgs) void k_wmma_iu8_dense_xor(
         }
     }
 
+    float* dst_plane = SplitK
+                           ? (out_f32 + static_cast<std::size_t>(blockIdx.y) * static_cast<std::size_t>(M) * N)
+                           : out_f32;
     if (__builtin_amdgcn_readfirstlane(full_tile ? 1U : 0U) != 0U) {
         #pragma unroll
         for (uint32_t m = 0; m < kMTiles; ++m) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const uint32_t gm = bm + wm + m * 16U + static_cast<uint32_t>(i * 2) + half;
-                float* row_dst = out_f32 + static_cast<std::size_t>(gm) * N + bn + wn + idx;
+                float* row_dst = dst_plane + static_cast<std::size_t>(gm) * N + bn + wn + idx;
                 #pragma unroll
                 for (uint32_t n = 0; n < kNTiles; ++n) {
-                    if constexpr (SplitK) {
-                        atomicAdd(&row_dst[n * 16U], acc[m][n][i]);
-                    } else {
-                        row_dst[n * 16U] = acc[m][n][i];
-                    }
+                    row_dst[n * 16U] = acc[m][n][i];
                 }
             }
         }
@@ -582,11 +581,7 @@ __global__ __launch_bounds__(Threads, MinWgs) void k_wmma_iu8_dense_xor(
                     for (uint32_t n = 0; n < kNTiles; ++n) {
                         const uint32_t gn = bn + wn + n * 16U + idx;
                         if (gn < N) {
-                            if constexpr (SplitK) {
-                                atomicAdd(&out_f32[static_cast<std::size_t>(gm) * N + gn], acc[m][n][i]);
-                            } else {
-                                out_f32[static_cast<std::size_t>(gm) * N + gn] = acc[m][n][i];
-                            }
+                            dst_plane[static_cast<std::size_t>(gm) * N + gn] = acc[m][n][i];
                         }
                     }
                 }
@@ -1181,20 +1176,46 @@ __global__ __launch_bounds__(256, 2) void k_wmma_iu8_grouped_gate_up_swiglu_v4(
             da_reg[0] = d_lo.x; da_reg[1] = d_lo.y; da_reg[2] = d_lo.z; da_reg[3] = d_lo.w;
             da_reg[4] = d_hi.x; da_reg[5] = d_hi.y; da_reg[6] = d_hi.z; da_reg[7] = d_hi.w;
 
+            v4i rb0[4];
+            v4i rb1[4];
+            float db[4];
+            v8i ci[4];
             #pragma unroll
             for (uint32_t n = 0; n < 4U; ++n) {
                 const uint32_t c = wn + n * 16U + idx;
-                const v4i rb0 = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u0)]);
-                const v4i rb1 = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u1)]);
-                const float dbv = s_db[sb][c];
-                v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
-                ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra0, true, rb0, ci, false);
-                ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra1, true, rb1, ci, false);
+                rb0[n] = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u0)]);
+                ci[n] = v8i{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            #pragma unroll
+            for (uint32_t n = 0; n < 4U; ++n) {
+                const uint32_t c = wn + n * 16U + idx;
+                rb1[n] = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u1)]);
+                db[n] = s_db[sb][c];
+                ci[n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra0, true, rb0[n], ci[n], false);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (uint32_t n = 0; n < 4U; ++n) {
+                ci[n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra1, true, rb1[n], ci[n], false);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (uint32_t np = 0; np < 4U; np += 2U) {
+                const float db0 = db[np];
+                const float db1 = db[np + 1U];
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    acc[n][i] += static_cast<float>(ci[i]) * (da_reg[i] * dbv);
+                for (int i = 0; i < 8; i += 2) {
+                    const float s00 = da_reg[i]     * db0;
+                    const float s11 = da_reg[i + 1] * db1;
+                    const float s01 = da_reg[i + 1] * db0;
+                    const float s10 = da_reg[i]     * db1;
+                    acc[np][i]         += static_cast<float>(ci[np][i])         * s00;
+                    acc[np + 1][i + 1] += static_cast<float>(ci[np + 1][i + 1]) * s11;
+                    acc[np][i + 1]     += static_cast<float>(ci[np][i + 1])     * s01;
+                    acc[np + 1][i]     += static_cast<float>(ci[np + 1][i])     * s10;
                 }
             }
+            __builtin_amdgcn_sched_barrier(0);
         }
 
         if (next_k < kK) {
@@ -1397,20 +1418,46 @@ __global__ __launch_bounds__(256, 2) void k_wmma_iu8_grouped_down_scatter_v4(
             da_reg[0] = d_lo.x; da_reg[1] = d_lo.y; da_reg[2] = d_lo.z; da_reg[3] = d_lo.w;
             da_reg[4] = d_hi.x; da_reg[5] = d_hi.y; da_reg[6] = d_hi.z; da_reg[7] = d_hi.w;
 
+            v4i rb0[4];
+            v4i rb1[4];
+            float db[4];
+            v8i ci[4];
             #pragma unroll
             for (uint32_t n = 0; n < 4U; ++n) {
                 const uint32_t c = wn + n * 16U + idx;
-                const v4i rb0 = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u0)]);
-                const v4i rb1 = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u1)]);
-                const float dbv = s_db[sb][c];
-                v8i ci = {0, 0, 0, 0, 0, 0, 0, 0};
-                ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra0, true, rb0, ci, false);
-                ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra1, true, rb1, ci, false);
+                rb0[n] = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u0)]);
+                ci[n] = v8i{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            #pragma unroll
+            for (uint32_t n = 0; n < 4U; ++n) {
+                const uint32_t c = wn + n * 16U + idx;
+                rb1[n] = __builtin_bit_cast(v4i, s_b[c][xor_swizzle_u4<kU4PerRow>(c, u1)]);
+                db[n] = s_db[sb][c];
+                ci[n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra0, true, rb0[n], ci[n], false);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (uint32_t n = 0; n < 4U; ++n) {
+                ci[n] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, ra1, true, rb1[n], ci[n], false);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (uint32_t np = 0; np < 4U; np += 2U) {
+                const float db0 = db[np];
+                const float db1 = db[np + 1U];
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    acc[n][i] += static_cast<float>(ci[i]) * (da_reg[i] * dbv);
+                for (int i = 0; i < 8; i += 2) {
+                    const float s00 = da_reg[i]     * db0;
+                    const float s11 = da_reg[i + 1] * db1;
+                    const float s01 = da_reg[i + 1] * db0;
+                    const float s10 = da_reg[i]     * db1;
+                    acc[np][i]         += static_cast<float>(ci[np][i])         * s00;
+                    acc[np + 1][i + 1] += static_cast<float>(ci[np + 1][i + 1]) * s11;
+                    acc[np][i + 1]     += static_cast<float>(ci[np][i + 1])     * s01;
+                    acc[np + 1][i]     += static_cast<float>(ci[np + 1][i])     * s10;
                 }
             }
+            __builtin_amdgcn_sched_barrier(0);
         }
 
         if (next_k < kK) {
@@ -1680,6 +1727,7 @@ __global__ __launch_bounds__(Threads, MinWgs) void k_wmma_iu8_grouped_down_scatt
 #endif
 }
 
+
 __global__ __launch_bounds__(256, 4) void k_add_tensors_f32(
     const float* __restrict__ a,
     const float* __restrict__ b,
@@ -1701,12 +1749,23 @@ __global__ __launch_bounds__(256, 4) void k_moe_f32_to_i32_q22_inplace(
     float* __restrict__ buf,
     std::size_t count) {
 #if defined(__HIP_DEVICE_COMPILE__)
+    const std::size_t vec_cnt = count >> 2U;
     const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    auto* f4 = reinterpret_cast<float4*>(buf);
+    auto* i4 = reinterpret_cast<int4*>(buf);
+    for (std::size_t i = tid; i < vec_cnt; i += stride) {
+        const float4 v = f4[i];
+        i4[i] = make_int4(
+            __float2int_rn(fminf(fmaxf(v.x, -56.0f), 56.0f) * 4194304.0f),
+            __float2int_rn(fminf(fmaxf(v.y, -56.0f), 56.0f) * 4194304.0f),
+            __float2int_rn(fminf(fmaxf(v.z, -56.0f), 56.0f) * 4194304.0f),
+            __float2int_rn(fminf(fmaxf(v.w, -56.0f), 56.0f) * 4194304.0f));
+    }
+    const std::size_t tail = vec_cnt << 2U;
     auto* ibuf = reinterpret_cast<int32_t*>(buf);
-    for (std::size_t i = tid; i < count; i += stride) {
-        const float clamped = fminf(fmaxf(buf[i], -56.0f), 56.0f);
-        ibuf[i] = __float2int_rn(clamped * 4194304.0f);
+    for (std::size_t i = tail + tid; i < count; i += stride) {
+        ibuf[i] = __float2int_rn(fminf(fmaxf(buf[i], -56.0f), 56.0f) * 4194304.0f);
     }
 #else
     (void)buf; (void)count;
@@ -1743,10 +1802,21 @@ __global__ __launch_bounds__(256, 4) void k_moe_i32_q22_to_f32_inplace(
     std::size_t count) {
 #if defined(__HIP_DEVICE_COMPILE__)
     constexpr float kInvQ22 = 1.0f / 4194304.0f;
+    const std::size_t vec_cnt = count >> 2U;
     const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * 256U + threadIdx.x;
     const std::size_t stride = static_cast<std::size_t>(gridDim.x) * 256U;
+    const auto* i4 = reinterpret_cast<const int4*>(buf);
+    auto* f4 = reinterpret_cast<float4*>(buf);
+    for (std::size_t i = tid; i < vec_cnt; i += stride) {
+        const int4 q = i4[i];
+        f4[i] = make_float4(static_cast<float>(q.x) * kInvQ22,
+                            static_cast<float>(q.y) * kInvQ22,
+                            static_cast<float>(q.z) * kInvQ22,
+                            static_cast<float>(q.w) * kInvQ22);
+    }
+    const std::size_t tail = vec_cnt << 2U;
     const auto* ibuf = reinterpret_cast<const int32_t*>(buf);
-    for (std::size_t i = tid; i < count; i += stride) {
+    for (std::size_t i = tail + tid; i < count; i += stride) {
         buf[i] = static_cast<float>(ibuf[i]) * kInvQ22;
     }
 #else
@@ -1786,7 +1856,8 @@ void launch_iu8_dense_arm(int arm,
     const uint32_t N = d_w.rows;
     const uint32_t K = d_w.cols;
     const int eff_arm =
-        ((K % 128U) != 0U && arm == 4) ? 5 : (((K % 64U) != 0U && arm >= 1) ? 0 : arm);
+        (arm == 104) ? 104 :
+        (((K % 128U) != 0U && arm == 4) ? 5 : (((K % 64U) != 0U && arm >= 1) ? 0 : arm));
     auto grid2d = [&](uint32_t bm, uint32_t bn) -> uint32_t {
         return ((M + bm - 1U) / bm) * ((N + bn - 1U) / bn);
     };
@@ -1811,6 +1882,13 @@ void launch_iu8_dense_arm(int arm,
                 <<<dim3(grid2d(64, 128)), dim3(256), 0, stream>>>(
                     d_x_qs, d_x_d, d_w.qs_plane, d_w.d_plane, d_out, M, N, K);
             break;
+        case 104: {
+            const uint32_t g2d = grid2d(64, 128);
+            k_wmma_iu8_dense_xor<64, 128, 128, 256, 4, false, true, true>
+                <<<dim3(g2d, 4U), dim3(256), 0, stream>>>(
+                    d_x_qs, d_x_d, d_w.qs_plane, d_w.d_plane, d_out, M, N, K);
+            break;
+        }
         case 4: {
             const uint32_t g2d = grid2d(64, 128);
             k_wmma_iu8_dense_xor<64, 128, 128, 256, 4, false, true, false>
@@ -2681,7 +2759,7 @@ hipError_t moe_f32_to_i32_inplace_gpu(float* d_buf_f32,
     if (n_tokens == 0U) return hipSuccess;
     if (!d_buf_f32) return hipErrorInvalidValue;
     const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
-    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>(((cnt >> 2U) + 255U) / 256U, 1920U));
     k_moe_f32_to_i32_q22_inplace<<<dim3(grid), dim3(256), 0, stream>>>(d_buf_f32, cnt);
     return hipGetLastError();
 }
@@ -2692,7 +2770,7 @@ hipError_t moe_i32_to_f32_inplace_gpu(float* d_buf_f32,
     if (n_tokens == 0U) return hipSuccess;
     if (!d_buf_f32) return hipErrorInvalidValue;
     const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
-    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+    const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>(((cnt >> 2U) + 255U) / 256U, 1920U));
     k_moe_i32_q22_to_f32_inplace<<<dim3(grid), dim3(256), 0, stream>>>(d_buf_f32, cnt);
     return hipGetLastError();
 }
@@ -3034,7 +3112,7 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
         }
 
         const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
-        const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+        const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>(((cnt >> 2U) + 255U) / 256U, 1920U));
         if (any_active_cold) {
             std::vector<int32_t> h_cpu_fb;
             int32_t* h_cpu_i32 = nullptr;
@@ -3194,7 +3272,7 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
         if (d_ffn_out_f32 != nullptr) {
             if (shexp_done) {
                 const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
-                const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+                const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>(((cnt >> 2U) + 255U) / 256U, 1920U));
                 k_add_tensors_f32<<<dim3(grid), dim3(256), 0, stream_compute>>>(
                     d_moe_out_f32, ws.d_shexp_out, cnt, d_ffn_out_f32);
                 XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
@@ -3217,7 +3295,7 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
             d_shexp_unscaled_out_f32, bf16_rounding, stream_compute));
         if (d_ffn_out_f32 != nullptr) {
             const std::size_t cnt = static_cast<std::size_t>(n_tokens) * kHiddenDim;
-            const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>((cnt + 255U) / 256U, 480U));
+            const uint32_t grid = static_cast<uint32_t>(std::min<std::size_t>(((cnt >> 2U) + 255U) / 256U, 1920U));
             k_add_tensors_f32<<<dim3(grid), dim3(256), 0, stream_compute>>>(
                 d_moe_out_f32, ws.d_shexp_out, cnt, d_ffn_out_f32);
             XCAL_HIP_RETURN_IF_ERR(hipGetLastError());

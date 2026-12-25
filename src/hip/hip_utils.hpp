@@ -281,6 +281,38 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE void unpack_q8x8_to_f32(
     out[7] = static_cast<float>(static_cast<int8_t>(x1 >> 24)) * scale;
 }
 
+XCAL_DEVICE XCAL_ALWAYS_INLINE uint4 unpack_q8x8_to_f16x8_u4_h(
+    const uint2& qv, uint16_t scale_f16_bits) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using v2h = _Float16 __attribute__((ext_vector_type(2)));
+    const _Float16 hs = __builtin_bit_cast(_Float16, scale_f16_bits);
+    const v2h vs = {hs, hs};
+    const int32_t x0 = static_cast<int32_t>(qv.x);
+    const int32_t x1 = static_cast<int32_t>(qv.y);
+    const v2h p0 = v2h{static_cast<_Float16>(static_cast<int8_t>(x0)),
+                       static_cast<_Float16>(static_cast<int8_t>(x0 >> 8))} * vs;
+    const v2h p1 = v2h{static_cast<_Float16>(static_cast<int8_t>(x0 >> 16)),
+                       static_cast<_Float16>(static_cast<int8_t>(x0 >> 24))} * vs;
+    const v2h p2 = v2h{static_cast<_Float16>(static_cast<int8_t>(x1)),
+                       static_cast<_Float16>(static_cast<int8_t>(x1 >> 8))} * vs;
+    const v2h p3 = v2h{static_cast<_Float16>(static_cast<int8_t>(x1 >> 16)),
+                       static_cast<_Float16>(static_cast<int8_t>(x1 >> 24))} * vs;
+    return uint4{__builtin_bit_cast(uint32_t, p0),
+                 __builtin_bit_cast(uint32_t, p1),
+                 __builtin_bit_cast(uint32_t, p2),
+                 __builtin_bit_cast(uint32_t, p3)};
+#else
+    float f[8];
+    unpack_q8x8_to_f32(qv, fp16_t{scale_f16_bits}.to_f32(), f);
+    uint4 r;
+    r.x = static_cast<uint32_t>(dev_f32_to_f16_bits(f[0])) | (static_cast<uint32_t>(dev_f32_to_f16_bits(f[1])) << 16U);
+    r.y = static_cast<uint32_t>(dev_f32_to_f16_bits(f[2])) | (static_cast<uint32_t>(dev_f32_to_f16_bits(f[3])) << 16U);
+    r.z = static_cast<uint32_t>(dev_f32_to_f16_bits(f[4])) | (static_cast<uint32_t>(dev_f32_to_f16_bits(f[5])) << 16U);
+    r.w = static_cast<uint32_t>(dev_f32_to_f16_bits(f[6])) | (static_cast<uint32_t>(dev_f32_to_f16_bits(f[7])) << 16U);
+    return r;
+#endif
+}
+
 XCAL_DEVICE XCAL_ALWAYS_INLINE uint4 unpack_q8x8_to_f16x8_u4(
     const uint2& qv, float scale) noexcept {
     float f[8];

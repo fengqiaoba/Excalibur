@@ -512,6 +512,7 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
                               hipStream_t stream = nullptr,
                               const float* d_combine_block_out = nullptr,
                               const float* d_combine_inject = nullptr,
-                              float* d_res_hc_inout = nullptr) noexcept;
+                              float* d_res_hc_inout = nullptr,
+                              bf16_t* d_out_mixed_bf16 = nullptr) noexcept;
 
 }  // namespace xcal

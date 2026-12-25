@@ -427,6 +427,12 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
         h_ple_embd_ = h_ple_embd_buf_.data();
         h_last_logits_ = h_last_logits_buf_.data();
     }
+    if (stream_ple_h2d_ == nullptr) {
+        (void)hipStreamCreateWithFlags(&stream_ple_h2d_, hipStreamNonBlocking);
+    }
+    if (ev_ple_ready_ == nullptr) {
+        (void)hipEventCreateWithFlags(&ev_ple_ready_, hipEventDisableTiming);
+    }
 
     if (defers_bf16_vram(cfg_)) {
         if (!bf16_ctx_.init_deferred(cfg_.max_chunk_tokens)) {
@@ -558,6 +564,14 @@ void PrefillPipeline::release() noexcept {
     owned_vram_.release();
     std::vector<float>().swap(h_tok_embd_buf_);
     std::vector<float>().swap(h_ple_embd_buf_);
+    if (ev_ple_ready_ != nullptr) {
+        (void)hipEventDestroy(ev_ple_ready_);
+        ev_ple_ready_ = nullptr;
+    }
+    if (stream_ple_h2d_ != nullptr) {
+        (void)hipStreamDestroy(stream_ple_h2d_);
+        stream_ple_h2d_ = nullptr;
+    }
     std::vector<float>().swap(h_last_logits_buf_);
     scratch_ = PrefillScratchLayout{};
     h_tok_embd_ = nullptr;
@@ -1325,26 +1339,32 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         return true;
     };
 
-    // 1. Host token embedding + blk.1 PLE N-gram lookup across all micro-chunks -> VRAM macro slabs
+    // 1. Host token embedding -> VRAM macro slab; overlap blk.1 PLE lookup on 14 CPU cores with GPU Layer 0!
     const auto embd_t0 = std::chrono::steady_clock::now();
+    const bool use_async_ple = (stream_ple_h2d_ != nullptr && ev_ple_ready_ != nullptr);
     PlePrefillStateGpu ple_hist_cursor = views.ple_state;
     for (uint32_t off = 0U; off < n_tokens; off += cmax) {
         const uint32_t cn = std::min<uint32_t>(cmax, n_tokens - off);
-        if (!views.host_embd->lookup_token_embd(h_macro_tokens + off, cn, h_tok_embd_, views.cpu_pool) ||
-            !views.host_embd->lookup_ple_sync(h_macro_tokens + off, cn,
-                                              ple_hist_cursor.prev_tok_minus2,
-                                              ple_hist_cursor.prev_tok_minus1,
-                                              h_ple_embd_, views.cpu_pool)) {
-            return set_err(err_out, "PrefillPipeline::prefill_macro_batch: host embd/PLE lookup failed");
+        if (!views.host_embd->lookup_token_embd(h_macro_tokens + off, cn, h_tok_embd_, views.cpu_pool)) {
+            return set_err(err_out, "PrefillPipeline::prefill_macro_batch: host token embd lookup failed");
         }
-        ple_advance_token_history(ple_hist_cursor, h_macro_tokens + off, cn);
-
         const std::size_t tb = static_cast<std::size_t>(cn) * kHiddenDim * sizeof(float);
-        const std::size_t pb = static_cast<std::size_t>(cn) * kPleTotalDim * sizeof(float);
-        if (!bounced_h2d(scratch_.d_tok_embd, h_tok_embd_, tb, "macro_h2d(tok_embd)") ||
-            !bounced_h2d(scratch_.d_ple_embd_macro + static_cast<std::size_t>(off) * kPleTotalDim,
-                         h_ple_embd_, pb, "macro_h2d(ple_embd)")) {
+        if (!bounced_h2d(scratch_.d_tok_embd, h_tok_embd_, tb, "macro_h2d(tok_embd)")) {
             return false;
+        }
+        if (!use_async_ple) {
+            if (!views.host_embd->lookup_ple_sync(h_macro_tokens + off, cn,
+                                                  ple_hist_cursor.prev_tok_minus2,
+                                                  ple_hist_cursor.prev_tok_minus1,
+                                                  h_ple_embd_, views.cpu_pool)) {
+                return set_err(err_out, "PrefillPipeline::prefill_macro_batch: host PLE lookup failed");
+            }
+            ple_advance_token_history(ple_hist_cursor, h_macro_tokens + off, cn);
+            const std::size_t pb = static_cast<std::size_t>(cn) * kPleTotalDim * sizeof(float);
+            if (!bounced_h2d(scratch_.d_ple_embd_macro + static_cast<std::size_t>(off) * kPleTotalDim,
+                             h_ple_embd_, pb, "macro_h2d(ple_embd)")) {
+                return false;
+            }
         }
         float* d_res_dst = scratch_.d_res_hc_macro + static_cast<std::size_t>(off) * kHcTotalWidth;
         for (uint32_t s = 0; s < kHcStreams; ++s) {
@@ -1456,7 +1476,55 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
     const int moe_arm = (n_tokens >= 1024U) ? 4 : 1;  // v4 VGPR-pipelined 64x128x128 (49T class!)
 
     // 3. Layer-major 40-layer loop: micro-chunked PLE/HC/GDN/QSA/Router/Shexp + full-macro MoE!
+    // Layer 0 kernels enqueue in <1 ms on CPU; immediately after il==0 enqueues, CPU computes + streams
+    // blk.1 PLE chunks on stream_ple_h2d_ IN PARALLEL with Layer 0 GPU execution (0 extra RAM, 0 GPU bubble!).
+    auto bounced_h2d_ple = [&](void* dst, const void* src, std::size_t nbytes, const char* label) -> bool {
+        if (h_bounce == nullptr || bounce_cap == 0U) {
+            return check_hip_err(hipMemcpyAsync(dst, src, nbytes, hipMemcpyHostToDevice, stream_ple_h2d_),
+                                 label, err_out);
+        }
+        auto* dst_b = static_cast<uint8_t*>(dst);
+        const auto* src_b = static_cast<const uint8_t*>(src);
+        std::size_t boff = 0;
+        while (boff < nbytes) {
+            const std::size_t step = std::min(bounce_cap, nbytes - boff);
+            std::memcpy(h_bounce, src_b + boff, step);
+            if (!check_hip_err(hipMemcpyAsync(dst_b + boff, h_bounce, step, hipMemcpyHostToDevice, stream_ple_h2d_),
+                               label, err_out) ||
+                !check_hip_err(hipStreamSynchronize(stream_ple_h2d_), label, err_out)) {
+                return false;
+            }
+            boff += step;
+        }
+        return true;
+    };
+
     for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
+        if (il == 1U && use_async_ple) {
+            const auto ple_w0 = std::chrono::steady_clock::now();
+            PlePrefillStateGpu ple_c = views.ple_state;
+            for (uint32_t off = 0U; off < n_tokens; off += cmax) {
+                const uint32_t cn = std::min<uint32_t>(cmax, n_tokens - off);
+                if (!views.host_embd->lookup_ple_sync(h_macro_tokens + off, cn,
+                                                      ple_c.prev_tok_minus2,
+                                                      ple_c.prev_tok_minus1,
+                                                      h_ple_embd_, views.cpu_pool)) {
+                    return set_err(err_out, "PrefillPipeline::prefill_macro_batch: overlapped PLE lookup failed");
+                }
+                ple_advance_token_history(ple_c, h_macro_tokens + off, cn);
+                const std::size_t pb = static_cast<std::size_t>(cn) * kPleTotalDim * sizeof(float);
+                if (!bounced_h2d_ple(scratch_.d_ple_embd_macro + static_cast<std::size_t>(off) * kPleTotalDim,
+                                     h_ple_embd_, pb, "macro_h2d(ple_embd_ovl)")) {
+                    return false;
+                }
+            }
+            if (!check_hip_err(hipEventRecord(ev_ple_ready_, stream_ple_h2d_), "ple_ev_rec", err_out) ||
+                !check_hip_err(hipStreamWaitEvent(stream, ev_ple_ready_, 0), "ple_ev_wait", err_out)) {
+                return false;
+            }
+            const auto ple_w1 = std::chrono::steady_clock::now();
+            tm.embd_ple_ms += std::chrono::duration<double, std::milli>(ple_w1 - ple_w0).count();
+        }
         const PrefillLayerWeightsGpu& lw = views.layers[il];
         const bool is_qsa_il = !is_gdn_layer(il);
         if (is_qsa_il) {
@@ -1520,13 +1588,16 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             const float* prev_inj_c = fuse_prev_ffn
                 ? (scratch_.d_hc_inject_macro + static_cast<std::size_t>(off) * kHcStreams)
                 : nullptr;
+            const bool emit_attn_bf16 =
+                cfg_.use_m61_dual_track_bf16_proj && (cn <= bf16_ctx_.max_tokens());
             if (!check_hip_err(run_phase_begin(1, stream), "hc_attn_begin", err_out) ||
                 !check_hip_err(hc_mix_prefill_gpu(bf16_ctx_, d_res_c, cn, lw.hc_attn,
                                                   scratch_.hc_ws, scratch_.d_hc_gate_scratch,
                                                   scratch_.d_hc_mixed, scratch_.d_hc_inject,
                                                   eps, cfg_.bf16_backend, cfg_.bf16_rounding,
                                                   cfg_.q8_scale_mode, stream,
-                                                  prev_ffn_c, prev_inj_c, fuse_prev_ffn ? d_res_c : nullptr),
+                                                  prev_ffn_c, prev_inj_c, fuse_prev_ffn ? d_res_c : nullptr,
+                                                  emit_attn_bf16 ? bf16_ctx_.tmp_x_bf16() : nullptr),
                                "hc_mix_prefill(attn)", err_out) ||
                 !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_attn_end", err_out)) {
                 return false;
@@ -1547,9 +1618,10 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                      cn >= 512U && cn <= bf16_ctx_.max_tokens());
                 if (cfg_.use_m61_dual_track_bf16_proj) {
                     if (gdn_direct_bf16) {
-                        if (!check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
-                                                                static_cast<std::size_t>(cn) * kHiddenDim, stream),
-                                           "cast_bf16(gdn_x)", err_out) ||
+                        if ((!emit_attn_bf16 &&
+                             !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                                 static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                                            "cast_bf16(gdn_x)", err_out)) ||
                             !check_hip_err(gemm_bf16_prefill_bf16io_gpu(
                                                bf16_ctx_, lw.gdn.w_qkv_gate_bf16,
                                                kGdnQkvGateWidth, kHiddenDim,
@@ -1635,10 +1707,11 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                     const bool qg_direct_bf16 =
                         (cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
                          cn >= 512U && cn <= bf16_ctx_.max_tokens());
-                    // Pre-cast d_hc_mixed -> tmp_x_bf16 ONCE across all 4-5 QSA projections!
-                    if (!check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
-                                                            static_cast<std::size_t>(cn) * kHiddenDim, stream),
-                                       "cast_bf16(qsa_x)", err_out) ||
+                    // Pre-cast d_hc_mixed -> tmp_x_bf16 ONCE across all 4-5 QSA projections (already emitted by HC!)
+                    if ((!emit_attn_bf16 &&
+                         !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                             static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                                        "cast_bf16(qsa_x)", err_out)) ||
                         !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_k_bf16,
                                                                        kAttnKVWidth, kHiddenDim, cn,
                                                                        scratch_.qsa_ws.d_k_proj,
@@ -1731,13 +1804,15 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
 
             // 3d. Fused Post-attention HC combine + pre-FFN HC mix (0 extra 32 MiB read!)
             float* d_inj_c = scratch_.d_hc_inject_macro + static_cast<std::size_t>(off) * kHcStreams;
+            const bool emit_ffn_bf16 = (cn <= bf16_ctx_.max_tokens());
             if (!check_hip_err(run_phase_begin(1, stream), "hc_ffn_begin", err_out) ||
                 !check_hip_err(hc_mix_prefill_gpu(bf16_ctx_, d_res_c, cn, lw.hc_ffn,
                                                   scratch_.hc_ws, scratch_.d_hc_gate_scratch,
                                                   scratch_.d_hc_mixed, d_inj_c,
                                                   eps, cfg_.bf16_backend, cfg_.bf16_rounding,
                                                   cfg_.q8_scale_mode, stream,
-                                                  scratch_.d_sublayer_out, scratch_.d_hc_inject, d_res_c),
+                                                  scratch_.d_sublayer_out, scratch_.d_hc_inject, d_res_c,
+                                                  emit_ffn_bf16 ? bf16_ctx_.tmp_x_bf16() : nullptr),
                                "hc_mix_prefill(ffn_fused)", err_out) ||
                 !check_hip_err(run_phase_end(1, stream, &tm.hc_ms), "hc_ffn_end", err_out)) {
                 return false;
@@ -1751,9 +1826,10 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                                    scratch_.d_x_d_macro + static_cast<std::size_t>(off) * (kHiddenDim / kQ8BlockSize),
                                    cfg_.q8_scale_mode, stream),
                                "quantize_act_q8(macro)", err_out) ||
-                !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
-                                                    static_cast<std::size_t>(cn) * kHiddenDim, stream),
-                               "cast_bf16(ffn_x)", err_out) ||
+                (!emit_ffn_bf16 &&
+                 !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                     static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                                "cast_bf16(ffn_x)", err_out)) ||
                 !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.w_ffn_gate_inp_bf16,
                                                                kNumExperts, kHiddenDim, cn,
                                                                scratch_.moe_ws.d_logits_256,

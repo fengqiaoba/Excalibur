@@ -496,6 +496,8 @@ private:
     // Pageable host IO staging buffers (used when `cfg_.use_pinned_io_staging == false`, 0 B GTT).
     std::vector<float> h_tok_embd_buf_;
     std::vector<float> h_ple_embd_buf_;
+    hipStream_t stream_ple_h2d_ = nullptr;
+    hipEvent_t ev_ple_ready_ = nullptr;
     std::vector<float> h_last_logits_buf_;
 
     float* h_tok_embd_ = nullptr;

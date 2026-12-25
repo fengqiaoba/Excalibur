@@ -373,17 +373,25 @@ struct QsaColdKvContext {
     CpuThreadPool* cpu_pool = nullptr;
     bool defer_host_kv_mirror = false;
     bool persistent_layer_mode = false;
+    bool gpu_p2s_ready = false;
+    uint32_t layer_max_evict_pools = 0;
     std::vector<int32_t> pool_to_slot;
     std::vector<int32_t> h_top512_scratch;
     std::vector<uint32_t> new_pools_scratch;
     uint32_t n_staged = 0;
     uint32_t p2s_synced_staged = 0;
     hipEvent_t dma_ev[2] = {nullptr, nullptr};
+    hipStream_t stream_cold_dma = nullptr;
+    hipEvent_t ev_dedup_ready = nullptr;
+    hipEvent_t ev_cold_ready = nullptr;
+    hipEvent_t ev_qsa_kv_ready = nullptr;
 
     void reset_layer(uint32_t max_evict_pools) {
         pool_to_slot.assign(max_evict_pools, -1);
+        layer_max_evict_pools = max_evict_pools;
         n_staged = 0;
         p2s_synced_staged = 0;
+        gpu_p2s_ready = false;
     }
 };
 
@@ -393,6 +401,43 @@ hipError_t qsa_mirror_host_kv_range_gpu(QsaKvCacheGpu& kv_cache,
                                         hipStream_t stream,
                                         hipEvent_t* opt_ev2 = nullptr,
                                         CpuThreadPool* opt_pool = nullptr) noexcept;
+
+// Split-stage >32K QSA prefill helpers (overlap cold-KV gather + H2D with K/V/Q_gate + QKV norm):
+hipError_t qsa_prefill_indexer_dedup_stage_gpu(uint32_t pos_start,
+                                               uint32_t n_tokens,
+                                               const QsaPrefillWeightsGpu& weights,
+                                               QsaKvCacheGpu& kv_cache,
+                                               QsaPrefillWorkspaceGpu& ws,
+                                               const float* d_idx_k_raw,
+                                               const float* d_idx_q_raw,
+                                               const int32_t* d_inp_pos_4d,
+                                               float eps,
+                                               hipStream_t stream,
+                                               QsaColdKvContext& cold_ctx) noexcept;
+
+hipError_t qsa_prefill_qkv_norm_stage_gpu(uint32_t pos_start,
+                                          uint32_t n_tokens,
+                                          const QsaPrefillWeightsGpu& weights,
+                                          QsaKvCacheGpu& kv_cache,
+                                          QsaPrefillWorkspaceGpu& ws,
+                                          const float* d_q_gate_full,
+                                          const bf16_t* d_q_gate_bf16,
+                                          const float* d_k_raw,
+                                          const float* d_v_raw,
+                                          const int32_t* d_inp_pos_4d,
+                                          QsaFa2AccumMode accum_mode,
+                                          float eps,
+                                          hipStream_t stream) noexcept;
+
+hipError_t qsa_prefill_cold_stage_and_fa2_gpu(uint32_t pos_start,
+                                              uint32_t n_tokens,
+                                              QsaKvCacheGpu& kv_cache,
+                                              QsaPrefillWorkspaceGpu& ws,
+                                              float* d_out_attn_gated,
+                                              bf16_t* d_out_bf16_direct,
+                                              QsaFa2AccumMode accum_mode,
+                                              hipStream_t stream,
+                                              QsaColdKvContext& cold_ctx) noexcept;
 
 hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                uint32_t n_tokens,

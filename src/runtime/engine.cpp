@@ -3744,6 +3744,7 @@ struct Engine::Impl {
     void* d_decode_cold_kv_slab_ = nullptr;
     std::size_t decode_cold_kv_slab_bytes_ = 0;
     bool in_prefill_session_ = false;
+    bool prefill_session_need_cold_kv_ = false;
     uint32_t active_evict_start_slot_ = 0xffffffffU;
     bool prefill_session_has_counts_ = false;
     std::array<uint32_t, kNumBackboneLayers * kNumExperts> prefill_session_expert_counts_{};
@@ -6272,6 +6273,7 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
         return;
     }
     impl_->in_prefill_session_ = true;
+    impl_->prefill_session_need_cold_kv_ = need_cold_kv;
     impl_->prefill_session_has_counts_ = false;
     impl_->prefill_session_expert_counts_.fill(0U);
     impl_->active_evict_start_slot_ = 0xffffffffU;
@@ -6360,6 +6362,7 @@ void Engine::end_prefill_session(bool adapt_experts) noexcept {
         return;
     }
     impl_->in_prefill_session_ = false;
+    impl_->prefill_session_need_cold_kv_ = false;
     if (adapt_experts && impl_->online_lfu_ && impl_->cfg_.lfu_batch_max_swaps > 0U &&
         impl_->prefill_session_has_counts_) {
         const auto* ta = impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr;
@@ -6617,6 +6620,8 @@ bool Engine::prefill_tokens(const int32_t* tokens,
              impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
         const uint32_t win_pf = impl_->state_mgr_.vram_kv_window();
         const bool need_cold_slab = has_host_kv_pf && ((pos_start + n_tokens) > win_pf);
+        req.force_host_kv_mirror =
+            has_host_kv_pf && (need_cold_slab || (impl_->in_prefill_session_ && impl_->prefill_session_need_cold_kv_));
         if (need_cold_slab && impl_->host_kv_synced_len_ < pos_start) {
             if (!impl_->mirror_host_kv_up_to(pos_start, /*include_mtp=*/false)) {
                 return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
@@ -6652,7 +6657,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
             return false;
         }
         impl_->last_prefill_timing_ = pf_res.timings;
-        if (!has_host_kv_pf || (pos_start + n_tokens) > win_pf) {
+        if (!has_host_kv_pf || (pos_start + n_tokens) > win_pf || req.force_host_kv_mirror) {
             impl_->host_kv_synced_len_ = pos_start + n_tokens;
         }
         {

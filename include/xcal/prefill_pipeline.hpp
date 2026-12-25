@@ -3,11 +3,14 @@
 #include <hip/hip_runtime_api.h>
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "xcal/config.hpp"
@@ -149,6 +152,7 @@ struct PrefillRequestOptions {
     float* d_last_logits_out = nullptr;        // Optional device [kVocabSize=248320] FP32
     float* h_all_nextn_out = nullptr;          // Optional host [n_tokens, 8192] FP32 for MtpDrafter
     float* d_all_nextn_out = nullptr;          // Optional device [n_tokens, 8192] FP32
+    bool force_host_kv_mirror = false;         // Mirror host KV even before first 32K ring wrap (async overlapped)
 };
 
 struct PrefillResult {
@@ -483,6 +487,10 @@ private:
     hipError_t run_phase_begin(int phase_idx, hipStream_t stream) noexcept;
     hipError_t run_phase_end(int phase_idx, hipStream_t stream, double* acc_ms) noexcept;
 
+    void kv_mirror_worker_loop() noexcept;
+    void enqueue_async_kv_mirror(const QsaKvCacheGpu& kv, uint32_t pos_start, uint32_t n_tokens) noexcept;
+    bool wait_async_kv_mirror(std::string* err_out) noexcept;
+
     bool initialized_ = false;
     PrefillPipelineConfig cfg_{};
 
@@ -515,6 +523,17 @@ private:
     std::array<uint32_t, kNumBackboneLayers * kNumExperts> last_expert_counts_{};
     bool has_last_expert_counts_ = false;
     bool events_ready_ = false;
+
+    // Persistent background worker overlapping once-per-layer D2H host KV mirror with MoE + 3 GDN layers
+    std::thread kv_mirror_thread_;
+    std::mutex kv_mirror_mu_;
+    std::condition_variable kv_mirror_cv_;
+    bool kv_mirror_stop_ = false;
+    bool kv_mirror_busy_ = false;
+    hipError_t kv_mirror_err_ = hipSuccess;
+    QsaKvCacheGpu kv_mirror_job_kv_{};
+    uint32_t kv_mirror_job_pos_ = 0;
+    uint32_t kv_mirror_job_n_ = 0;
 };
 
 }  // namespace xcal

@@ -476,6 +476,20 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
             return set_err(err_out, "PrefillPipeline: failed creating cold_kv DMA events");
         }
     }
+    if (hipStreamCreateWithFlags(&cold_kv_ctx_.stream_cold_dma, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&cold_kv_ctx_.ev_dedup_ready, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&cold_kv_ctx_.ev_cold_ready, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&cold_kv_ctx_.ev_qsa_kv_ready, hipEventDisableTiming) != hipSuccess) {
+        release();
+        return set_err(err_out, "PrefillPipeline: failed creating async cold_kv stream/events");
+    }
+    {
+        std::lock_guard<std::mutex> lk(kv_mirror_mu_);
+        kv_mirror_stop_ = false;
+        kv_mirror_busy_ = false;
+        kv_mirror_err_ = hipSuccess;
+    }
+    kv_mirror_thread_ = std::thread(&PrefillPipeline::kv_mirror_worker_loop, this);
     initialized_ = true;
     return true;
 }
@@ -536,7 +550,93 @@ bool PrefillPipeline::init(const PrefillPipelineConfig& cfg, std::string* err_ou
     return true;
 }
 
+void PrefillPipeline::kv_mirror_worker_loop() noexcept {
+    while (true) {
+        QsaKvCacheGpu kv{};
+        uint32_t pos = 0;
+        uint32_t n = 0;
+        {
+            std::unique_lock<std::mutex> lk(kv_mirror_mu_);
+            kv_mirror_cv_.wait(lk, [&]() { return kv_mirror_stop_ || kv_mirror_busy_; });
+            if (kv_mirror_stop_ && !kv_mirror_busy_) {
+                return;
+            }
+            kv = kv_mirror_job_kv_;
+            pos = kv_mirror_job_pos_;
+            n = kv_mirror_job_n_;
+        }
+        hipError_t err = hipSuccess;
+        if (cold_kv_ctx_.stream_cold_dma != nullptr && cold_kv_ctx_.ev_qsa_kv_ready != nullptr) {
+            err = hipStreamWaitEvent(cold_kv_ctx_.stream_cold_dma, cold_kv_ctx_.ev_qsa_kv_ready, 0);
+            if (err == hipSuccess) {
+                err = qsa_mirror_host_kv_range_gpu(
+                    kv, pos, n, cold_kv_ctx_.stream_cold_dma,
+                    cold_kv_ctx_.dma_ev, cold_kv_ctx_.cpu_pool);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(kv_mirror_mu_);
+            if (err != hipSuccess && kv_mirror_err_ == hipSuccess) {
+                kv_mirror_err_ = err;
+            }
+            kv_mirror_busy_ = false;
+        }
+        kv_mirror_cv_.notify_all();
+    }
+}
+
+void PrefillPipeline::enqueue_async_kv_mirror(const QsaKvCacheGpu& kv,
+                                              uint32_t pos_start,
+                                              uint32_t n_tokens) noexcept {
+    {
+        std::lock_guard<std::mutex> lk(kv_mirror_mu_);
+        kv_mirror_job_kv_ = kv;
+        kv_mirror_job_pos_ = pos_start;
+        kv_mirror_job_n_ = n_tokens;
+        kv_mirror_busy_ = true;
+    }
+    kv_mirror_cv_.notify_one();
+}
+
+bool PrefillPipeline::wait_async_kv_mirror(std::string* err_out) noexcept {
+    hipError_t err = hipSuccess;
+    {
+        std::unique_lock<std::mutex> lk(kv_mirror_mu_);
+        kv_mirror_cv_.wait(lk, [&]() { return !kv_mirror_busy_; });
+        err = kv_mirror_err_;
+        kv_mirror_err_ = hipSuccess;
+    }
+    if (err != hipSuccess) {
+        return check_hip_err(err, "async_qsa_mirror_host_kv", err_out);
+    }
+    return true;
+}
+
 void PrefillPipeline::release() noexcept {
+    if (kv_mirror_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(kv_mirror_mu_);
+            kv_mirror_stop_ = true;
+        }
+        kv_mirror_cv_.notify_all();
+        kv_mirror_thread_.join();
+    }
+    if (cold_kv_ctx_.ev_qsa_kv_ready != nullptr) {
+        (void)hipEventDestroy(cold_kv_ctx_.ev_qsa_kv_ready);
+        cold_kv_ctx_.ev_qsa_kv_ready = nullptr;
+    }
+    if (cold_kv_ctx_.ev_cold_ready != nullptr) {
+        (void)hipEventDestroy(cold_kv_ctx_.ev_cold_ready);
+        cold_kv_ctx_.ev_cold_ready = nullptr;
+    }
+    if (cold_kv_ctx_.ev_dedup_ready != nullptr) {
+        (void)hipEventDestroy(cold_kv_ctx_.ev_dedup_ready);
+        cold_kv_ctx_.ev_dedup_ready = nullptr;
+    }
+    if (cold_kv_ctx_.stream_cold_dma != nullptr) {
+        (void)hipStreamDestroy(cold_kv_ctx_.stream_cold_dma);
+        cold_kv_ctx_.stream_cold_dma = nullptr;
+    }
     for (int i = 0; i < 2; ++i) {
         if (cold_kv_ctx_.dma_ev[i] != nullptr) {
             (void)hipEventDestroy(cold_kv_ctx_.dma_ev[i]);
@@ -1499,6 +1599,11 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         return true;
     };
 
+    struct KvMirrorGuard {
+        PrefillPipeline* self;
+        ~KvMirrorGuard() { (void)self->wait_async_kv_mirror(nullptr); }
+    } kv_mirror_guard{this};
+
     for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
         if (il == 1U && use_async_ple) {
             const auto ple_w0 = std::chrono::steady_clock::now();
@@ -1528,6 +1633,9 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         const PrefillLayerWeightsGpu& lw = views.layers[il];
         const bool is_qsa_il = !is_gdn_layer(il);
         if (is_qsa_il) {
+            if (!wait_async_kv_mirror(err_out)) {
+                return false;
+            }
             const int32_t qslot = qsa_slot_index(il);
             const auto& qkv = views.qsa_kv[qslot];
             cold_kv_ctx_.defer_host_kv_mirror = true;
@@ -1697,22 +1805,58 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                 }
                 const bool need_sparse = (c_end > kQsaDenseThresholdLen);
                 if (!check_hip_err(run_phase_begin(3, stream), "qsa_phase_begin", err_out)) return false;
-                const float* d_qg = nullptr;
-                const bf16_t* d_qg_bf16 = nullptr;
-                const float* d_k = nullptr;
-                const float* d_v = nullptr;
-                const float* d_ik = nullptr;
-                const float* d_iq = nullptr;
-                if (cfg_.use_m61_dual_track_bf16_proj) {
-                    const bool qg_direct_bf16 =
-                        (cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
-                         cn >= 512U && cn <= bf16_ctx_.max_tokens());
-                    // Pre-cast d_hc_mixed -> tmp_x_bf16 ONCE across all 4-5 QSA projections (already emitted by HC!)
+                const bool qg_direct_bf16 =
+                    (cfg_.use_m61_dual_track_bf16_proj &&
+                     cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+                     cn >= 512U && cn <= bf16_ctx_.max_tokens());
+                const bool qsa_direct_out_bf16 =
+                    (cfg_.use_m61_dual_track_bf16_proj &&
+                     cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
+                     cn >= 64U && cn <= bf16_ctx_.max_tokens());
+                bf16_t* d_qsa_out_bf16 = qsa_direct_out_bf16 ? bf16_ctx_.tmp_x_bf16() : nullptr;
+
+                // Split-stage >32K fast path: run Indexer + Top-512 + GPU Dedup first, then overlap
+                // 14-core cold-KV gather & H2D DMA on stream_cold_dma with K/V/Q_gate GEMMs + QKV norm!
+                const bool use_split_cold =
+                    cfg_.use_m61_dual_track_bf16_proj &&
+                    (kv_local.vram_ring_capacity > 0U) &&
+                    (c_end > kv_local.vram_ring_capacity) &&
+                    cold_kv_ctx_.persistent_layer_mode &&
+                    (cold_kv_ctx_.d_ext_cold_slab != nullptr) &&
+                    (cold_kv_ctx_.stream_cold_dma != nullptr) &&
+                    (kv_local.h_k_host_kv != nullptr) &&
+                    (kv_local.h_v_host_kv != nullptr) &&
+                    (kv_local.h_spill_bounce_pinned != nullptr) &&
+                    (kv_local.spill_bounce_bytes >= 65536ULL);
+
+                if (use_split_cold) {
+                    // Stage A: idx_k + idx_q GEMMs -> Indexer + Top-512 + GPU Dedup + record ev_dedup_ready
                     if ((!emit_attn_bf16 &&
                          !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
                                                              static_cast<std::size_t>(cn) * kHiddenDim, stream),
                                         "cast_bf16(qsa_x)", err_out)) ||
-                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_k_bf16,
+                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_k_bf16,
+                                                                       kIndexerDim, kHiddenDim, cn,
+                                                                       scratch_.qsa_ws.d_idx_k_proj,
+                                                                       cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(idx_k)", err_out) ||
+                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_q_bf16,
+                                                                       kIndexerHeadsQ * kIndexerDim, kHiddenDim, cn,
+                                                                       scratch_.qsa_ws.d_idx_q_proj,
+                                                                       cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                       "gemm_bf16(idx_q)", err_out) ||
+                        !check_hip_err(qsa_prefill_indexer_dedup_stage_gpu(
+                                           c_pos, cn, lw.qsa, kv_local, scratch_.qsa_ws,
+                                           scratch_.qsa_ws.d_idx_k_proj, scratch_.qsa_ws.d_idx_q_proj,
+                                           nullptr, eps, stream, cold_kv_ctx_),
+                                       "qsa_prefill_indexer_dedup_stage_gpu", err_out)) {
+                        return false;
+                    }
+
+                    // Stage B: enqueue K, V, Q_gate GEMMs + QKV norm/rope on compute stream BEFORE CPU waits!
+                    const float* d_qg = nullptr;
+                    const bf16_t* d_qg_bf16 = nullptr;
+                    if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_k_bf16,
                                                                        kAttnKVWidth, kHiddenDim, cn,
                                                                        scratch_.qsa_ws.d_k_proj,
                                                                        cfg_.bf16_backend, cfg_.bf16_rounding, stream),
@@ -1721,26 +1865,8 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                                                                        kAttnKVWidth, kHiddenDim, cn,
                                                                        scratch_.qsa_ws.d_v_proj,
                                                                        cfg_.bf16_backend, cfg_.bf16_rounding, stream),
-                                       "gemm_bf16(attn_v)", err_out) ||
-                        !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_k_bf16,
-                                                                       kIndexerDim, kHiddenDim, cn,
-                                                                       scratch_.qsa_ws.d_idx_k_proj,
-                                                                       cfg_.bf16_backend, cfg_.bf16_rounding, stream),
-                                       "gemm_bf16(idx_k)", err_out)) {
+                                       "gemm_bf16(attn_v)", err_out)) {
                         return false;
-                    }
-                    d_k = scratch_.qsa_ws.d_k_proj;
-                    d_v = scratch_.qsa_ws.d_v_proj;
-                    d_ik = scratch_.qsa_ws.d_idx_k_proj;
-                    if (need_sparse) {
-                        if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_q_bf16,
-                                                                           kIndexerHeadsQ * kIndexerDim, kHiddenDim, cn,
-                                                                           scratch_.qsa_ws.d_idx_q_proj,
-                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
-                                           "gemm_bf16(idx_q)", err_out)) {
-                            return false;
-                        }
-                        d_iq = scratch_.qsa_ws.d_idx_q_proj;
                     }
                     if (qg_direct_bf16) {
                         if (!check_hip_err(gemm_bf16_prefill_bf16io_gpu(
@@ -1762,22 +1888,98 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
                         }
                         d_qg = scratch_.qsa_ws.d_q_gate_proj;
                     }
-                }
-                float* direct_attn_out =
-                    cfg_.use_m61_dual_track_bf16_proj ? nullptr : scratch_.d_sublayer_out;
-                const bool qsa_direct_out_bf16 =
-                    (cfg_.use_m61_dual_track_bf16_proj &&
-                     cfg_.bf16_rounding == Bf16OutRounding::kMatchLlamaBf16Hpa &&
-                     cn >= 64U && cn <= bf16_ctx_.max_tokens());
-                bf16_t* d_qsa_out_bf16 = qsa_direct_out_bf16 ? bf16_ctx_.tmp_x_bf16() : nullptr;
-                if (!check_hip_err(qsa_prefill_fa2_gpu(c_pos, cn, lw.qsa, kv_local, scratch_.qsa_ws,
-                                                       scratch_.d_attn_gated, scratch_.d_hc_mixed,
-                                                       d_qg, d_k, d_v, d_ik, d_iq, nullptr,
-                                                       direct_attn_out, nullptr,
-                                                       cfg_.fa2_accum_mode, eps, stream, d_qsa_out_bf16, d_qg_bf16,
-                                                       &cold_kv_ctx_),
-                                   "qsa_prefill_fa2_gpu", err_out)) {
-                    return false;
+                    if (!check_hip_err(qsa_prefill_qkv_norm_stage_gpu(
+                                           c_pos, cn, lw.qsa, kv_local, scratch_.qsa_ws,
+                                           d_qg, d_qg_bf16,
+                                           scratch_.qsa_ws.d_k_proj, scratch_.qsa_ws.d_v_proj,
+                                           nullptr, cfg_.fa2_accum_mode, eps, stream),
+                                       "qsa_prefill_qkv_norm_stage_gpu", err_out)) {
+                        return false;
+                    }
+
+                    // Stage C+D: concurrent 14-core cold-KV gather + H2D on stream_cold_dma -> wait -> FA-2
+                    if (!check_hip_err(qsa_prefill_cold_stage_and_fa2_gpu(
+                                           c_pos, cn, kv_local, scratch_.qsa_ws,
+                                           scratch_.d_attn_gated, d_qsa_out_bf16,
+                                           cfg_.fa2_accum_mode, stream, cold_kv_ctx_),
+                                       "qsa_prefill_cold_stage_and_fa2_gpu", err_out)) {
+                        return false;
+                    }
+                } else {
+                    const float* d_qg = nullptr;
+                    const bf16_t* d_qg_bf16 = nullptr;
+                    const float* d_k = nullptr;
+                    const float* d_v = nullptr;
+                    const float* d_ik = nullptr;
+                    const float* d_iq = nullptr;
+                    if (cfg_.use_m61_dual_track_bf16_proj) {
+                        // Pre-cast d_hc_mixed -> tmp_x_bf16 ONCE across all 4-5 QSA projections (already emitted by HC!)
+                        if ((!emit_attn_bf16 &&
+                             !check_hip_err(cast_f32_to_bf16_gpu(scratch_.d_hc_mixed, bf16_ctx_.tmp_x_bf16(),
+                                                                 static_cast<std::size_t>(cn) * kHiddenDim, stream),
+                                            "cast_bf16(qsa_x)", err_out)) ||
+                            !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_k_bf16,
+                                                                           kAttnKVWidth, kHiddenDim, cn,
+                                                                           scratch_.qsa_ws.d_k_proj,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16(attn_k)", err_out) ||
+                            !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_v_bf16,
+                                                                           kAttnKVWidth, kHiddenDim, cn,
+                                                                           scratch_.qsa_ws.d_v_proj,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16(attn_v)", err_out) ||
+                            !check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_k_bf16,
+                                                                           kIndexerDim, kHiddenDim, cn,
+                                                                           scratch_.qsa_ws.d_idx_k_proj,
+                                                                           cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                           "gemm_bf16(idx_k)", err_out)) {
+                            return false;
+                        }
+                        d_k = scratch_.qsa_ws.d_k_proj;
+                        d_v = scratch_.qsa_ws.d_v_proj;
+                        d_ik = scratch_.qsa_ws.d_idx_k_proj;
+                        if (need_sparse) {
+                            if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_idx_q_bf16,
+                                                                               kIndexerHeadsQ * kIndexerDim, kHiddenDim, cn,
+                                                                               scratch_.qsa_ws.d_idx_q_proj,
+                                                                               cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                               "gemm_bf16(idx_q)", err_out)) {
+                                return false;
+                            }
+                            d_iq = scratch_.qsa_ws.d_idx_q_proj;
+                        }
+                        if (qg_direct_bf16) {
+                            if (!check_hip_err(gemm_bf16_prefill_bf16io_gpu(
+                                                   bf16_ctx_, lw.qsa.w_q_gate_bf16,
+                                                   kAttnQGateWidth, kHiddenDim,
+                                                   bf16_ctx_.tmp_x_bf16(), cn, bf16_ctx_.tmp_y_bf16(),
+                                                   cfg_.bf16_backend, stream),
+                                               "gemm_bf16io(q_gate)", err_out)) {
+                                return false;
+                            }
+                            d_qg_bf16 = bf16_ctx_.tmp_y_bf16();
+                        } else {
+                            if (!check_hip_err(gemm_bf16_prefill_precast_x_gpu(bf16_ctx_, lw.qsa.w_q_gate_bf16,
+                                                                               kAttnQGateWidth, kHiddenDim, cn,
+                                                                               scratch_.qsa_ws.d_q_gate_proj,
+                                                                               cfg_.bf16_backend, cfg_.bf16_rounding, stream),
+                                               "gemm_bf16(q_gate)", err_out)) {
+                                return false;
+                            }
+                            d_qg = scratch_.qsa_ws.d_q_gate_proj;
+                        }
+                    }
+                    float* direct_attn_out =
+                        cfg_.use_m61_dual_track_bf16_proj ? nullptr : scratch_.d_sublayer_out;
+                    if (!check_hip_err(qsa_prefill_fa2_gpu(c_pos, cn, lw.qsa, kv_local, scratch_.qsa_ws,
+                                                           scratch_.d_attn_gated, scratch_.d_hc_mixed,
+                                                           d_qg, d_k, d_v, d_ik, d_iq, nullptr,
+                                                           direct_attn_out, nullptr,
+                                                           cfg_.fa2_accum_mode, eps, stream, d_qsa_out_bf16, d_qg_bf16,
+                                                           &cold_kv_ctx_),
+                                       "qsa_prefill_fa2_gpu", err_out)) {
+                        return false;
+                    }
                 }
                 if (cfg_.use_m61_dual_track_bf16_proj) {
                     if (d_qsa_out_bf16 != nullptr) {
@@ -1854,7 +2056,7 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             }
         }  // end micro-chunk loop
 
-        // Batched once-per-layer double-buffered D2H host KV mirror (eliminates 20 pipeline stalls / 1K tok!)
+        // Async once-per-layer D2H host KV mirror overlapped with Full-Macro MoE + next 3 GDN layers!
         if (is_qsa_il) {
             const int32_t qslot = qsa_slot_index(il);
             QsaKvCacheGpu kv_m = views.qsa_kv[qslot];
@@ -1864,11 +2066,23 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             }
             const bool need_host_mirror =
                 (kv_m.h_k_host_kv != nullptr && kv_m.h_v_host_kv != nullptr) &&
-                (kv_m.vram_ring_capacity == 0U || (pos_start + n_tokens) > kv_m.vram_ring_capacity);
+                (kv_m.vram_ring_capacity == 0U ||
+                 (pos_start + n_tokens) > kv_m.vram_ring_capacity ||
+                 opts.force_host_kv_mirror);
             if (need_host_mirror) {
-                if (!check_hip_err(qsa_mirror_host_kv_range_gpu(kv_m, pos_start, n_tokens, stream, cold_kv_ctx_.dma_ev, cold_kv_ctx_.cpu_pool),
-                                   "qsa_mirror_host_kv_range_gpu", err_out)) {
-                    return false;
+                if (cold_kv_ctx_.stream_cold_dma != nullptr &&
+                    cold_kv_ctx_.ev_qsa_kv_ready != nullptr &&
+                    kv_mirror_thread_.joinable()) {
+                    if (!check_hip_err(hipEventRecord(cold_kv_ctx_.ev_qsa_kv_ready, stream),
+                                       "ev_qsa_kv_ready", err_out)) {
+                        return false;
+                    }
+                    enqueue_async_kv_mirror(kv_m, pos_start, n_tokens);
+                } else {
+                    if (!check_hip_err(qsa_mirror_host_kv_range_gpu(kv_m, pos_start, n_tokens, stream, cold_kv_ctx_.dma_ev, cold_kv_ctx_.cpu_pool),
+                                       "qsa_mirror_host_kv_range_gpu", err_out)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -1967,6 +2181,9 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         }
     }
     if (opts.h_all_nextn_out != nullptr) {
+        if (!wait_async_kv_mirror(err_out)) {
+            return false;
+        }
         if (!bounced_d2h(opts.h_all_nextn_out, scratch_.d_res_hc_macro,
                          nextn_elems * sizeof(float), "macro_d2h(h_all_nextn_out)")) {
             return false;
@@ -2003,6 +2220,9 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             }
         }
         if (opts.h_last_logits_out != nullptr || opts.compute_last_argmax) {
+            if (!wait_async_kv_mirror(err_out)) {
+                return false;
+            }
             float* dst = opts.h_last_logits_out ? opts.h_last_logits_out : h_last_logits_;
             if (!bounced_d2h(dst, scratch_.d_last_logits, kVocabSize * sizeof(float),
                              "macro_d2h(h_last_logits)")) {
@@ -2017,6 +2237,9 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
         res.d_last_norm = scratch_.d_last_norm;
     }
 
+    if (!wait_async_kv_mirror(err_out)) {
+        return false;
+    }
     if (!check_hip_err(hipStreamSynchronize(stream), "hipStreamSynchronize(macro_batch)", err_out)) {
         return false;
     }
@@ -2089,6 +2312,7 @@ bool PrefillPipeline::prefill_sequence(PrefillEngineViews& views,
             const uint32_t macro_n = base_m + ((mi < rem_m) ? 1U : 0U);
             const bool is_final = (mi + 1U == n_macros);
             PrefillRequestOptions m_opts{};
+            m_opts.force_host_kv_mirror = opts.force_host_kv_mirror;
             m_opts.compute_last_logits = is_final && opts.compute_last_logits;
             m_opts.compute_last_argmax = is_final && opts.compute_last_argmax;
             m_opts.h_last_logits_out = is_final ? opts.h_last_logits_out : nullptr;

@@ -601,7 +601,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_idx_q_norm_imrope(
 // Grid: ((n_pools_padded + 63)/64, (n_tokens + 31)/32), Block: 256 (8 Wave32s)
 // Tiles 32 queries x 4 heads = 128 rows against 64 pooled keys over D=128 via _f16_w32 WMMA!
 // Halves d_idx_k_pool_f16 VRAM bandwidth vs 16Q, eliminates 16.25 KiB s_relu LDS via Wave32 shuffle (bit-exact!),
-// Total LDS = 15.36 KiB -> 2 WGs/WGP (ALL 60 CUs active!), 0 ScratchSize!
+// Total LDS = 15.36 KiB, VGPR <= 96 -> 4 WGs/WGP (full occupancy!), 0 ScratchSize!
 __global__ __launch_bounds__(256, 2) void k_qsa_lightning_indexer_wmma(
     const fp16_t* XCAL_RESTRICT d_idx_q_f16,      // [C * 4, 128]
     const fp16_t* XCAL_RESTRICT d_idx_k_pool_f16, // [n_real_pools, 128]
@@ -2199,12 +2199,13 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
     __shared__ uint32_t s_merged[2052];           //  8,208 B
     __shared__ uint32_t s_n_merged;               //      4 B
     __shared__ uint32_t s_n_pair[2];              //      8 B
-    __shared__ int32_t s_cells[32];               //    128 B
-    __shared__ uint8_t s_vis[32];                 //     32 B
+    __shared__ int32_t s_cells[2][32];            //    256 B (ping-pong for cross-step K prefetch!)
+    __shared__ uint8_t s_vis[2][32];              //     64 B
     __shared__ float s_m_prev[32];                //    128 B
     __shared__ float s_l_sum[32];                 //    128 B
     __shared__ float s_scale_prev[32];            //    128 B
-    __shared__ uint8_t s_pair_vis[2][2];          //      4 B
+    __shared__ uint8_t s_pair_vis[2][2][2];       //      8 B
+    __shared__ uint8_t s_q_any_vis[2];            //      2 B (4-bit per-query step visibility mask)
 
     union SharedKvRegQ {
         struct {
@@ -2371,7 +2372,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
 
     const uint32_t n_steps = (n_merged + 7U) >> 3U;
 
-    auto setup_step_meta = [&](uint32_t st) {
+    auto setup_step_meta = [&](uint32_t st, uint32_t buf) {
         if (tid < 32U) {
             const uint32_t blk_i = st * 8U + (tid >> 2U);
             const uint32_t r = tid & 3U;
@@ -2406,51 +2407,91 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
                     encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
                 }
             }
-            s_cells[tid] = encoded_slot;
-            s_vis[tid] = vm;
-            const uint32_t p0_m = static_cast<uint32_t>(__ballot((vm & 0x3U) != 0U));
-            const uint32_t p1_m = static_cast<uint32_t>(__ballot((vm & 0xCU) != 0U));
+            s_cells[buf][tid] = encoded_slot;
+            s_vis[buf][tid] = vm;
+            const uint32_t q0_m = static_cast<uint32_t>(__ballot((vm & 1U) != 0U));
+            const uint32_t q1_m = static_cast<uint32_t>(__ballot((vm & 2U) != 0U));
+            const uint32_t q2_m = static_cast<uint32_t>(__ballot((vm & 4U) != 0U));
+            const uint32_t q3_m = static_cast<uint32_t>(__ballot((vm & 8U) != 0U));
+            const uint32_t p0_m = q0_m | q1_m;
+            const uint32_t p1_m = q2_m | q3_m;
             if (tid == 0U) {
-                s_pair_vis[0][0] = ((p0_m & 0x0000ffffU) != 0U) ? 1U : 0U;
-                s_pair_vis[0][1] = ((p0_m & 0xffff0000U) != 0U) ? 1U : 0U;
-                s_pair_vis[1][0] = ((p1_m & 0x0000ffffU) != 0U) ? 1U : 0U;
-                s_pair_vis[1][1] = ((p1_m & 0xffff0000U) != 0U) ? 1U : 0U;
+                s_pair_vis[buf][0][0] = ((p0_m & 0x0000ffffU) != 0U) ? 1U : 0U;
+                s_pair_vis[buf][0][1] = ((p0_m & 0xffff0000U) != 0U) ? 1U : 0U;
+                s_pair_vis[buf][1][0] = ((p1_m & 0x0000ffffU) != 0U) ? 1U : 0U;
+                s_pair_vis[buf][1][1] = ((p1_m & 0xffff0000U) != 0U) ? 1U : 0U;
+                s_q_any_vis[buf] = static_cast<uint8_t>(
+                    ((q0_m != 0U) ? 1U : 0U) | ((q1_m != 0U) ? 2U : 0U) |
+                    ((q2_m != 0U) ? 4U : 0U) | ((q3_m != 0U) ? 8U : 0U));
             }
         }
     };
 
-    if (n_steps > 0U) {
-        setup_step_meta(0U);
-        __syncthreads();
-    }
+    // Reuse kv_q_pre / kv_d_pre / kv_f_pre across K-prefetch (overlapped with P@V WMMA) and V-prefetch (overlapped with Softmax)!
+    uint2 kv_q_pre[4];
+    uint16_t kv_d_pre[4];
+    uint4 kv_f_pre[4];
 
-    for (uint32_t step = 0; step < n_steps; ++step) {
-        // 1. Coalesced load K[32, 256] (4 loads/thread)
+    auto prefetch_kv_raw = [&](const fp16_t* d_hot_base, const fp16_t* d_cold_base, uint32_t buf) {
         #pragma unroll
         for (uint32_t ld = 0; ld < 4U; ++ld) {
             const uint32_t lin = tid + ld * 256U;
             const uint32_t kr = lin >> 5U;
             const uint32_t c8 = (lin & 31U) * 8U;
-            if (s_vis[kr] != 0U) {
+            if (s_vis[buf][kr] != 0U) {
+                const fp16_t* base = d_hot_base;
+                uint32_t slot = static_cast<uint32_t>(s_cells[buf][kr]);
                 if constexpr (HasColdKv) {
-                    const int32_t sc = s_cells[kr];
-                    const fp16_t* k_base = (sc >= 0) ? d_k_cache_f16 : d_cold_k_f16;
-                    const uint32_t slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
-                    *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
-                        load_kv_f16x8<KvIsQ8>(k_base, slot, h_kv, c8);
+                    const int32_t sc = s_cells[buf][kr];
+                    base = (sc >= 0) ? d_hot_base : d_cold_base;
+                    slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
+                }
+                if constexpr (KvIsQ8) {
+                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(base);
+                    const std::size_t head_off =
+                        static_cast<std::size_t>(slot) * kKvCellBytesQ8 + h_kv * kKvHeadBytesQ8;
+                    kv_q_pre[ld] = *reinterpret_cast<const uint2*>(raw + head_off + c8);
+                    kv_d_pre[ld] = *reinterpret_cast<const uint16_t*>(raw + head_off + 256U + (c8 >> 5U) * 2U);
                 } else {
-                    *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
-                        load_kv_f16x8<KvIsQ8>(d_k_cache_f16, static_cast<uint32_t>(s_cells[kr]), h_kv, c8);
+                    const std::size_t off = (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
+                    kv_f_pre[ld] = *reinterpret_cast<const uint4*>(&base[off]);
                 }
             } else {
-                *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) = uint4{0, 0, 0, 0};
+                if constexpr (KvIsQ8) {
+                    kv_q_pre[ld] = uint2{0, 0};
+                    kv_d_pre[ld] = 0U;
+                } else {
+                    kv_f_pre[ld] = uint4{0, 0, 0, 0};
+                }
             }
+        }
+    };
+
+    if (n_steps > 0U) {
+        setup_step_meta(0U, 0U);
+        __syncthreads();
+        prefetch_kv_raw(d_k_cache_f16, d_cold_k_f16, 0U);
+    }
+
+    for (uint32_t step = 0; step < n_steps; ++step) {
+        const uint32_t cur = step & 1U;
+        const uint32_t nxt = cur ^ 1U;
+
+        // 1. Unpack prefetched K[32, 256] into sh.k_full via RDNA3 v_pk_mul_f16 (0 exposed K GDDR6 latency!)
+        #pragma unroll
+        for (uint32_t ld = 0; ld < 4U; ++ld) {
+            const uint32_t lin = tid + ld * 256U;
+            const uint32_t kr = lin >> 5U;
+            const uint32_t c8 = (lin & 31U) * 8U;
+            *reinterpret_cast<uint4*>(&sh.k_full[kr][c8]) =
+                KvIsQ8 ? hip_detail::unpack_q8x8_to_f16x8_u4_h(kv_q_pre[ld], kv_d_pre[ld])
+                       : kv_f_pre[ld];
         }
         __syncthreads();
 
         // 2. Q @ K^T using register-resident qa_reg[0..3] (ZERO s_Q LDS reads!)
-        const bool act0 = (s_pair_vis[q_pair][0] != 0U);
-        const bool act1 = (s_pair_vis[q_pair][1] != 0U);
+        const bool act0 = (s_pair_vis[cur][q_pair][0] != 0U);
+        const bool act1 = (s_pair_vis[cur][q_pair][1] != 0U);
         v8f kq0 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         v8f kq1 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
         if (act0) {
@@ -2471,41 +2512,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
         }
 
         // Prefetch V global loads right now to overlap VMEM latency with kq_part write + Softmax!
-        uint2 vq_pre[4];
-        uint16_t vd_pre[4];
-        uint4 vf_pre[4];
-        #pragma unroll
-        for (uint32_t ld = 0; ld < 4U; ++ld) {
-            const uint32_t lin = tid + ld * 256U;
-            const uint32_t vr = lin >> 5U;
-            const uint32_t c8 = (lin & 31U) * 8U;
-            if (s_vis[vr] != 0U) {
-                const fp16_t* v_base = d_v_cache_f16;
-                uint32_t slot = static_cast<uint32_t>(s_cells[vr]);
-                if constexpr (HasColdKv) {
-                    const int32_t sc = s_cells[vr];
-                    v_base = (sc >= 0) ? d_v_cache_f16 : d_cold_v_f16;
-                    slot = (sc >= 0) ? static_cast<uint32_t>(sc) : static_cast<uint32_t>(-1 - sc);
-                }
-                if constexpr (KvIsQ8) {
-                    const uint8_t* raw = reinterpret_cast<const uint8_t*>(v_base);
-                    const std::size_t head_off =
-                        static_cast<std::size_t>(slot) * kKvCellBytesQ8 + h_kv * kKvHeadBytesQ8;
-                    vq_pre[ld] = *reinterpret_cast<const uint2*>(raw + head_off + c8);
-                    vd_pre[ld] = *reinterpret_cast<const uint16_t*>(raw + head_off + 256U + (c8 >> 5U) * 2U);
-                } else {
-                    const std::size_t off = (static_cast<std::size_t>(slot) * kAttnHeadsKV + h_kv) * 256U + c8;
-                    vf_pre[ld] = *reinterpret_cast<const uint4*>(&v_base[off]);
-                }
-            } else {
-                if constexpr (KvIsQ8) {
-                    vq_pre[ld] = uint2{0, 0};
-                    vd_pre[ld] = 0U;
-                } else {
-                    vf_pre[ld] = uint4{0, 0, 0, 0};
-                }
-            }
-        }
+        prefetch_kv_raw(d_v_cache_f16, d_cold_v_f16, cur);
         __syncthreads();
 
         // Store D-quarter KQ partials into bank-conflict-free sh.kq_part[q_pair][d_qtr][16][33]
@@ -2525,18 +2532,19 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
         }
         __syncthreads();
 
-        // 3. Full-32-Col Wave32 Online Softmax (8 waves x 4 passes = 32 Q rows; 1 pass covers all 32 KV cols!)
+        // 3. Full-32-Col Wave32 Online Softmax with per-query visibility skip!
         const uint32_t kv_c = lane;
-        const uint8_t vm_c = s_vis[kv_c];
+        const uint8_t vm_c = s_vis[cur][kv_c];
+        const uint8_t q_any = s_q_any_vis[cur];
         #pragma unroll
         for (uint32_t p = 0; p < 4U; ++p) {
             const uint32_t qr = wave_id + p * 8U;
-            const uint32_t qp = qr >> 4U;
-            if ((s_pair_vis[qp][0] | s_pair_vis[qp][1]) == 0U) {
+            if (((q_any >> (qr >> 3U)) & 1U) == 0U) {
                 s_P[qr][kv_c] = 0U;
                 if (lane == 0U) s_scale_prev[qr] = 1.0f;
                 continue;
             }
+            const uint32_t qp = qr >> 4U;
             const uint8_t vis = (vm_c >> (qr >> 3U)) & 1U;
             const uint32_t qr_loc = qr & 15U;
             const float v = (vis != 0U)
@@ -2567,7 +2575,7 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
         }
         __syncthreads();
 
-        // 4. Rescale vkq_f32[0..3] (only 32 FMAs!) + Unpack & transpose prefetched V into sh.vt_full
+        // 4. Rescale vkq_f32[0..3] + Unpack & transpose prefetched V + Prepare next step metadata!
         const float my_sc = s_scale_prev[my_qr];
         if (__any(my_sc != 1.0f)) {
             #pragma unroll
@@ -2586,8 +2594,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
             const uint32_t lane32 = lin & 31U;
             const uint32_t base_v = lane32 * (8U * 34U + 2U) + vr;
             const uint4 pack = KvIsQ8
-                                   ? hip_detail::unpack_q8x8_to_f16x8_u4_h(vq_pre[ld], vd_pre[ld])
-                                   : vf_pre[ld];
+                                   ? hip_detail::unpack_q8x8_to_f16x8_u4_h(kv_q_pre[ld], kv_d_pre[ld])
+                                   : kv_f_pre[ld];
             sh.vt_full[base_v + 0U * 34U] = static_cast<uint16_t>(pack.x & 0xffffU);
             sh.vt_full[base_v + 1U * 34U] = static_cast<uint16_t>(pack.x >> 16U);
             sh.vt_full[base_v + 2U * 34U] = static_cast<uint16_t>(pack.y & 0xffffU);
@@ -2597,9 +2605,18 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
             sh.vt_full[base_v + 6U * 34U] = static_cast<uint16_t>(pack.w & 0xffffU);
             sh.vt_full[base_v + 7U * 34U] = static_cast<uint16_t>(pack.w >> 16U);
         }
+        if (step + 1U < n_steps) {
+            setup_step_meta(step + 1U, nxt);
+        }
         __syncthreads();
 
-        // 5. P @ V across both KV halves (accumulated directly into vkq_f32[0..3] -> ZERO epilogue merge!)
+        // 5. Prefetch next step's K global loads BEFORE P @ V WMMA (hides cold GDDR6 K latency behind WMMA!)
+        if (step + 1U < n_steps) {
+            prefetch_kv_raw(d_k_cache_f16, d_cold_k_f16, nxt);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        // P @ V across both KV halves (accumulated directly into vkq_f32[0..3] -> ZERO epilogue merge!)
         if (act0) {
             v16h pb0{};
             __builtin_memcpy(&pb0, &s_P[my_qr][0], 32);
@@ -2621,10 +2638,6 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
                 __builtin_memcpy(&va, &sh.vt_full[r0 * 34U + (r0 >> 3U) * 2U + 16U], 32);
                 vkq_f32[g] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(va, pb1, vkq_f32[g]);
             }
-        }
-        // Prepare next step's metadata right before final barrier -> saves 1 full __syncthreads() per step!
-        if (step + 1U < n_steps) {
-            setup_step_meta(step + 1U);
         }
         __syncthreads();
     }
@@ -2661,6 +2674,36 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
     (void)d_top512_pools; (void)pos_start; (void)n_tokens; (void)ring_cap;
     (void)d_cold_k_f16; (void)d_cold_v_f16; (void)d_pool_to_cold; (void)evict_cutoff;
     (void)d_out_gated; (void)d_dbg_pregate; (void)d_out_bf16;
+#endif
+}
+
+// GPU-side unique cold pool compaction + direct d_pool_to_cold slot assignment (0 ScratchSize, ~15 us!)
+__global__ __launch_bounds__(256, 4) void k_qsa_dedup_cold_pools(
+    const int32_t* XCAL_RESTRICT d_top512,
+    uint32_t total_entries,
+    uint32_t evict_pool_end,
+    uint32_t base_slot,
+    uint32_t max_new_cap,
+    int32_t* XCAL_RESTRICT d_pool_to_cold,
+    uint32_t* XCAL_RESTRICT d_new_count,
+    uint32_t* XCAL_RESTRICT d_new_pools) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total_entries; i += stride) {
+        const uint32_t b = static_cast<uint32_t>(d_top512[i]);
+        if (b < evict_pool_end && d_pool_to_cold[b] == -1) {
+            if (atomicCAS(&d_pool_to_cold[b], -1, -2) == -1) {
+                const uint32_t idx = atomicAdd(d_new_count, 1U);
+                if (idx < max_new_cap) {
+                    atomicExch(&d_pool_to_cold[b], static_cast<int32_t>(base_slot + idx));
+                    d_new_pools[idx] = b;
+                }
+            }
+        }
+    }
+#else
+    (void)d_top512; (void)total_entries; (void)evict_pool_end; (void)base_slot;
+    (void)max_new_cap; (void)d_pool_to_cold; (void)d_new_count; (void)d_new_pools;
 #endif
 }
 
@@ -3537,6 +3580,389 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
             d_out_attn_gated, n_tokens, use_dense_f16, d_out_attn_output, stream));
     }
 
+    return hipSuccess;
+}
+
+hipError_t qsa_prefill_indexer_dedup_stage_gpu(uint32_t pos_start,
+                                               uint32_t n_tokens,
+                                               const QsaPrefillWeightsGpu& weights,
+                                               QsaKvCacheGpu& kv_cache,
+                                               QsaPrefillWorkspaceGpu& ws,
+                                               const float* d_idx_k_raw,
+                                               const float* d_idx_q_raw,
+                                               const int32_t* d_inp_pos_4d,
+                                               float eps,
+                                               hipStream_t stream,
+                                               QsaColdKvContext& cold_ctx) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    const uint32_t pos_end = pos_start + n_tokens;
+    if (d_idx_k_raw == nullptr || d_idx_q_raw == nullptr ||
+        weights.w_idx_k_norm_f32 == nullptr || weights.w_idx_q_norm_f32 == nullptr ||
+        cold_ctx.d_ext_cold_slab == nullptr || ws.d_pool_to_cold_slot == nullptr ||
+        kv_cache.vram_ring_capacity == 0U || pos_end <= kv_cache.vram_ring_capacity) {
+        return hipErrorInvalidValue;
+    }
+
+    const uint32_t raw_elems = n_tokens * kIndexerDim;
+    k_qsa_write_idx_k_raw<<<(raw_elems + 255U) / 256U, 256, 0, stream>>>(
+        d_idx_k_raw, d_inp_pos_4d, pos_start, n_tokens, kv_cache.idx_raw_ring_capacity,
+        kv_cache.d_idx_k_raw_f16, kv_cache.d_cell_pos_4d);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    const uint32_t first_new_pool = pos_start / kIndexerPoolStride;
+    const uint32_t n_real_pools = pos_end / kIndexerPoolStride;
+    const uint32_t n_new_pools = n_real_pools - first_new_pool;
+    if (n_new_pools > 0U) {
+        k_qsa_pool4_norm_imrope<<<(n_new_pools + 7U) / 8U, 256, 0, stream>>>(
+            kv_cache.d_idx_k_raw_f16, kv_cache.d_cell_pos_4d, weights.w_idx_k_norm_f32,
+            first_new_pool, n_new_pools, kv_cache.idx_raw_ring_capacity,
+            kv_cache.d_idx_k_pool_f16, nullptr, eps);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    }
+
+    const uint32_t idx_q_items = n_tokens * kIndexerHeadsQ;
+    k_qsa_idx_q_norm_imrope<<<(idx_q_items + 7U) / 8U, 256, 0, stream>>>(
+        d_idx_q_raw, weights.w_idx_q_norm_f32, d_inp_pos_4d,
+        pos_start, n_tokens, ws.d_idx_q_f16, nullptr, eps);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    const uint32_t n_pools_pad = QsaPrefillWorkspaceGpu::pad_pools(pos_end);
+    if (n_pools_pad > ws.max_pools_padded) {
+        return hipErrorInvalidValue;
+    }
+
+    const bool prof_det_s4 = (std::getenv("XCAL_PROF_DETAIL") != nullptr);
+    double det_idx_ms = 0.0, det_top_ms = 0.0;
+    const uint32_t base_q_tile = (ws.idx_score_tile_q > 0U)
+                                     ? ws.idx_score_tile_q
+                                     : QsaPrefillWorkspaceGpu::score_tile_q_for(ws.max_chunk_tokens);
+    const std::size_t total_score_floats =
+        static_cast<std::size_t>(base_q_tile) * ws.max_pools_padded;
+    const uint32_t dyn_stride = n_pools_pad;
+    uint32_t q_tile = static_cast<uint32_t>(total_score_floats / dyn_stride);
+    if (q_tile >= 16U) {
+        q_tile &= ~15U;
+    }
+    q_tile = std::max<uint32_t>(base_q_tile, std::min<uint32_t>(n_tokens, std::max<uint32_t>(16U, q_tile)));
+    if (static_cast<std::size_t>(q_tile) * dyn_stride > total_score_floats) {
+        q_tile = base_q_tile;
+    }
+    for (uint32_t q0 = 0U; q0 < n_tokens; q0 += q_tile) {
+        const uint32_t tile_n = std::min<uint32_t>(q_tile, n_tokens - q0);
+        const dim3 idx_grid((dyn_stride + 63U) / 64U, (tile_n + 31U) / 32U);
+        std::chrono::steady_clock::time_point ts0{}, ts1{}, ts2{};
+        if (prof_det_s4) { (void)hipStreamSynchronize(stream); ts0 = std::chrono::steady_clock::now(); }
+        k_qsa_lightning_indexer_wmma<<<idx_grid, 256, 0, stream>>>(
+            ws.d_idx_q_f16 + static_cast<std::size_t>(q0) * kIndexerHeadsQ * kIndexerDim,
+            kv_cache.d_idx_k_pool_f16,
+            pos_start + q0, tile_n, n_real_pools, dyn_stride,
+            ws.d_idx_scores, dyn_stride, nullptr, dyn_stride);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+        if (prof_det_s4) { (void)hipStreamSynchronize(stream); ts1 = std::chrono::steady_clock::now(); }
+
+        k_qsa_select_top512<<<tile_n, 256, 0, stream>>>(
+            ws.d_idx_scores, dyn_stride, pos_start + q0,
+            ws.d_top512_pools + static_cast<std::size_t>(q0) * kIndexerTopKBlocks, nullptr);
+        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+        if (prof_det_s4) {
+            (void)hipStreamSynchronize(stream);
+            ts2 = std::chrono::steady_clock::now();
+            det_idx_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            det_top_ms += std::chrono::duration<double, std::milli>(ts2 - ts1).count();
+        }
+    }
+    if (prof_det_s4) {
+        static uint64_t s_i_calls = 0;
+        static double s_i_idx = 0.0, s_i_top = 0.0;
+        s_i_idx += det_idx_ms; s_i_top += det_top_ms;
+        if ((++s_i_calls % 280ULL) == 0ULL) {
+            std::fprintf(stderr, "[qsa-s4] calls=%llu pos=%u | last280_ms: idx_wmma=%.1f top512=%.1f\n",
+                static_cast<unsigned long long>(s_i_calls), pos_start, s_i_idx, s_i_top);
+            s_i_idx = 0.0; s_i_top = 0.0;
+        }
+    }
+
+    const uint32_t evict_cutoff = pos_end - kv_cache.vram_ring_capacity;
+    const uint32_t evict_pool_end = (evict_cutoff + kIndexerPoolStride - 1U) / kIndexerPoolStride;
+    const std::size_t kBlockKvBytes =
+        static_cast<std::size_t>(kIndexerPoolStride) * kv_cell_bytes(kv_cache.kv_precision);
+    const uint32_t cold_cap_blocks =
+        static_cast<uint32_t>(cold_ctx.ext_cold_slab_bytes / (2ULL * kBlockKvBytes));
+    if (cold_cap_blocks < kIndexerTopKBlocks) {
+        return hipErrorOutOfMemory;
+    }
+
+    if (!cold_ctx.gpu_p2s_ready) {
+        const uint32_t init_pools = std::min<uint32_t>(
+            ws.max_pools_padded, std::max<uint32_t>(cold_ctx.layer_max_evict_pools, evict_pool_end));
+        XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
+            ws.d_pool_to_cold_slot, 0xff,
+            static_cast<std::size_t>(init_pools) * sizeof(int32_t), stream));
+        cold_ctx.gpu_p2s_ready = true;
+    }
+
+    auto* d_new_count = reinterpret_cast<uint32_t*>(ws.d_idx_scores);
+    uint32_t* d_new_pools = d_new_count + 1U;
+    XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(d_new_count, 0, sizeof(uint32_t), stream));
+    const uint32_t total_entries = n_tokens * kIndexerTopKBlocks;
+    const uint32_t max_new_cap = (cold_cap_blocks > cold_ctx.n_staged)
+                                     ? (cold_cap_blocks - cold_ctx.n_staged) : 0U;
+    const uint32_t dedup_grid = std::min<uint32_t>(240U, (total_entries + 255U) / 256U);
+    k_qsa_dedup_cold_pools<<<dedup_grid, 256, 0, stream>>>(
+        ws.d_top512_pools, total_entries, evict_pool_end,
+        cold_ctx.n_staged, max_new_cap,
+        ws.d_pool_to_cold_slot, d_new_count, d_new_pools);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    if (cold_ctx.ev_dedup_ready != nullptr) {
+        XCAL_HIP_RETURN_IF_ERR(hipEventRecord(cold_ctx.ev_dedup_ready, stream));
+    }
+    return hipSuccess;
+}
+
+hipError_t qsa_prefill_qkv_norm_stage_gpu(uint32_t pos_start,
+                                          uint32_t n_tokens,
+                                          const QsaPrefillWeightsGpu& weights,
+                                          QsaKvCacheGpu& kv_cache,
+                                          QsaPrefillWorkspaceGpu& ws,
+                                          const float* d_q_gate_full,
+                                          const bf16_t* d_q_gate_bf16,
+                                          const float* d_k_raw,
+                                          const float* d_v_raw,
+                                          const int32_t* d_inp_pos_4d,
+                                          QsaFa2AccumMode accum_mode,
+                                          float eps,
+                                          hipStream_t stream) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    const bool kv_is_q8 = (kv_cache.kv_precision == KvPrecision::kInt8);
+    const bool qg_is_bf16 = (d_q_gate_bf16 != nullptr && d_q_gate_full == nullptr);
+    const uint32_t qkv_items = n_tokens * (kAttnHeadsQ + kAttnHeadsKV);
+    const bool llama_f16_q = !kv_is_q8 && (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq);
+    if (kv_is_q8) {
+        if (qg_is_bf16) {
+            k_qsa_qkv_norm_imrope_cache<true, true><<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
+                d_q_gate_bf16, d_k_raw, d_v_raw, weights.w_q_norm_f32, weights.w_k_norm_f32,
+                d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                nullptr, nullptr, false, eps);
+        } else {
+            k_qsa_qkv_norm_imrope_cache<false, true><<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
+                d_q_gate_full, d_k_raw, d_v_raw, weights.w_q_norm_f32, weights.w_k_norm_f32,
+                d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                nullptr, nullptr, false, eps);
+        }
+    } else if (qg_is_bf16) {
+        k_qsa_qkv_norm_imrope_cache<true, false><<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
+            d_q_gate_bf16, d_k_raw, d_v_raw, weights.w_q_norm_f32, weights.w_k_norm_f32,
+            d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+            ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+            nullptr, nullptr, llama_f16_q, eps);
+    } else {
+        k_qsa_qkv_norm_imrope_cache<false, false><<<(qkv_items + 7U) / 8U, 256, 0, stream>>>(
+            d_q_gate_full, d_k_raw, d_v_raw, weights.w_q_norm_f32, weights.w_k_norm_f32,
+            d_inp_pos_4d, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+            ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+            nullptr, nullptr, llama_f16_q, eps);
+    }
+    return hipGetLastError();
+}
+
+hipError_t qsa_prefill_cold_stage_and_fa2_gpu(uint32_t pos_start,
+                                              uint32_t n_tokens,
+                                              QsaKvCacheGpu& kv_cache,
+                                              QsaPrefillWorkspaceGpu& ws,
+                                              float* d_out_attn_gated,
+                                              bf16_t* d_out_bf16_direct,
+                                              QsaFa2AccumMode accum_mode,
+                                              hipStream_t stream,
+                                              QsaColdKvContext& cold_ctx) noexcept {
+    if (n_tokens == 0U) return hipSuccess;
+    const uint32_t pos_end = pos_start + n_tokens;
+    const uint32_t evict_cutoff = pos_end - kv_cache.vram_ring_capacity;
+    const std::size_t kBlockKvBytes =
+        static_cast<std::size_t>(kIndexerPoolStride) * kv_cell_bytes(kv_cache.kv_precision);
+    const uint32_t cold_cap_blocks =
+        static_cast<uint32_t>(cold_ctx.ext_cold_slab_bytes / (2ULL * kBlockKvBytes));
+    auto* d_cold_slab = static_cast<uint8_t*>(cold_ctx.d_ext_cold_slab);
+    fp16_t* d_cold_k = reinterpret_cast<fp16_t*>(d_cold_slab);
+    fp16_t* d_cold_v = reinterpret_cast<fp16_t*>(
+        d_cold_slab + static_cast<std::size_t>(cold_cap_blocks) * kBlockKvBytes);
+
+    const bool kv_is_q8 = (kv_cache.kv_precision == KvPrecision::kInt8);
+    const bool use_fa2_2q = (std::getenv("XCAL_FA2_2Q") != nullptr);
+    const bool prof_det_s5 = (std::getenv("XCAL_PROF_DETAIL") != nullptr);
+    const auto td0 = prof_det_s5 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    const hipStream_t dma_st = (cold_ctx.stream_cold_dma != nullptr) ? cold_ctx.stream_cold_dma : stream;
+    if (dma_st != stream && cold_ctx.ev_dedup_ready != nullptr) {
+        XCAL_HIP_RETURN_IF_ERR(hipStreamWaitEvent(dma_st, cold_ctx.ev_dedup_ready, 0));
+    }
+
+    auto* d_new_count = reinterpret_cast<const uint32_t*>(ws.d_idx_scores);
+    const uint32_t max_new_cap = (cold_cap_blocks > cold_ctx.n_staged)
+                                     ? (cold_cap_blocks - cold_ctx.n_staged) : 0U;
+    const uint32_t bounce_u32_cap = static_cast<uint32_t>(kv_cache.spill_bounce_bytes / sizeof(uint32_t));
+    const uint32_t head_u32 = std::min<uint32_t>(8192U, std::min<uint32_t>(max_new_cap + 1U, bounce_u32_cap));
+    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+        kv_cache.h_spill_bounce_pinned, d_new_count,
+        static_cast<std::size_t>(head_u32) * sizeof(uint32_t),
+        hipMemcpyDeviceToHost, dma_st));
+    XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(dma_st));
+    const auto td1 = prof_det_s5 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    const auto* h_u32 = reinterpret_cast<const uint32_t*>(kv_cache.h_spill_bounce_pinned);
+    const uint32_t new_cnt = h_u32[0];
+    if (new_cnt > max_new_cap) {
+        return hipErrorOutOfMemory;
+    }
+
+    const uint32_t base_slot = cold_ctx.n_staged;
+    if (new_cnt > 0U) {
+        auto& new_pools = cold_ctx.new_pools_scratch;
+        new_pools.resize(new_cnt);
+        const uint32_t inline_cnt = std::min<uint32_t>(new_cnt, head_u32 - 1U);
+        if (inline_cnt > 0U) {
+            std::memcpy(new_pools.data(), h_u32 + 1U, static_cast<std::size_t>(inline_cnt) * sizeof(uint32_t));
+        }
+        uint32_t copied = inline_cnt;
+        while (copied < new_cnt) {
+            const uint32_t step = std::min<uint32_t>(new_cnt - copied, bounce_u32_cap);
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                kv_cache.h_spill_bounce_pinned, d_new_count + 1U + copied,
+                static_cast<std::size_t>(step) * sizeof(uint32_t),
+                hipMemcpyDeviceToHost, dma_st));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(dma_st));
+            std::memcpy(new_pools.data() + copied, kv_cache.h_spill_bounce_pinned,
+                        static_cast<std::size_t>(step) * sizeof(uint32_t));
+            copied += step;
+        }
+
+        // Double-buffered 14-core direct-to-pinned gather + async H2D on dma_st (overlapped with K/V/Q_gate!)
+        const std::size_t half_bytes = kv_cache.spill_bounce_bytes / 2ULL;
+        const uint32_t blk_per_slot = static_cast<uint32_t>(half_bytes / kBlockKvBytes);
+        auto* pin0 = static_cast<uint8_t*>(kv_cache.h_spill_bounce_pinned);
+        uint8_t* pins[2] = {pin0, pin0 + half_bytes};
+        bool in_flight[2] = {false, false};
+        uint32_t ping = 0U;
+        CpuThreadPool* pool = cold_ctx.cpu_pool;
+        hipEvent_t* ev2 = cold_ctx.dma_ev;
+
+        auto stream_plane = [&](uint8_t* d_dst_base, const uint8_t* h_src_base) -> hipError_t {
+            uint32_t off = 0U;
+            while (off < new_cnt) {
+                const uint32_t cnt = std::min<uint32_t>(blk_per_slot, new_cnt - off);
+                const uint32_t slot = ping & 1U;
+                if (in_flight[slot]) {
+                    XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(ev2[slot]));
+                    in_flight[slot] = false;
+                }
+                if (pool != nullptr && pool->is_running() && cnt >= 32U) {
+                    ColdGatherCtx gctx{pins[slot], h_src_base, new_pools.data() + off, cnt, kBlockKvBytes};
+                    pool->run_custom(cold_gather_worker, &gctx);
+                } else {
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        const std::size_t so = static_cast<std::size_t>(new_pools[off + i]) * kBlockKvBytes;
+                        std::memcpy(pins[slot] + static_cast<std::size_t>(i) * kBlockKvBytes,
+                                    h_src_base + so, kBlockKvBytes);
+                    }
+                }
+                const std::size_t dst_b = static_cast<std::size_t>(base_slot + off) * kBlockKvBytes;
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    d_dst_base + dst_b, pins[slot],
+                    static_cast<std::size_t>(cnt) * kBlockKvBytes,
+                    hipMemcpyHostToDevice, dma_st));
+                XCAL_HIP_RETURN_IF_ERR(hipEventRecord(ev2[slot], dma_st));
+                in_flight[slot] = true;
+                off += cnt;
+                ++ping;
+            }
+            return hipSuccess;
+        };
+
+        XCAL_HIP_RETURN_IF_ERR(stream_plane(
+            reinterpret_cast<uint8_t*>(d_cold_k), reinterpret_cast<const uint8_t*>(kv_cache.h_k_host_kv)));
+        XCAL_HIP_RETURN_IF_ERR(stream_plane(
+            reinterpret_cast<uint8_t*>(d_cold_v), reinterpret_cast<const uint8_t*>(kv_cache.h_v_host_kv)));
+        if (dma_st != stream && cold_ctx.ev_cold_ready != nullptr) {
+            XCAL_HIP_RETURN_IF_ERR(hipEventRecord(cold_ctx.ev_cold_ready, dma_st));
+        }
+        for (uint32_t s = 0; s < 2U; ++s) {
+            if (in_flight[s]) {
+                XCAL_HIP_RETURN_IF_ERR(hipEventSynchronize(ev2[s]));
+            }
+        }
+        cold_ctx.n_staged += new_cnt;
+        if (dma_st != stream && cold_ctx.ev_cold_ready != nullptr) {
+            XCAL_HIP_RETURN_IF_ERR(hipStreamWaitEvent(stream, cold_ctx.ev_cold_ready, 0));
+        }
+    }
+    const auto td2 = prof_det_s5 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    if (n_tokens >= 64U && !use_fa2_2q) {
+        const dim3 fa2_grid(kAttnHeadsKV, (n_tokens + 3U) / 4U);
+        if (kv_is_q8) {
+            k_qsa_prefill_fa2_w32_q4_regq<true, true><<<fa2_grid, 256, 0, stream>>>(
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                d_out_attn_gated, nullptr, d_out_bf16_direct);
+        } else if (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq) {
+            k_qsa_prefill_fa2_w32_q4<true, true, false><<<fa2_grid, 256, 0, stream>>>(
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                d_out_attn_gated, nullptr, d_out_bf16_direct);
+        } else {
+            k_qsa_prefill_fa2_w32_q4<false, true, false><<<fa2_grid, 256, 0, stream>>>(
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                d_out_attn_gated, nullptr, d_out_bf16_direct);
+        }
+    } else {
+        const dim3 fa2_grid((n_tokens + 1U) / 2U, kAttnHeadsKV);
+        if (kv_is_q8) {
+            k_qsa_prefill_fa2_w32<false, true, true><<<fa2_grid, 128, 0, stream>>>(
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                d_out_attn_gated, nullptr, d_out_bf16_direct);
+        } else if (accum_mode == QsaFa2AccumMode::kLlamaCppF16Vkq) {
+            k_qsa_prefill_fa2_w32<true, true, false><<<fa2_grid, 128, 0, stream>>>(
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                d_out_attn_gated, nullptr, d_out_bf16_direct);
+        } else {
+            k_qsa_prefill_fa2_w32<false, true, false><<<fa2_grid, 128, 0, stream>>>(
+                ws.d_q_scaled_f16, ws.d_gate_f32, kv_cache.d_k_f16, kv_cache.d_v_f16,
+                ws.d_top512_pools, pos_start, n_tokens, kv_cache.vram_ring_capacity,
+                d_cold_k, d_cold_v, ws.d_pool_to_cold_slot, evict_cutoff,
+                d_out_attn_gated, nullptr, d_out_bf16_direct);
+        }
+    }
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+
+    if (prof_det_s5) {
+        (void)hipStreamSynchronize(stream);
+        const auto td3 = std::chrono::steady_clock::now();
+        static uint64_t s_c = 0;
+        static double a_d2h = 0, a_up = 0, a_fa2 = 0;
+        static uint64_t a_new = 0;
+        a_d2h += std::chrono::duration<double, std::milli>(td1 - td0).count();
+        a_up += std::chrono::duration<double, std::milli>(td2 - td1).count();
+        a_fa2 += std::chrono::duration<double, std::milli>(td3 - td2).count();
+        a_new += new_cnt;
+        if ((++s_c % 280ULL) == 0ULL) {
+            std::fprintf(stderr,
+                "[qsa-s5-ovl] calls=%llu pos=%u | last280_ms: wait_d2h=%.1f up=%.1f fa2=%.1f new_blks=%llu\n",
+                static_cast<unsigned long long>(s_c), pos_start,
+                a_d2h, a_up, a_fa2, static_cast<unsigned long long>(a_new));
+            a_d2h = a_up = a_fa2 = 0;
+            a_new = 0;
+        }
+    }
     return hipSuccess;
 }
 

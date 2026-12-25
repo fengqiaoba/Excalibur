@@ -296,7 +296,89 @@ bool validate_decoded_image_dims(int w, int h, std::string* err_out) {
     return true;
 }
 
+bool is_png_magic(const uint8_t* data, std::size_t size) noexcept {
+    return size >= 8U && data[0] == 0x89U && data[1] == 0x50U && data[2] == 0x4EU &&
+           data[3] == 0x47U && data[4] == 0x0DU && data[5] == 0x0AU && data[6] == 0x1AU &&
+           data[7] == 0x0AU;
+}
+
+bool is_jpeg_magic(const uint8_t* data, std::size_t size) noexcept {
+    return size >= 3U && data[0] == 0xFFU && data[1] == 0xD8U && data[2] == 0xFFU;
+}
+
+// stb_image stores failure strings in a global non-thread-local pointer (`stbi__g_failure_reason`);
+// serialize stbi calls + failure-reason queries with a lightweight mutex.
+std::mutex& stbi_global_mutex() noexcept {
+    static std::mutex mu;
+    return mu;
+}
+
 }  // namespace
+
+bool vision_probe_image_memory(const uint8_t* data,
+                               std::size_t size,
+                               uint32_t* out_width,
+                               uint32_t* out_height,
+                               std::string* err_out) {
+    if (data == nullptr || size == 0U || out_width == nullptr || out_height == nullptr) {
+        return set_err(err_out, "vision_probe_image_memory: invalid arguments");
+    }
+    *out_width = 0U;
+    *out_height = 0U;
+    if (size > kVisionMaxDecodeInputBytes ||
+        size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return set_err(err_out, "vision_probe_image_memory: image buffer too large");
+    }
+
+    if (is_webp_magic(data, size)) {
+        const LibWebpApi& webp = get_libwebp_api();
+        if (!webp.loaded) {
+            return set_err(err_out, "vision_probe_image_memory: libwebp runtime library unavailable");
+        }
+        int w = 0;
+        int h = 0;
+        if (webp.get_info(data, size, &w, &h) == 0) {
+            return set_err(err_out, "vision_probe_image_memory: invalid or corrupted WebP header");
+        }
+        if (!validate_decoded_image_dims(w, h, err_out)) {
+            return false;
+        }
+        const std::size_t stride = static_cast<std::size_t>(w) * 3U;
+        if (stride > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            return set_err(err_out, "vision_probe_image_memory: WebP row stride overflow");
+        }
+        *out_width = static_cast<uint32_t>(w);
+        *out_height = static_cast<uint32_t>(h);
+        return true;
+    }
+
+    if (!is_png_magic(data, size) && !is_jpeg_magic(data, size)) {
+        return set_err(err_out, "vision_probe_image_memory: unsupported image magic header");
+    }
+
+    int info_w = 0;
+    int info_h = 0;
+    int info_comp = 0;
+    bool info_ok = false;
+    std::string stbi_err;
+    {
+        std::lock_guard<std::mutex> lk(stbi_global_mutex());
+        info_ok = (stbi_info_from_memory(data, static_cast<int>(size), &info_w, &info_h, &info_comp) != 0);
+        if (!info_ok) {
+            const char* reason = stbi_failure_reason();
+            stbi_err = (reason != nullptr) ? reason : "unsupported or corrupted image";
+        }
+    }
+    if (!info_ok) {
+        return set_err(err_out, "stbi_info_from_memory failed: " + stbi_err);
+    }
+    if (!validate_decoded_image_dims(info_w, info_h, err_out)) {
+        return false;
+    }
+    *out_width = static_cast<uint32_t>(info_w);
+    *out_height = static_cast<uint32_t>(info_h);
+    return true;
+}
 
 bool vision_decode_image_memory(const uint8_t* data,
                                 std::size_t size,
@@ -343,10 +425,18 @@ bool vision_decode_image_memory(const uint8_t* data,
     int info_w = 0;
     int info_h = 0;
     int info_comp = 0;
-    if (stbi_info_from_memory(data, static_cast<int>(size), &info_w, &info_h, &info_comp) == 0) {
-        const char* reason = stbi_failure_reason();
-        return set_err(err_out, std::string("stbi_info_from_memory failed: ") +
-                                    (reason ? reason : "unsupported or corrupted image"));
+    bool info_ok = false;
+    std::string stbi_err;
+    {
+        std::lock_guard<std::mutex> lk(stbi_global_mutex());
+        info_ok = (stbi_info_from_memory(data, static_cast<int>(size), &info_w, &info_h, &info_comp) != 0);
+        if (!info_ok) {
+            const char* reason = stbi_failure_reason();
+            stbi_err = (reason != nullptr) ? reason : "unsupported or corrupted image";
+        }
+    }
+    if (!info_ok) {
+        return set_err(err_out, "stbi_info_from_memory failed: " + stbi_err);
     }
     if (!validate_decoded_image_dims(info_w, info_h, err_out)) {
         return false;
@@ -355,12 +445,20 @@ bool vision_decode_image_memory(const uint8_t* data,
     int w = 0;
     int h = 0;
     int comp = 0;
-    unsigned char* pixels = stbi_load_from_memory(
-        data, static_cast<int>(size), &w, &h, &comp, 3);
+    unsigned char* pixels = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(stbi_global_mutex());
+        pixels = stbi_load_from_memory(data, static_cast<int>(size), &w, &h, &comp, 3);
+        if (pixels == nullptr || w <= 0 || h <= 0) {
+            const char* reason = stbi_failure_reason();
+            stbi_err = (reason != nullptr) ? reason : "unknown error";
+        }
+    }
     if (pixels == nullptr || w <= 0 || h <= 0) {
-        const char* reason = stbi_failure_reason();
-        return set_err(err_out, std::string("stbi_load_from_memory failed: ") +
-                                    (reason ? reason : "unknown error"));
+        if (pixels != nullptr) {
+            stbi_image_free(pixels);
+        }
+        return set_err(err_out, "stbi_load_from_memory failed: " + stbi_err);
     }
     if (!validate_decoded_image_dims(w, h, err_out)) {
         stbi_image_free(pixels);
@@ -406,32 +504,57 @@ std::pair<uint32_t, uint32_t> vision_smart_resize_dims(uint32_t src_w,
     const int prev_round = std::fegetround();
     std::fesetround(FE_TONEAREST);
 
-    auto round_by_factor = [align](float x) -> int {
-        const float q = x / static_cast<float>(align);
-        return static_cast<int>(std::nearbyint(q)) * align;
+    const int64_t align64 = static_cast<int64_t>(align);
+    auto round_by_factor = [align64](float x) -> int64_t {
+        const float q = x / static_cast<float>(align64);
+        return static_cast<int64_t>(std::nearbyint(q)) * align64;
     };
-    auto ceil_by_factor = [align](float x) -> int {
-        return static_cast<int>(std::ceil(x / static_cast<float>(align))) * align;
+    auto ceil_by_factor = [align64](float x) -> int64_t {
+        return static_cast<int64_t>(std::ceil(x / static_cast<float>(align64))) * align64;
     };
-    auto floor_by_factor = [align](float x) -> int {
-        return static_cast<int>(std::floor(x / static_cast<float>(align))) * align;
+    auto floor_by_factor = [align64](float x) -> int64_t {
+        return static_cast<int64_t>(std::floor(x / static_cast<float>(align64))) * align64;
     };
 
-    int w_bar = std::max(align, round_by_factor(static_cast<float>(width)));
-    int h_bar = std::max(align, round_by_factor(static_cast<float>(height)));
+    int64_t w_bar = std::max(align64, round_by_factor(static_cast<float>(width)));
+    int64_t h_bar = std::max(align64, round_by_factor(static_cast<float>(height)));
 
     const int64_t max_px = static_cast<int64_t>(hp.max_pixels());
     const int64_t min_px = static_cast<int64_t>(hp.min_pixels());
-    if (max_px > 0 && static_cast<int64_t>(h_bar) * w_bar > max_px) {
-        const float beta = std::sqrt(static_cast<float>(height) * static_cast<float>(width) /
-                                     static_cast<float>(max_px));
-        h_bar = std::max(align, floor_by_factor(static_cast<float>(height) / beta));
-        w_bar = std::max(align, floor_by_factor(static_cast<float>(width) / beta));
-    } else if (min_px > 0 && static_cast<int64_t>(h_bar) * w_bar < min_px) {
+    const int64_t raw_px = static_cast<int64_t>(height) * static_cast<int64_t>(width);
+    if (max_px > 0 && h_bar * w_bar > max_px) {
+        if (raw_px > max_px) {
+            const float beta = std::sqrt(static_cast<float>(height) * static_cast<float>(width) /
+                                         static_cast<float>(max_px));
+            h_bar = std::max(align64, floor_by_factor(static_cast<float>(height) / beta));
+            w_bar = std::max(align64, floor_by_factor(static_cast<float>(width) / beta));
+        }
+    } else if (min_px > 0 && h_bar * w_bar < min_px) {
         const float beta = std::sqrt(static_cast<float>(min_px) /
                                      (static_cast<float>(height) * static_cast<float>(width)));
-        h_bar = ceil_by_factor(static_cast<float>(height) * beta);
-        w_bar = ceil_by_factor(static_cast<float>(width) * beta);
+        h_bar = std::max(align64, ceil_by_factor(static_cast<float>(height) * beta));
+        w_bar = std::max(align64, ceil_by_factor(static_cast<float>(width) * beta));
+    }
+
+    // Strict post-condition clamp: extreme aspect ratios (e.g. 16384x1 or clamping
+    // one dimension up to `align`) must never exceed `hp.max_image_tokens`.
+    if (max_px > 0 && h_bar * w_bar > max_px) {
+        if (w_bar >= h_bar) {
+            const int64_t cap_w = std::max(align64, (max_px / h_bar / align64) * align64);
+            w_bar = std::min(w_bar, cap_w);
+        } else {
+            const int64_t cap_h = std::max(align64, (max_px / w_bar / align64) * align64);
+            h_bar = std::min(h_bar, cap_h);
+        }
+        while (h_bar * w_bar > max_px) {
+            if (w_bar >= h_bar && w_bar > align64) {
+                w_bar -= align64;
+            } else if (h_bar > align64) {
+                h_bar -= align64;
+            } else {
+                break;
+            }
+        }
     }
 
     std::fesetround(prev_round);

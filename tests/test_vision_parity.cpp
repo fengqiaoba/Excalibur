@@ -150,6 +150,40 @@ int main(int argc, char** argv) {
         else if (arg == "--expected-active-slots" && i + 1 < argc) expected_active_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
     }
 
+    // [Stage 3.5 P2-6] Extreme aspect-ratio smart_resize bound verification (<= max_image_tokens)
+    {
+        xcal::VisionModelHparams hp_def{};
+        const uint32_t align = hp_def.align_size();
+        const std::pair<uint32_t, uint32_t> cases[] = {
+            {16384U, 1U}, {1U, 16384U}, {16384U, 257U}, {16384U, 273U},
+            {16384U, 300U}, {200000U, 1U}, {1U, 200000U}, {16384U, 3900U},
+        };
+        for (const auto& [sw, sh] : cases) {
+            const auto [rw, rh] = xcal::vision_smart_resize_dims(sw, sh, hp_def);
+            const uint64_t toks = (static_cast<uint64_t>(rw) / align) * (static_cast<uint64_t>(rh) / align);
+            if (rw == 0U || rh == 0U || (rw % align) != 0U || (rh % align) != 0U ||
+                toks > hp_def.max_image_tokens) {
+                std::fprintf(stderr,
+                             "FAIL [P2-6]: smart_resize(%ux%u) -> %ux%u (%llu toks > %u)\n",
+                             sw, sh, rw, rh, static_cast<unsigned long long>(toks),
+                             hp_def.max_image_tokens);
+                return 1;
+            }
+        }
+        xcal::VisionModelHparams hp_small{};
+        hp_small.max_image_tokens = 128U;
+        const auto [rw_s, rh_s] = xcal::vision_smart_resize_dims(16384U, 1U, hp_small);
+        const uint64_t toks_s = (static_cast<uint64_t>(rw_s) / align) * (static_cast<uint64_t>(rh_s) / align);
+        if (rw_s == 0U || rh_s == 0U || (rw_s % align) != 0U || (rh_s % align) != 0U ||
+            toks_s > hp_small.max_image_tokens) {
+            std::fprintf(stderr,
+                         "FAIL [P2-6]: smart_resize(16384x1, max=128) -> %ux%u (%llu toks > 128)\n",
+                         rw_s, rh_s, static_cast<unsigned long long>(toks_s));
+            return 1;
+        }
+        std::printf("[PASS] [P2-6] smart_resize extreme aspect-ratio bounds verified (<= 4096 & <= 128 toks)\n");
+    }
+
     if (!baseline_only && (img1_path.empty() || img2_path.empty())) {
         std::fprintf(stderr, "Usage: %s --img1 <p1> --img2 <p2> [--ref-emb1 <f1>] [--ref-emb2 <f2>] [--mmproj <gguf>] [--pack <dir>]\n", argv[0]);
         return 2;

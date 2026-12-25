@@ -1813,6 +1813,13 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
     if (base_pos > 0U && opt_h_prev_h_nextn == nullptr) {
         return false;
     }
+    if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
+        kv_cache_.vram_kv_cap > 0U && base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap &&
+        (base_pos + n_tokens) > kv_cache_.vram_kv_cap) {
+        if (mirror_qsa_kv_range_to_host(kv_cache_, 0U, base_pos, stream) != hipSuccess) {
+            return false;
+        }
+    }
     // Use up to 1024-token sub-chunks when max_chunk >= 2048 ([1024*4, 4096] = 64 MiB fits in d_q_gate_proj!)
     const uint32_t sub_cap = std::max<uint32_t>(1U, std::min<uint32_t>(1024U, scratch.max_chunk_tokens / 2U));
     float* d_eh_buf = scratch.qsa_ws.d_q_gate_proj;  // [max_chunk, 8192] = 32 MiB -> fits [512*4, 4096]

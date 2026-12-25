@@ -1582,24 +1582,24 @@ uint64_t fnv1a_64_bytes(const uint8_t* data, std::size_t len) noexcept {
     return h;
 }
 
-bool has_supported_image_magic(const uint8_t* data, std::size_t len) noexcept {
+std::string_view detect_image_magic_mime(const uint8_t* data, std::size_t len) noexcept {
     // PNG: 89 50 4E 47 0D 0A 1A 0A
     if (len >= 8U && data[0] == 0x89U && data[1] == 0x50U && data[2] == 0x4EU &&
         data[3] == 0x47U && data[4] == 0x0DU && data[5] == 0x0AU && data[6] == 0x1AU &&
         data[7] == 0x0AU) {
-        return true;
+        return "image/png";
     }
     // JPEG: FF D8 FF
     if (len >= 3U && data[0] == 0xFFU && data[1] == 0xD8U && data[2] == 0xFFU) {
-        return true;
+        return "image/jpeg";
     }
     // WebP: RIFF....WEBP
     if (len >= 12U && data[0] == 0x52U && data[1] == 0x49U && data[2] == 0x46U &&
         data[3] == 0x46U && data[8] == 0x57U && data[9] == 0x45U && data[10] == 0x42U &&
         data[11] == 0x50U) {
-        return true;
+        return "image/webp";
     }
-    return false;
+    return {};
 }
 
 int base64_char_value(unsigned char c) noexcept {
@@ -1751,9 +1751,16 @@ bool parse_data_image_url(std::string_view raw_url,
     if (!decode_base64_strict(b64_payload, kHttpMaxSingleImageBytes, &raw_bytes, http_status_out, err_out)) {
         return false;
     }
-    if (!has_supported_image_magic(raw_bytes.data(), raw_bytes.size())) {
+    const std::string_view detected_mime =
+        detect_image_magic_mime(raw_bytes.data(), raw_bytes.size());
+    if (detected_mime.empty()) {
         if (http_status_out) *http_status_out = 400;
         return set_err(err_out, "Decoded image_url bytes do not match PNG, JPEG, or WebP magic header");
+    }
+    if (detected_mime != norm_mime) {
+        if (http_status_out) *http_status_out = 400;
+        return set_err(err_out, "Decoded image_url magic header (" + std::string(detected_mime) +
+                                    ") does not match declared MIME type (" + norm_mime + ")");
     }
 
     out_img->mime_type = std::move(norm_mime);
@@ -2243,13 +2250,21 @@ void HttpServer::accept_loop() {
             if (conn_workers_.size() >= max_conns) {
                 rejected = true;
             } else {
-                auto w = std::make_unique<ConnWorker>();
-                w->fd = cfd;
-                ConnWorker* raw_w = w.get();
+                bool pushed = false;
                 try {
-                    w->th = std::thread(&HttpServer::handle_connection_entry, this, raw_w);
+                    if (conn_workers_.capacity() < max_conns) {
+                        conn_workers_.reserve(max_conns);
+                    }
+                    auto w = std::make_unique<ConnWorker>();
+                    w->fd = cfd;
+                    ConnWorker* raw_w = w.get();
                     conn_workers_.push_back(std::move(w));
+                    pushed = true;
+                    raw_w->th = std::thread(&HttpServer::handle_connection_entry, this, raw_w);
                 } catch (...) {
+                    if (pushed) {
+                        conn_workers_.pop_back();
+                    }
                     rejected = true;
                 }
             }

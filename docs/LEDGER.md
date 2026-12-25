@@ -7,8 +7,8 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`M8.1-Vision (Stage 2A + 2B) 封板 DONE（OpenAI image_url PNG/JPEG/WebP HTTP+SSE 多模态接入 + --vision dynamic 零显存常驻动态借槽 + 端到端 Avalon 对拍与安全边界全过 + 生产开启视觉下纯文本 7/7 门禁零回归：Gate 1 309/309 内核 ScratchSize=0、0 警告、0 串库、0 显存槽损失；Gate V PNG/JPEG/WebP + 双图 + 3 轮多轮活 KV 复用 + 13/13 安全边界 + 10 轮混合零泄漏；Gate 2 连续独立重启 10/10 比特一致 SHA 与 Stage 1 完全吻合、暖态 Decode 82.19 tok/s；Gate 3 170K/290K 5/5 PASS；Gate 4 180K 水合 0.708 s < 1.0 s + fp16 跨档拒载；Gate 5 PPL 8.0292；Gate 6 100/100 稳态零泄漏；Gate 7 10/10 双档核心回归全 RC=0，就绪进入 Stage 2.5 主机重启开 ReBAR）`**（**M8.1 / 128 GB 扩容档暂缓搁置**）
-- **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=0`, 256M BAR0)** + **i5-14600KF (`6P+8E`)**
+- **当前活跃里程碑**：**`Stage 3 + Stage 3.5 盲审清零 DONE（4 P1 + 7 P2 + 历史单测 test_runtime_foundations 全清零；16 GiB ReBAR 已开启，MOVDIR64B 40-hop 门铃实测 0.224 ms / 5.61 us/layer；0 编译警告、0 ROCm 7.1 串库、304/304 xcal-server 内核 ScratchSize=0、6/6 定向回归 RC=0、峰值 GTT 41.33 MiB < 64 MiB、VmSwap=0 kB、16500/16500 巨页空闲）`**（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=1`, 16 GiB ReBAR)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
 - **首发目标模型**：`/data/models/UD-Q8_K_XL/`（`Qwen4-35B-A3B-abliterated-UD-Q8_K_XL` 双分片 + `mtp-bf16/mtp-q8_0.gguf`）
@@ -219,3 +219,27 @@
 | **Gate 7** | 双档核心 C++ 回归 (`int8` + `fp16` + 视觉 + 水合 Test 4) | 9/9 `RC=0` | **10/10 全部 `RC=0`** (`cpu_vnni`, `vision_parity` `cos=0.99993/0.99997`, `hyd_int8/fp16` 含 Test 4, `pf32k/512k × int8/fp16` `3836–3906 tok/s`, `mtp_int8/fp16` `1280/1280` + 1000 步 0 dirty) | **PASS** |
 
 - **落盘证据路径**：`logs/m8_1_vision_2b_{cmake,build,ldd,kernels,sha,gate_v,gate_v_srv_off,gate_v_srv_dyn,avalon_parity,avalon_srv,g2_r1_ab,g2_r1_srv,g2_r1_mon,g2_r2_ab,g2_r2_srv,g2_r2_mon,g2_r3_ab,g2_r3_srv,g2_r3_mon,g3_stress,g3_srv,g3_mon,hydrate_180k,g4_srv_cold,g4_srv_restart,g4_srv_fp16_reject,ppl_build,ppl,100turns,g6_srv,g7_cpu_vnni,g7_vision_parity,g7_hyd_int8,g7_hyd_fp16,g7_pf32k_int8,g7_pf32k_fp16,g7_pf512k_int8,g7_pf512k_fp16,g7_mtp_int8,g7_mtp_fp16}.log`。
+
+### Stage 3 + Stage 3.5 — 六路异构增量盲审与 4 P1 + 7 P2 + 历史单测清零（DONE）
+- **基线与范围**：锁定 `HEAD = 5c87365`，在 16 GiB ReBAR (`IsLargeBar=1`) 实机环境下，逐项清零 Stage 3 六路异构增量盲审收敛出的 **4 项 P1 + 7 项 P2 + 1 项历史单测**，并补全定向回归用例（不含重型 7 项长压测）。
+- **清零修复清单**：
+  1. **`P1-1` (`src/runtime/engine.cpp`)**：将 `Engine::prefill_tokens` 中 `expert_cache_.acquire_coherence_on_stream(stream)` 移至 `begin_prefill_session(...)` 之后、`prefill_sequence(...)` 之前（覆盖临时与复用会话双路径，失败时清理临时会话），消除 `evict_slots_at_or_above()` 后漏发 RDNA3 L2/MALL `hipStreamWaitEvent`。
+  2. **`P1-2` (`include/xcal/http_server.hpp`)**：`JsonValue::make_number(double x)` 仅在 `std::isfinite(x) && x >= -9223372036854775808.0 && x < 9223372036854775808.0` 时强转 `int64_t`，越界置 `0` 交由 `json_to_int64_strict` 按 `num_val` 严格拒收，消除解析 `1e30`/`1e300` 的 C++ 未定义行为。
+  3. **`P1-3` (`include/xcal/prefix_cache.hpp`, `src/runtime/prefix_cache.cpp`, `src/server/server_backend.cpp`)**：`persist_session_to_nvme` 补写 `entry.kv_precision = sm.kv_precision()`，`match_longest_prefix` 增加可选 `expected_kv_precision` 过滤（RAM + NVMe 统一校验），`restore_longest_prefix` 主匹配与 NVMe 回退循环及 `ExcaliburBackend` 全链路按 `sm->kv_precision()` 过滤。
+  4. **`P1-4` (`src/runtime/engine.cpp`, `src/runtime/mtp_drafter.cpp`)**：`Engine` 拆分独立 `mtp_host_kv_synced_len_` 水位（在 `reset_session` / `rollback_to` / `sync_state_from_state_manager` 同步维护），修复骨干 `include_mtp=false` 推进 `host_kv_synced_len_` 后短路跳过 `q=10` (MTP) Host KV 镜像；同时在 `MtpDrafter::prefill_kv_fast_bf16_gpu()` 补齐跨 32K 窗前 `[0, base_pos)` 历史 Host KV 回补镜像。
+  5. **`P2-1` (`src/server/http_protocol.cpp`)**：`accept_loop` 先 `reserve(max_conns)` 并 `push_back(std::move(w))` 再启动 `std::thread`（失败回滚 `pop_back`），消除 `bad_alloc` 析构 joinable 线程引发 `std::terminate()`。
+  6. **`P2-2` (`src/runtime/prefix_cache.cpp`, `src/runtime/state_manager.cpp`)**：`hydrate_session_from_nvme` 补 `wait_bg_kv_locked()`；`.xhyd` 只读 `open` 加 `O_NOFOLLOW`，`.tmp` 创建加 `O_EXCL | O_NOFOLLOW` 与原子序号防碰撞；`StateManager::load_snapshot_from_file` 改用单 fd `open(O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` + `fstat(S_ISREG)` + `EINTR`-safe 全量 `read` + 严格 EOF 校验，消除 `stat -> ifstream` TOCTOU。
+  7. **`P2-3` (`src/runtime/engine.cpp`)**：`used_macro` 补齐 `req.d_inp_pos_4d == nullptr && req.h_pos_4d == nullptr && req.num_image_spans == 0U` 判断，与 `prefill_pipeline.cpp` 严格一致。
+  8. **`P2-4` (`src/runtime/prefill_pipeline.cpp`)**：`h_pos_sec` 在 `use_pinned_io_staging || bounce_cap == 0U` 走异步 `hipMemcpyAsync` 时于离开作用域前显式 `hipStreamSynchronize(stream)`，消除悬垂异步读取风险。
+  9. **`P2-5` (`src/runtime/engine.cpp`)**：`Engine::rollback_to(0)` 清零 `rope_pos_delta_ = 0` 与 `session_has_vision_ = false`。
+  10. **`P2-6` (`include/xcal/vision.hpp`, `src/runtime/vision_encoder.cpp`, `src/server/server_backend.cpp`)**：为 `stbi_*` 与 `stbi_failure_reason()` 加轻量全局互斥锁消除 data race；新增 `vision_probe_image_memory` 供 `validate_multimodal_images` 仅做轻量头/魔数/尺寸像素校验避免 `infer_mu_` 外整图解码丢弃；`vision_smart_resize_dims` 对极端长宽比（如 `16384x1`、`200000x1`）严格后置钳制输出 token 数 `<= hp.max_image_tokens`。
+  11. **`P2-7` (`src/server/http_protocol.cpp`)**：`parse_data_image_url` 改为 `detect_image_magic_mime` 严格校验解码字节魔数与声明 MIME（`image/png` / `image/jpeg` / `image/webp`）一致。
+  12. **历史单测修复 (`tests/test_runtime_foundations.cpp`)**：Gate B 异步换入等待改用 `flush_async_replacement()`（适配 `enqueue_step+2` 确定性提交），Gate C 按 `sm.kv_cell_bytes()` 与 `*_raw_by_slot` 适配默认 `--kv int8` 布局。
+- **定向验证结果（全部 `RC=0`）**：
+  - **构建与静态审计**：0 编译警告 / 0 错误；`ldd build/xcal-server` 100% `/opt/rocm/core-10.2/` 零 7.1 串库；`build/xcal-server` 全部 `304/304` `gfx1101` 内核 `ScratchSize == 0`。
+  - **`test_runtime_foundations`**：`RC=0`（Gate A `2899/2899`、Gate B `async_swaps=2` 0 错位、Gate C 位精确回滚 + **16 GiB ReBAR `MOVDIR64B` 40-hop 门铃实测 median `0.224 ms` (`5.61 us/layer`), p90 `0.225 ms` < `0.500 ms`**；`GTT=41.32 MiB`, `VmSwap=0 kB`）。
+  - **`test_cpu_vnni`**：`RC=0`（`Phys DRAM BW=38.96 GB/s (103.2%)`, `GTT=15.18 MiB`, `VmSwap=0 kB`）。
+  - **`test_server_hydration --kv int8` / `--kv fp16`**：双档 `RC=0`（135K NVMe 水合 `0.908 s` / `1.620 s`；Test 4 新增 `1e300` 无 UB、`P1-3` 双档共存 RAM+NVMe 精度过滤、`P2-7` MIME/魔数不匹配拒收全部 PASS；`GTT=30.26 MiB`, `VmSwap=0 kB`）。
+  - **`test_vision_parity`（baseline + dynamic）**：`RC=0`（`[P2-6]` 极端长宽比 `smart_resize <= 4096 & <= 128` PASS；ReBAR 下 `--vision dynamic` vs `--vision off` **`3,321 == 3,321` 零槽损失**；Avalon CPU 对拍 `cos=0.99993136 / 0.99997255`；`GTT=41.33 MiB`, `VmSwap=0 kB`）。
+  - **`test_e2e_mtp --kv int8`**：`RC=0`（`rebar=ON`；Gate 2 `1280/1280` ×2 100% 精确；Gate 3 `1,000` 步全拒回滚 `0` 脏位 `rn_rel_L2=0.000e+00`；峰值 `GTT=41.33 MiB`, `VmSwap=0 kB`, 释放后 `HugePages_Free=16500/16500`）。
+- **落盘证据路径**：`logs/stage3_5_fix_{build,ldd,kernels,runtime_foundations,cpu_vnni,hyd_int8,hyd_fp16,vision_baseline,vision_parity,mtp_int8}.log`。

@@ -559,11 +559,10 @@ void run_gate_b_expert_cache(const PackLoader& pack, const std::string& profile_
     REQUIRE_TRUE(l3_gpu_mid[cold_exp] == -1 && l3_gpu_mid[vic_exp] == orig_vic_slot,
                  "GPU expert_to_slot mutated prematurely before hipEventQuery succeeded!");
 
-    // Release gate -> SDMA completes -> `poll_async_replacement()` atomically flips table!
+    // Release gate -> SDMA completes -> `flush_async_replacement()` atomically flips table!
     std::atomic_ref<uint32_t>(*h_gate).store(1U, std::memory_order_release);
-    while (!cache.poll_async_replacement()) {
-        // Non-blocking poll until hipEventQuery == hipSuccess
-    }
+    REQUIRE_TRUE(cache.flush_async_replacement(),
+                 "flush_async_replacement failed after releasing SDMA gate!");
     const int16_t promoted_slot = cache.host_slot(3, cold_exp);
     REQUIRE_TRUE(promoted_slot >= 0 && promoted_slot != orig_vic_slot &&
                      cache.host_slot(3, static_cast<uint32_t>(vic_exp)) == -1,
@@ -699,9 +698,10 @@ void run_gate_c_state_and_doorbell() {
         fill_dev_pattern(sm.ple_conv_ring(0), b.ple_conv_ring_bytes, 0x43U);
 
         // Populate active KV [0..18], active pooled blocks [0..3], and active tail [0..2]!
-        std::vector<fp16_t> kv_19(19 * kAttnKVWidth);
+        const std::size_t kv_cell_b = sm.kv_cell_bytes();
+        std::vector<uint8_t> kv_19(19 * kv_cell_b);
         for (std::size_t i = 0; i < kv_19.size(); ++i) {
-            kv_19[i] = fp16_t{static_cast<uint16_t>(0x3800U + (i & 0x01FFU))};
+            kv_19[i] = static_cast<uint8_t>((i * 73ULL + 0x38U) & 0xFFU);
         }
         std::vector<fp16_t> pool_4(4 * kIndexerDim);
         for (std::size_t i = 0; i < pool_4.size(); ++i) {
@@ -712,10 +712,10 @@ void run_gate_c_state_and_doorbell() {
             tail_3[i] = fp16_t{static_cast<uint16_t>(0x3500U + (i & 0x00FFU))};
         }
         for (uint32_t q = 0; q < sm.num_qsa_layers(); ++q) {
-            CHECK_HIP(hipMemcpy(sm.qsa_vram_k_by_slot(q, 0), kv_19.data(),
-                                kv_19.size() * sizeof(fp16_t), hipMemcpyHostToDevice));
-            CHECK_HIP(hipMemcpy(sm.qsa_vram_v_by_slot(q, 0), kv_19.data(),
-                                kv_19.size() * sizeof(fp16_t), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 0), kv_19.data(),
+                                kv_19.size(), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(sm.qsa_vram_v_raw_by_slot(q, 0), kv_19.data(),
+                                kv_19.size(), hipMemcpyHostToDevice));
             CHECK_HIP(hipMemcpy(sm.qsa_indexer_pool_by_slot(q, 0), pool_4.data(),
                                 pool_4.size() * sizeof(fp16_t), hipMemcpyHostToDevice));
             CHECK_HIP(hipMemcpy(sm.qsa_indexer_tail_by_slot(q, 0), tail_3.data(),
@@ -758,13 +758,13 @@ void run_gate_c_state_and_doorbell() {
         fill_dev_pattern(sm.gdn_conv_ring_by_slot(0), b.gdn_conv_ring_bytes, 0xDFU);
         fill_dev_pattern(sm.ple_conv_ring(0), b.ple_conv_ring_bytes, 0xCCU);
         fill_dev_pattern(sm.qsa_indexer_tail_by_slot(0), b.qsa_indexer_tail_bytes, 0xBBU);
-        std::vector<fp16_t> dirty_kv(4 * kAttnKVWidth, fp16_t{0x3C00U});
+        std::vector<uint8_t> dirty_kv(4 * kv_cell_b, 0x3CU);
         std::vector<fp16_t> dirty_pool(kIndexerDim, fp16_t{0x3C00U});
         for (uint32_t q = 0; q < sm.num_qsa_layers(); ++q) {
-            CHECK_HIP(hipMemcpy(sm.qsa_vram_k_by_slot(q, 19), dirty_kv.data(),
-                                dirty_kv.size() * sizeof(fp16_t), hipMemcpyHostToDevice));
-            CHECK_HIP(hipMemcpy(sm.qsa_vram_v_by_slot(q, 19), dirty_kv.data(),
-                                dirty_kv.size() * sizeof(fp16_t), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 19), dirty_kv.data(),
+                                dirty_kv.size(), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(sm.qsa_vram_v_raw_by_slot(q, 19), dirty_kv.data(),
+                                dirty_kv.size(), hipMemcpyHostToDevice));
             CHECK_HIP(hipMemcpy(sm.qsa_indexer_pool_by_slot(q, 4), dirty_pool.data(),
                                 dirty_pool.size() * sizeof(fp16_t), hipMemcpyHostToDevice));
         }
@@ -788,7 +788,7 @@ void run_gate_c_state_and_doorbell() {
         // Verify Tier-512K host spill/stage + atomic file Session Hydration roundtrip
         REQUIRE_TRUE(sm.spill_kv_range_to_host(0, 0, 19), "spill_kv_range_to_host");
         CHECK_HIP(hipDeviceSynchronize());
-        CHECK_HIP(hipMemset(sm.qsa_vram_k_by_slot(0, 0), 0, 19 * kAttnKVWidth * sizeof(fp16_t)));
+        CHECK_HIP(hipMemset(sm.qsa_vram_k_raw_by_slot(0, 0), 0, 19 * kv_cell_b));
         REQUIRE_TRUE(sm.stage_kv_range_to_vram(0, 0, 0, 19), "stage_kv_range_to_vram");
         CHECK_HIP(hipDeviceSynchronize());
 

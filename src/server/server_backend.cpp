@@ -1091,7 +1091,8 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                                 ? prefix_cache_->config().model_fingerprint
                                 : compute_state_fingerprint(engine_->state_manager().config());
         const PrefixMatchResult match = prefix_cache_->match_longest_prefix(
-            prompt_tokens, /*min_tail_tokens_to_eval=*/1U, fp);
+            prompt_tokens, /*min_tail_tokens_to_eval=*/1U, fp,
+            engine_->state_manager().kv_precision());
         if (match.hit && match.matched_tokens > 0U) {
             HydrationStats hyd{};
             std::string cache_err;
@@ -1740,19 +1741,20 @@ bool ExcaliburBackend::validate_multimodal_images(const ChatGenerationRequest& r
             if (http_status_out != nullptr) *http_status_out = 413;
             return set_err(err_out, "Image payload exceeds 16 MiB limit at index " + std::to_string(i));
         }
-        VisionRgbImage rgb{};
+        uint32_t img_w = 0U;
+        uint32_t img_h = 0U;
         std::string dec_err;
-        if (!vision_decode_image_memory(img.bytes.data(), img.bytes.size(), &rgb, &dec_err)) {
+        if (!vision_probe_image_memory(img.bytes.data(), img.bytes.size(), &img_w, &img_h, &dec_err)) {
             if (http_status_out != nullptr) {
                 const bool too_big =
                     (dec_err.find("exceed") != std::string::npos ||
                      dec_err.find("too large") != std::string::npos);
                 *http_status_out = too_big ? 413 : 400;
             }
-            return set_err(err_out, "Failed to decode image[" + std::to_string(i) + "]: " + dec_err);
+            return set_err(err_out, "Invalid image[" + std::to_string(i) + "] header: " + dec_err);
         }
         if (venc != nullptr) {
-            const std::size_t req_vram = venc->required_vram_bytes_for_image(rgb.width, rgb.height);
+            const std::size_t req_vram = venc->required_vram_bytes_for_image(img_w, img_h);
             const uint32_t need_slots = static_cast<uint32_t>(
                 (req_vram + kTrunkExpertStrideBytes - 1U) / kTrunkExpertStrideBytes);
             if (req_vram == 0U || need_slots == 0U || need_slots >= total_slots) {

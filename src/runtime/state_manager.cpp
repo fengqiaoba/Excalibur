@@ -4,9 +4,12 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -841,8 +844,20 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
     if (out_snap == nullptr) {
         return set_err(err_out, "Null out_snap");
     }
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+        }
+    } guard{::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+    if (guard.fd < 0) {
+        return set_err(err_out, "Failed to open StateSnapshot: " + path);
+    }
+
     struct stat st{};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (::fstat(guard.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         return set_err(err_out, "Invalid or non-regular StateSnapshot file: " + path);
     }
     constexpr uint64_t kHeaderBytes =
@@ -852,25 +867,38 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
         return set_err(err_out, "Truncated StateSnapshot header: " + path);
     }
 
-    std::ifstream f(path, std::ios::binary);
-    if (!f.is_open()) {
-        return set_err(err_out, "Failed to open StateSnapshot: " + path);
-    }
+    auto read_exact = [&](void* dst, std::size_t n) -> bool {
+        auto* p = static_cast<uint8_t*>(dst);
+        std::size_t done = 0U;
+        while (done < n) {
+            const ssize_t r = ::read(guard.fd, p + done, n - done);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) {
+                return false;
+            }
+            done += static_cast<std::size_t>(r);
+        }
+        return true;
+    };
 
     StateSnapshot s{};
-    f.read(reinterpret_cast<char*>(&s.magic), sizeof(s.magic));
-    f.read(reinterpret_cast<char*>(&s.format_version), sizeof(s.format_version));
-    f.read(reinterpret_cast<char*>(&s.seq_len), sizeof(s.seq_len));
-    f.read(reinterpret_cast<char*>(&s.mtp_kv_len), sizeof(s.mtp_kv_len));
-    f.read(reinterpret_cast<char*>(&s.num_qsa_layers), sizeof(s.num_qsa_layers));
-    f.read(reinterpret_cast<char*>(&s.gdn_conv_channels), sizeof(s.gdn_conv_channels));
-    f.read(reinterpret_cast<char*>(&s.ple_conv_channels), sizeof(s.ple_conv_channels));
     uint32_t kv_p = 0;
-    f.read(reinterpret_cast<char*>(&kv_p), sizeof(kv_p));
-    f.read(reinterpret_cast<char*>(&s.payload_crc64), sizeof(s.payload_crc64));
+    const bool hdr_ok =
+        read_exact(&s.magic, sizeof(s.magic)) &&
+        read_exact(&s.format_version, sizeof(s.format_version)) &&
+        read_exact(&s.seq_len, sizeof(s.seq_len)) &&
+        read_exact(&s.mtp_kv_len, sizeof(s.mtp_kv_len)) &&
+        read_exact(&s.num_qsa_layers, sizeof(s.num_qsa_layers)) &&
+        read_exact(&s.gdn_conv_channels, sizeof(s.gdn_conv_channels)) &&
+        read_exact(&s.ple_conv_channels, sizeof(s.ple_conv_channels)) &&
+        read_exact(&kv_p, sizeof(kv_p)) &&
+        read_exact(&s.payload_crc64, sizeof(s.payload_crc64));
     remaining -= kHeaderBytes;
 
-    if (!f || s.magic != 0x5843414C53544154ULL || s.format_version != 2U || kv_p > 1U ||
+    if (!hdr_ok || s.magic != 0x5843414C53544154ULL || s.format_version != 2U || kv_p > 1U ||
         s.seq_len > kTargetMaxContext || s.mtp_kv_len > s.seq_len ||
         s.num_qsa_layers == 0U || s.num_qsa_layers > 16U ||
         s.gdn_conv_channels == 0U || s.gdn_conv_channels > kGdnConvChannels * 4U ||
@@ -899,7 +927,7 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
             return false;
         }
         uint64_t count = 0;
-        if (!f.read(reinterpret_cast<char*>(&count), sizeof(count))) {
+        if (!read_exact(&count, sizeof(count))) {
             return false;
         }
         remaining -= sizeof(uint64_t);
@@ -909,8 +937,7 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
         }
         const uint64_t bytes = count * kElemSize;
         vec.resize(static_cast<std::size_t>(count));
-        if (bytes > 0ULL &&
-            !f.read(reinterpret_cast<char*>(vec.data()), static_cast<std::streamsize>(bytes))) {
+        if (bytes > 0ULL && !read_exact(vec.data(), static_cast<std::size_t>(bytes))) {
             return false;
         }
         remaining -= bytes;
@@ -928,8 +955,13 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
         !read_vec(s.mtp_pending, 0ULL, max_mtp_pending)) {
         return set_err(err_out, "Corrupt, oversized, or truncated StateSnapshot: " + path);
     }
+    uint8_t eof_byte = 0U;
+    ssize_t eof_r = 0;
+    do {
+        eof_r = ::read(guard.fd, &eof_byte, 1U);
+    } while (eof_r < 0 && errno == EINTR);
     const std::size_t kv_unit = static_cast<std::size_t>(s.num_qsa_layers) * cell_bytes;
-    if (remaining != 0ULL || s.qsa_k_active.size() != s.qsa_v_active.size() ||
+    if (remaining != 0ULL || eof_r != 0 || s.qsa_k_active.size() != s.qsa_v_active.size() ||
         (kv_unit > 0U && (s.qsa_k_active.size() % kv_unit) != 0U)) {
         return set_err(err_out, "Malformed StateSnapshot section size or trailing bytes: " + path);
     }

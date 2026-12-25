@@ -124,6 +124,12 @@ struct MultimodalPromptPlan {
 // Image Decode & Preprocessing Utilities (Callable directly by Stage 2B HTTP)
 // ============================================================================
 
+bool vision_probe_image_memory(const uint8_t* data,
+                               std::size_t size,
+                               uint32_t* out_width,
+                               uint32_t* out_height,
+                               std::string* err_out = nullptr);
+
 bool vision_decode_image_memory(const uint8_t* data,
                                 std::size_t size,
                                 VisionRgbImage* out,

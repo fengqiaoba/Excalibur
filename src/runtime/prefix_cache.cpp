@@ -916,7 +916,7 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
             continue;
         }
         const std::string full_path = cfg_.nvme_hydration_dir + "/" + std::string(name);
-        const int fd = ::open(full_path.c_str(), O_RDONLY | O_CLOEXEC);
+        const int fd = ::open(full_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) {
             continue;
         }
@@ -1534,9 +1534,11 @@ void PrefixCache::update_ram_expert_counts(std::span<const int32_t> prefix_token
     }
 }
 
-PrefixMatchResult PrefixCache::match_longest_prefix(std::span<const int32_t> query_tokens,
-                                                    uint32_t min_tail_tokens_to_eval,
-                                                    uint64_t expected_fingerprint) const {
+PrefixMatchResult PrefixCache::match_longest_prefix(
+    std::span<const int32_t> query_tokens,
+    uint32_t min_tail_tokens_to_eval,
+    uint64_t expected_fingerprint,
+    std::optional<KvPrecision> expected_kv_precision) const {
     std::lock_guard<std::mutex> lk(mu_);
     wait_bg_kv_locked();
     PrefixMatchResult best{};
@@ -1550,6 +1552,9 @@ PrefixMatchResult PrefixCache::match_longest_prefix(std::span<const int32_t> que
     for (std::size_t i = 0; i < ram_slots_.size(); ++i) {
         const auto& s = ram_slots_[i];
         if (s.seq_len == 0 || s.seq_len > max_match) {
+            continue;
+        }
+        if (expected_kv_precision.has_value() && s.kv_precision != *expected_kv_precision) {
             continue;
         }
         if (want_fp != 0ULL && s.model_fingerprint != 0ULL && s.model_fingerprint != want_fp) {
@@ -1571,6 +1576,9 @@ PrefixMatchResult PrefixCache::match_longest_prefix(std::span<const int32_t> que
     if (cfg_.auto_hydrate_nvme_on_miss) {
         for (const auto& e : nvme_index_) {
             if (e.seq_len == 0 || e.seq_len > max_match || e.seq_len <= best.matched_tokens) {
+                continue;
+            }
+            if (expected_kv_precision.has_value() && e.kv_precision != *expected_kv_precision) {
                 continue;
             }
             if (want_fp != 0ULL && e.model_fingerprint != 0ULL &&
@@ -1863,11 +1871,12 @@ bool PrefixCache::restore_longest_prefix(std::span<const int32_t> query_tokens,
         (void)discover_nvme_sessions(nullptr);
     }
 
-    PrefixMatchResult m = match_longest_prefix(query_tokens, min_tail_tokens_to_eval, fp);
+    const KvPrecision want_prec = sm->kv_precision();
+    PrefixMatchResult m = match_longest_prefix(query_tokens, min_tail_tokens_to_eval, fp, want_prec);
     if (!m.hit && !try_rescan && !cfg_.nvme_hydration_dir.empty() &&
         cfg_.auto_hydrate_nvme_on_miss) {
         (void)discover_nvme_sessions(nullptr);
-        m = match_longest_prefix(query_tokens, min_tail_tokens_to_eval, fp);
+        m = match_longest_prefix(query_tokens, min_tail_tokens_to_eval, fp, want_prec);
     }
 
     if (!m.hit) {
@@ -1895,6 +1904,7 @@ bool PrefixCache::restore_longest_prefix(std::span<const int32_t> query_tokens,
             uint32_t best_len = 0U;
             for (const auto& e : nvme_index_) {
                 if (e.seq_len == 0 || e.seq_len > max_match || e.seq_len <= best_len) continue;
+                if (e.kv_precision != want_prec) continue;
                 if (fp != 0ULL && e.model_fingerprint != 0ULL && e.model_fingerprint != fp) continue;
                 if (std::memcmp(e.tokens.data(), query_tokens.data(),
                                 e.seq_len * sizeof(int32_t)) == 0) {
@@ -2098,10 +2108,13 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
     const std::string final_path =
         hyd_dir + "/session_" + kv_precision_name(sm.kv_precision()) + "_" +
         std::to_string(hdr.seq_len) + "_" + hex16 + ".xhyd";
+    static std::atomic<uint64_t> g_tmp_seq{0};
+    const uint64_t tmp_seq = g_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
     const std::string tmp_path =
-        final_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(t0 & 0xFFFFFU);
+        final_path + ".tmp." + std::to_string(::getpid()) + "." +
+        std::to_string(t0) + "." + std::to_string(tmp_seq);
 
-    const int fd = ::open(tmp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    const int fd = ::open(tmp_path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         return set_err(err_out, "Failed to open temporary NVMe session file: " + tmp_path);
     }
@@ -2242,6 +2255,7 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
             if (e.file_path == final_path) {
                 e.model_fingerprint = fp;
                 e.seq_len = hdr.seq_len;
+                e.kv_precision = sm.kv_precision();
                 e.file_bytes = hdr.total_file_bytes;
                 e.lru_tick = ++tick_counter_;
                 e.prefix_sha256 = sha;
@@ -2255,6 +2269,7 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
             e.file_path = final_path;
             e.model_fingerprint = fp;
             e.seq_len = hdr.seq_len;
+            e.kv_precision = sm.kv_precision();
             e.file_bytes = hdr.total_file_bytes;
             e.lru_tick = ++tick_counter_;
             e.prefix_sha256 = sha;
@@ -2296,6 +2311,7 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
     uint64_t expected_fp = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        wait_bg_kv_locked();
         if (!initialized_) {
             return set_err(err_out, "PrefixCache not initialized");
         }
@@ -2306,7 +2322,7 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
         expected_fp = resolve_fingerprint_locked(sm->config());
     }
 
-    const int fd = ::open(file_path.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return set_err(err_out, "Failed to open NVMe session file: " + file_path);
     }

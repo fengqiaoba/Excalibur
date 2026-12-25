@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <span>
 #include <string>
@@ -193,9 +194,11 @@ public:
 
     // Finds the longest valid prefix checkpoint (across RAM slots and indexed NVMe sessions)
     // matching `query_tokens` while leaving at least `min_tail_tokens_to_eval` trailing tokens.
-    PrefixMatchResult match_longest_prefix(std::span<const int32_t> query_tokens,
-                                           uint32_t min_tail_tokens_to_eval = 0,
-                                           uint64_t expected_fingerprint = 0) const;
+    PrefixMatchResult match_longest_prefix(
+        std::span<const int32_t> query_tokens,
+        uint32_t min_tail_tokens_to_eval = 0,
+        uint64_t expected_fingerprint = 0,
+        std::optional<KvPrecision> expected_kv_precision = std::nullopt) const;
 
     // Restores the longest matching prefix directly into `sm` (from RAM or cold NVMe hydration).
     bool restore_longest_prefix(std::span<const int32_t> query_tokens,

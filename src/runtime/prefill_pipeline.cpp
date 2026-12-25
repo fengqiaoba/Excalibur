@@ -795,6 +795,10 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
                          h_pos_sec.size() * sizeof(int32_t), "hipMemcpyAsync(pos_4d)")) {
             return false;
         }
+        if ((cfg_.use_pinned_io_staging || bounce_cap == 0U) &&
+            !check_hip_err(hipStreamSynchronize(stream), "hipStreamSynchronize(pos_4d)", err_out)) {
+            return false;
+        }
         d_chunk_pos_4d = scratch_.d_inp_pos_4d_scratch;
     }
 

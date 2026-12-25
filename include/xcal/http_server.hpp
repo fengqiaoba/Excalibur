@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -87,7 +88,9 @@ inline JsonValue JsonValue::make_number(double x) noexcept {
     JsonValue v{};
     v.kind = Kind::kNumber;
     v.num_val = x;
-    v.int_val = static_cast<int64_t>(x);
+    v.int_val = (std::isfinite(x) && x >= -9223372036854775808.0 && x < 9223372036854775808.0)
+                    ? static_cast<int64_t>(x)
+                    : 0;
     v.is_int = false;
     return v;
 }

@@ -3373,20 +3373,39 @@ struct Engine::Impl {
     bool session_has_vision_ = false;
     const float* last_prefill_h_nextn_dev_ = nullptr;
     uint32_t host_kv_synced_len_ = 0;
+    uint32_t mtp_host_kv_synced_len_ = 0;
 
     bool mirror_host_kv_up_to(uint32_t target_pos, bool include_mtp) noexcept {
-        if (target_pos <= host_kv_synced_len_ ||
-            state_mgr_.host_kv_k_by_slot(0) == nullptr ||
+        if (state_mgr_.host_kv_k_by_slot(0) == nullptr ||
             state_mgr_.host_kv_v_by_slot(0) == nullptr) {
             return true;
         }
+        const uint32_t total_qsa = state_mgr_.num_qsa_layers();
+        const uint32_t backbone_qsa = std::min<uint32_t>(kNumBackboneQsaLayers, total_qsa);
         const uint32_t win = state_mgr_.vram_kv_window();
-        const uint32_t min_vram_pos = (target_pos > win) ? (target_pos - win) : 0U;
-        const uint32_t from_pos = std::max(host_kv_synced_len_, min_vram_pos);
-        if (from_pos >= target_pos) {
+
+        const bool bb_need = (target_pos > host_kv_synced_len_);
+        const uint32_t bb_min_vram = (target_pos > win) ? (target_pos - win) : 0U;
+        const uint32_t bb_from = std::max(host_kv_synced_len_, bb_min_vram);
+        const bool bb_copy = bb_need && (bb_from < target_pos);
+        if (bb_need && !bb_copy) {
             host_kv_synced_len_ = target_pos;
+        }
+
+        const uint32_t mtp_target = std::min(target_pos, state_mgr_.mtp_kv_len());
+        const bool mtp_need =
+            include_mtp && (total_qsa > kNumBackboneQsaLayers) && (mtp_target > mtp_host_kv_synced_len_);
+        const uint32_t mtp_min_vram = (mtp_target > win) ? (mtp_target - win) : 0U;
+        const uint32_t mtp_from = std::max(mtp_host_kv_synced_len_, mtp_min_vram);
+        const bool mtp_copy = mtp_need && (mtp_from < mtp_target);
+        if (mtp_need && !mtp_copy) {
+            mtp_host_kv_synced_len_ = mtp_target;
+        }
+
+        if (!bb_copy && !mtp_copy) {
             return true;
         }
+
         struct MirrorEvents {
             hipEvent_t events[2]{};
             ~MirrorEvents() {
@@ -3400,16 +3419,7 @@ struct Engine::Impl {
                 return false;
             }
         }
-        const uint32_t num_qsa =
-            include_mtp ? state_mgr_.num_qsa_layers()
-                        : std::min<uint32_t>(kNumBackboneQsaLayers, state_mgr_.num_qsa_layers());
-        for (uint32_t q = 0; q < num_qsa; ++q) {
-            const uint32_t end_pos =
-                (q < kNumBackboneQsaLayers) ? target_pos
-                                            : std::min(target_pos, state_mgr_.mtp_kv_len());
-            if (end_pos <= from_pos) {
-                continue;
-            }
+        auto mirror_layer = [&](uint32_t q, uint32_t from_pos, uint32_t end_pos) -> bool {
             QsaKvCacheGpu kv{};
             kv.kv_precision = state_mgr_.kv_precision();
             kv.d_k_f16 = state_mgr_.qsa_vram_k_by_slot(q, 0);
@@ -3424,8 +3434,24 @@ struct Engine::Impl {
                 (void)hipStreamSynchronize(stream_compute_);
                 return false;
             }
+            return true;
+        };
+        if (bb_copy) {
+            for (uint32_t q = 0; q < backbone_qsa; ++q) {
+                if (!mirror_layer(q, bb_from, target_pos)) {
+                    return false;
+                }
+            }
+            host_kv_synced_len_ = target_pos;
         }
-        host_kv_synced_len_ = target_pos;
+        if (mtp_copy) {
+            for (uint32_t q = kNumBackboneQsaLayers; q < total_qsa; ++q) {
+                if (!mirror_layer(q, mtp_from, mtp_target)) {
+                    return false;
+                }
+            }
+            mtp_host_kv_synced_len_ = mtp_target;
+        }
         return true;
     }
     uint32_t streamer_alias_slots_ = 0;
@@ -3569,6 +3595,8 @@ struct Engine::Impl {
         prefill_rb1_valid_ = false;
         rope_pos_delta_ = 0;
         session_has_vision_ = false;
+        host_kv_synced_len_ = 0U;
+        mtp_host_kv_synced_len_ = 0U;
         prefill_views_ = PrefillEngineViews{};
         last_prefill_timing_ = PrefillTimingBreakdown{};
 
@@ -4735,6 +4763,8 @@ struct Engine::Impl {
         prefill_rb1_valid_ = false;
         rope_pos_delta_ = 0;
         session_has_vision_ = false;
+        host_kv_synced_len_ = 0U;
+        mtp_host_kv_synced_len_ = 0U;
         if (prefill_state_vram_.device_base() != nullptr && prefill_state_vram_.used() > 0U) {
             if (hipMemsetAsync(prefill_state_vram_.device_base(), 0,
                                prefill_state_vram_.used(), stream_compute_) != hipSuccess) {
@@ -5733,6 +5763,7 @@ bool Engine::is_initialized() const noexcept {
 
 bool Engine::reset_session() noexcept {
     impl_->host_kv_synced_len_ = 0U;
+    impl_->mtp_host_kv_synced_len_ = 0U;
     return impl_->reset_session();
 }
 
@@ -6132,12 +6163,15 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                 return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
             }
         }
-        if (impl_->expert_cache_.acquire_coherence_on_stream(stream) != hipSuccess) {
-            return set_err(err_out, "prefill_tokens: ExpertCache coherence acquire failed");
-        }
         const bool own_temp_session = !impl_->in_prefill_session_;
         if (own_temp_session && impl_->streamer_alias_slots_ > 0U) {
             begin_prefill_session(need_cold_slab, n_tokens);
+        }
+        if (impl_->expert_cache_.acquire_coherence_on_stream(stream) != hipSuccess) {
+            if (own_temp_session && impl_->in_prefill_session_) {
+                end_prefill_session(/*adapt_experts=*/false);
+            }
+            return set_err(err_out, "prefill_tokens: ExpertCache coherence acquire failed");
         }
         PrefillResult pf_res{};
         const bool pf_ok = impl_->prefill_pipeline_.prefill_sequence(impl_->prefill_views_,
@@ -6165,7 +6199,9 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         {
             const auto& sc = impl_->prefill_pipeline_.scratch();
             const bool used_macro =
-                (mm_plan == nullptr) &&
+                (req.d_inp_pos_4d == nullptr) &&
+                (req.h_pos_4d == nullptr) &&
+                (req.num_image_spans == 0U) &&
                 (n_tokens > impl_->prefill_pipeline_.config().max_chunk_tokens) &&
                 (sc.max_macro_tokens > impl_->prefill_pipeline_.config().max_chunk_tokens);
             impl_->last_prefill_h_nextn_dev_ =
@@ -6511,6 +6547,10 @@ bool Engine::rollback_to(uint32_t target_pos) noexcept {
         return false;
     }
     if (target_pos == cur) {
+        if (target_pos == 0U) {
+            impl_->rope_pos_delta_ = 0;
+            impl_->session_has_vision_ = false;
+        }
         return true;
     }
     const uint32_t rejected = cur - target_pos;
@@ -6518,7 +6558,14 @@ bool Engine::rollback_to(uint32_t target_pos) noexcept {
                                        impl_->stream_compute_)) {
         return false;
     }
+    if (target_pos == 0U) {
+        impl_->rope_pos_delta_ = 0;
+        impl_->session_has_vision_ = false;
+    }
     impl_->host_kv_synced_len_ = std::min(impl_->host_kv_synced_len_, target_pos);
+    impl_->mtp_host_kv_synced_len_ =
+        std::min(impl_->mtp_host_kv_synced_len_,
+                 std::min(target_pos, impl_->state_mgr_.mtp_kv_len()));
     for (uint32_t q = 0; q < impl_->state_mgr_.num_qsa_layers(); ++q) {
         auto& kv = impl_->qsa_kv_views_[q];
         if (kv.d_idx_k_raw == nullptr || kv.idx_raw_cap == 0U) {
@@ -7034,6 +7081,7 @@ bool Engine::sync_state_from_state_manager() noexcept {
     impl_->rope_pos_delta_ = 0;
     impl_->session_has_vision_ = false;
     impl_->host_kv_synced_len_ = impl_->state_mgr_.seq_len();
+    impl_->mtp_host_kv_synced_len_ = impl_->state_mgr_.mtp_kv_len();
     const hipStream_t stream = impl_->stream_compute_;
     for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
         auto& gs = impl_->gdn_states_[s];

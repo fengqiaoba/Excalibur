@@ -1536,6 +1536,41 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
                                            "{\"prompt\":[1,9999999]}",
                                            false, &r) && r.status == 400,
                         "P1-5: completions OOB token ID must return 400!");
+
+            // [Stage 3.5 P1-2] 1e300 / 1e30 parse cleanly without UB (int_val==0) & rejected with 400
+            JsonValue huge_doc{};
+            std::string perr;
+            TEST_ASSERT(parse_json("{\"max_tokens\":1e300,\"seed\":1e30}", &huge_doc, &perr), perr.c_str());
+            const JsonValue* mt = huge_doc.find("max_tokens");
+            const JsonValue* sd = huge_doc.find("seed");
+            TEST_ASSERT(mt != nullptr && mt->is_number() && !mt->is_int && mt->int_val == 0 &&
+                            sd != nullptr && sd->is_number() && !sd->is_int && sd->int_val == 0,
+                        "Stage 3.5 P1-2: out-of-range double must leave int_val == 0 without UB!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/chat/completions",
+                                           "{\"max_tokens\":1e300,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                                           false, &r) && r.status == 400,
+                        "Stage 3.5 P1-2: chat max_tokens=1e300 must return 400!");
+
+            // [Stage 3.5 P2-7] Declared MIME vs image magic mismatch must be rejected with 400
+            // PNG magic (89 50 4E 47 0D 0A 1A 0A) = iVBORw0KGgo= ; JPEG magic (FF D8 FF E0) = /9j/4A==
+            TEST_ASSERT(loopback_http_call(
+                            port, "POST", "/v1/chat/completions",
+                            "{\"messages\":[{\"role\":\"user\",\"content\":["
+                            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,/9j/4A==\"}}]}]}",
+                            false, &r) && r.status == 400,
+                        "Stage 3.5 P2-7: PNG MIME with JPEG magic must return 400!");
+            TEST_ASSERT(loopback_http_call(
+                            port, "POST", "/v1/chat/completions",
+                            "{\"messages\":[{\"role\":\"user\",\"content\":["
+                            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,iVBORw0KGgo=\"}}]}]}",
+                            false, &r) && r.status == 400,
+                        "Stage 3.5 P2-7: JPEG MIME with PNG magic must return 400!");
+            TEST_ASSERT(loopback_http_call(
+                            port, "POST", "/v1/chat/completions",
+                            "{\"messages\":[{\"role\":\"user\",\"content\":["
+                            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/webp;base64,iVBORw0KGgo=\"}}]}]}",
+                            false, &r) && r.status == 400,
+                        "Stage 3.5 P2-7: WebP MIME with PNG magic must return 400!");
         }
 
         // [P1-4] Mid-body stalled client MUST NOT block srv.stop()
@@ -1556,7 +1591,94 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
         }
     }
 
-    std::printf("[PASS] Test 4: All Stage 1 blind-review regressions passed!\n");
+    // ------------------------------------------------------------------------
+    // 4F. [Stage 3.5 P1-3] Dual-Precision Coexistence & Precision-Filtered Matching
+    // ------------------------------------------------------------------------
+    {
+        const std::string p13_dir =
+            "/tmp/xcal_stage35_p13_" + std::to_string(::getpid()) + "_" + kv_precision_name(kv_prec);
+        (void)::mkdir(p13_dir.c_str(), 0700);
+        std::vector<std::string> p13_files;
+
+        const KvPrecision other_prec =
+            (kv_prec == KvPrecision::kInt8) ? KvPrecision::kFp16 : KvPrecision::kInt8;
+
+        StateManagerConfig sm_match_cfg{};
+        sm_match_cfg.tier = ContextTier::kCustom;
+        sm_match_cfg.kv_precision = kv_prec;
+        sm_match_cfg.max_seq_len = 512U;
+        sm_match_cfg.vram_kv_window = 512U;
+        sm_match_cfg.allocate_gdn_s_checkpoint = false;
+        sm_match_cfg.allocate_gdn_replay_stash = false;
+
+        StateManagerConfig sm_other_cfg = sm_match_cfg;
+        sm_other_cfg.kv_precision = other_prec;
+
+        StateManager sm_match, sm_other, sm_restore;
+        std::string err;
+        TEST_ASSERT(sm_match.init(sm_match_cfg, &err), err.c_str());
+        TEST_ASSERT(sm_other.init(sm_other_cfg, &err), err.c_str());
+        TEST_ASSERT(sm_restore.init(sm_match_cfg, &err), err.c_str());
+
+        std::vector<int32_t> query(300U);
+        for (uint32_t i = 0U; i < 300U; ++i) {
+            query[i] = static_cast<int32_t>(35100 + i);
+        }
+        const std::vector<int32_t> tok_short(query.begin(), query.begin() + 128);
+        const std::vector<int32_t> tok_long(query.begin(), query.begin() + 256);
+        TEST_ASSERT(sm_match.advance(128U, tok_short.data(), 0U), "P1-3: advance sm_match failed");
+        sm_match.set_mtp_kv_len(128U);
+        TEST_ASSERT(sm_other.advance(256U, tok_long.data(), 0U), "P1-3: advance sm_other failed");
+        sm_other.set_mtp_kv_len(256U);
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.max_ram_slots = 4U;
+        pc_cfg.max_ram_bytes = 512ULL * 1024ULL * 1024ULL;
+        pc_cfg.nvme_hydration_dir = p13_dir;
+        pc_cfg.auto_hydrate_nvme_on_miss = true;
+        pc_cfg.model_fingerprint = 0x35353535ULL;
+
+        PrefixCache pc_live;
+        TEST_ASSERT(pc_live.init(pc_cfg, &err), err.c_str());
+        std::string p_short, p_long;
+        TEST_ASSERT(pc_live.persist_session_to_nvme(sm_match, &p_short, false, nullptr, nullptr, &err),
+                    err.c_str());
+        TEST_ASSERT(pc_live.persist_session_to_nvme(sm_other, &p_long, false, nullptr, nullptr, &err),
+                    err.c_str());
+        p13_files.push_back(p_short);
+        p13_files.push_back(p_long);
+
+        // Live PrefixCache (populated via persist_session_to_nvme) must skip longer wrong-precision entry
+        const PrefixMatchResult m_live =
+            pc_live.match_longest_prefix(query, 1U, pc_cfg.model_fingerprint, kv_prec);
+        TEST_ASSERT(m_live.hit && m_live.from_nvme && m_live.matched_tokens == 128U &&
+                        m_live.nvme_path == p_short,
+                    "Stage 3.5 P1-3: live match_longest_prefix failed to filter by kv_precision!");
+
+        // Fresh PrefixCache (populated via discover_nvme_sessions) must also hydrate 128-tok matching entry
+        PrefixCache pc_fresh;
+        TEST_ASSERT(pc_fresh.init(pc_cfg, &err), err.c_str());
+        HydrationStats hst{};
+        TEST_ASSERT(pc_fresh.restore_longest_prefix(query, &sm_restore, 1U, nullptr, &hst, &err),
+                    err.c_str());
+        TEST_ASSERT(hst.matched_tokens == 128U && sm_restore.seq_len() == 128U &&
+                        hst.source_path == p_short,
+                    "Stage 3.5 P1-3: restore_longest_prefix failed to pick matching-precision NVMe file!");
+
+        // Also check RAM slot precision filtering: longer wrong-precision RAM slot must be skipped
+        TEST_ASSERT(pc_fresh.capture_checkpoint(sm_other, false, nullptr, nullptr, &err, nullptr, nullptr, true),
+                    err.c_str());
+        pc_fresh.flush_deferred_bg_copy();
+        const PrefixMatchResult m_ram_skip =
+            pc_fresh.match_longest_prefix(query, 1U, pc_cfg.model_fingerprint, kv_prec);
+        TEST_ASSERT(m_ram_skip.hit && m_ram_skip.matched_tokens == 128U,
+                    "Stage 3.5 P1-3: RAM slot with mismatched kv_precision was not filtered out!");
+
+        cleanup_dir_files(p13_dir, p13_files);
+        std::printf("  [PASS] [Stage 3.5 P1-3] Dual-precision RAM & NVMe coexistence filtering verified!\n");
+    }
+
+    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 blind-review regressions passed!\n");
     return true;
 }
 

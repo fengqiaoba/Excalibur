@@ -147,10 +147,6 @@ struct PrefixCheckpoint {
     std::vector<uint32_t> mtp_expert_counts;  // [256] blk.40 hot-expert counts (1 KiB RAM-only)
 
     std::size_t memory_bytes() const noexcept;
-    StateSnapshot to_state_snapshot() const;
-    static PrefixCheckpoint from_state_snapshot(const StateSnapshot& snap,
-                                                uint32_t vram_kv_window = 32768,
-                                                uint64_t model_fingerprint = 0);
 };
 
 class PrefixCache {
@@ -186,6 +182,7 @@ public:
                             bool fresh_host_kv_synced = false,
                             bool pause_bg_until_release = false);
     void release_deferred_bg_copy() noexcept;
+    void flush_deferred_bg_copy() noexcept;
 
     void update_ram_expert_counts(std::span<const int32_t> prefix_tokens,
                                   const uint32_t* counts_40x256,
@@ -243,6 +240,7 @@ private:
         std::string file_path;
         uint64_t model_fingerprint = 0;
         uint32_t seq_len = 0;
+        KvPrecision kv_precision = KvPrecision::kInt8;
         std::size_t file_bytes = 0;
         uint64_t lru_tick = 0;
         Sha256Digest prefix_sha256{};
@@ -258,7 +256,15 @@ private:
                                            const void* d_src,
                                            std::size_t bytes,
                                            hipStream_t stream);
-    void enforce_ram_budget_locked(std::size_t incoming_bytes);
+    void enforce_ram_budget_locked(std::size_t incoming_bytes,
+                                   const Sha256Digest* opt_protected_sha = nullptr,
+                                   uint32_t opt_protected_seq_len = 0);
+    bool insert_checkpoint_locked(PrefixCheckpoint ckpt,
+                                  std::size_t deferred_extra_bytes,
+                                  const Sha256Digest* opt_protected_sha,
+                                  uint32_t opt_protected_seq_len,
+                                  PrefixCheckpoint** out_slot_ptr,
+                                  std::string* err_out);
     void enforce_nvme_budget_locked();
     uint64_t resolve_fingerprint_locked(const StateManagerConfig& sm_cfg) const noexcept;
     void wait_bg_kv_locked() const noexcept;

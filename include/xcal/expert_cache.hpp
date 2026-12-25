@@ -146,7 +146,6 @@ public:
 
     void export_freq_ema(std::vector<uint32_t>* out) const;
     void reset_session_counts() noexcept;
-    void add_session_counts(const uint32_t* counts_40x256) noexcept;
     void export_session_counts(std::vector<uint32_t>* out) const;
 
     uint32_t evict_slots_at_or_above(uint32_t start_slot) noexcept;
@@ -156,6 +155,10 @@ public:
 
     // Waits synchronously for any in-flight `stream_sdma_` swap and commits it (for tests/teardown).
     bool flush_async_replacement() noexcept;
+
+    // Issues an acquire barrier on `compute_stream` whenever SDMA weight/map updates have been
+    // published since the last compute-stream acquire (ensures RDNA3 L2/MALL coherence).
+    hipError_t acquire_coherence_on_stream(hipStream_t compute_stream) noexcept;
 
     // ------------------------------------------------------------------------
     // Zero-Copy Host & Device Views (Plug-and-Play with M1.2 hip_ops.hpp)
@@ -242,6 +245,7 @@ private:
                                         const TrunkExpertArena* arena) const noexcept;
     void mirror_layer_map_to_gpu(uint32_t layer) noexcept;
     void mirror_all_maps_to_gpu() noexcept;
+    void mark_gpu_published() noexcept;
     int32_t acquire_spare_staging_slot() noexcept;
 
     ExpertCacheConfig cfg_{};
@@ -261,6 +265,8 @@ private:
 
     hipStream_t stream_sdma_ = nullptr;
     hipEvent_t ev_sdma_ = nullptr;
+    hipEvent_t ev_publish_ = nullptr;
+    bool compute_acquire_pending_ = false;
 
     std::array<std::array<int16_t, kNumExperts>, kNumBackboneLayers> h_expert_to_slot_{};
     std::array<std::array<uint32_t, kNumExperts>, kNumBackboneLayers> freq_ema_{};

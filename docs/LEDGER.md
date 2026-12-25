@@ -137,3 +137,38 @@
 | Gate 7 双档位回归 (`fp16` + `int8`) | — | 4/4 `fp16` PASS | **`fp16` 5/5 + `int8` 4/4 全部 `RC=0`** | 无损 FP16 零破坏 + INT8 全自检过关 |
 
 - **落盘证据路径**：`logs/kv_int8_build.log`、`logs/kv_int8_ldd.log`、`logs/kv_int8_kernels.log`、`logs/kv_int8_sha.log`、`logs/kv_int8_g2_r{1,2}_{ab,srv,mon}.log`、`logs/kv_int8_g3_{stress,srv,mon}.log`、`logs/kv_int8_hydrate_180k.log`、`logs/kv_int8_g4_srv_{cold,restart,fp16_reject}.log`、`logs/kv_int8_ppl{,_r2}.log`、`logs/kv_int8_100turns.log`、`logs/kv_int8_g6_srv.log`、`logs/kv_int8_g1_runtime_standalone.log`、`logs/kv_int8_g7_{cpu_vnni,hyd_fp16,hyd_int8,pf32k_fp16,pf32k_int8,pf512k_fp16,pf512k_int8,mtp_fp16,mtp_int8}.log`、`logs/kv_int8_dryrun_{default,fp16,conf}.log`。
+### Stage 1 双路盲审 13 项缺陷清零修复记录（2026-12-25，基线 `6ddb659`）
+
+- **修复范围**：清零 Codex + DeepSeek 双路盲审交叉印证的全部 **13 项缺陷（4 P0 + 6 P1 + 3 P2）**，保守清理 4 处无引用死代码（`PrefixCheckpoint::to_state_snapshot` / `from_state_snapshot` / `compute_checkpoint_crc`、`ExpertCache::add_session_counts`），并在 `tests/test_server_hydration.cpp` 新增 **Test 4 专项回归套件**（`--kv int8` 与 `--kv fp16` 双档全绿）。
+- **13 项缺陷逐项清零摘要**：
+  - `[P0-1]` 跨会话 RAM 恢复（`store_host_kv_in_ram=0`）从线性 VRAM KV 完整回填 `host_kv`（含 MTP 有效长度并清零旧尾），同时在 `Engine::prefill_tokens`（长/短路径）与 `Engine::forward_decode_tokens` 首次跨 32K 窗前统一执行 `mirror_host_kv_up_to`，`rollback_to` 收窄 `host_kv_synced_len_`，`server_backend` 冷重置前调用 `flush_deferred_bg_copy()` 消除后台写竞态。
+  - `[P0-2]` `prefix_cache.cpp` 抽取统一 `validate_hydration_header()`（正规文件 `S_ISREG`、已知 flags/精度一致、`seq_len`/`active_vram_kv`/`active_pool_blocks`/`mtp_pending_count` 边界、12 节偏移/字节数/4 KiB 对齐/非重叠/无溢出与精确文件总长匹配），在 `discover_nvme_sessions` 与 `hydrate_session_from_nvme` 任何分配/I/O 前强校验。
+  - `[P0-3]` `HttpServer` 实现有界 `ConnWorker` 并发槽管理 + 自动回收已完成线程，超限即刻返回 `503 Service Unavailable` 并关闭连接，捕获线程创建异常防 `std::terminate`。
+  - `[P0-4]` HTTP header（64 KiB）、chunk size line（1 KiB）、zero-chunk trailer（64 KiB）均实施严格字节上限与全请求 `steady_clock` 截止时限，超限返回 `431`/`400` 并断连。
+  - `[P1-1]` `ExpertCache` 新增 `ev_publish_` 发布事件与 `acquire_coherence_on_stream()`（在 `Engine` 计算流执行 `hipStreamWaitEvent` 保障 RDNA3 L2/MALL 一致性），保留 `enqueue_step+2` 确定性提交，并在全部 SDMA 失败分支先 `hipStreamSynchronize(stream_sdma_)` drain 再归还槽位。
+  - `[P1-2]` 为 `hc_combine_gpu` 增加显式原地核 `k_hc_combine_inplace`，为 `k_hc_prefill_norm_f32` 增加 `InPlaceCombine` 模板特化，彻底消除原地读写 `__restrict__` 别名 UB（0 警告、`ScratchSize == 0`、10/10 比特一致）。
+  - `[P1-3]` `PrefixCache::insert_checkpoint_locked` 在入槽与 LRU 驱逐阶段即原子计入 deferred RAM KV/父池预留字节并保护父槽，严格保证 `resident_ram_bytes <= max_ram_bytes`。
+  - `[P1-4]` `listen_fd_` 改为 `std::atomic<int>` 且在 `accept_thread_` join 后关闭；`stop()` 主动 `shutdown(SHUT_RDWR)` 全部活跃 client FD；body/chunk/trailer 全部走可中断 `recv_interruptible`（测试断连停机 `0.1 ms`）。
+  - `[P1-5]` 新增严格整型解析器 `json_to_int64_strict` / `json_to_int32_strict`（无 double 精度丢失、防 `1e100` 转整型 UB），`/v1/chat/completions` 与 `/v1/completions` 统一以 `400 Bad Request` 拒收非法/负 `max_tokens` 与越界 token ID（`[0, vocab_size)`）。
+  - `[P1-6]` `StateManager::load_snapshot_from_file` 与 `import_snapshot` 增加正规文件、精确文件剩余字节、各 vector 精确长度/上限及尾部零冗余校验，校验全部通过前不 `reset()` 活态状态。
+  - `[P2-1]` `hip_utils.hpp` Q8_0 量化核函数增加 `isfinite` 与 FP16 scale 上限 (`0x7BFF`) 防护，有限路径零性能损失且 `ScratchSize == 0`。
+  - `[P2-2]` `http_protocol.cpp` 严格拒绝重复冲突 `Content-Length`、同时出现 `Transfer-Encoding + Content-Length`、无冒号头行与数字尾部垃圾字符。
+  - `[P2-3]` `.xhyd` 文件名加入精度标识（`session_int8_*` / `session_fp16_*`）实现双档同目录安全共存；缓存目录权限收紧 `0700`、`.xhyd` 文件权限收紧 `0600`。
+- **修复前 (`6ddb659`) vs Stage 1 终版全量 7 门禁对照（同一份最终二进制）**：
+
+| 指标项 | 修复前 (`6ddb659`, `--kv int8`) | Stage 1 终版 (`--kv int8`) | 对比结论 |
+|---|---|---|---|
+| Gate 1 构建 / `ldd` / `ScratchSize` | 0 warn / 0 串库 / `293/293 = 0` | **0 warn / 0 串库 / `296/296 = 0`** | 100% PASS（+3 原地核均 0 spill） |
+| Gate 1 峰值 `GTT` / `VmSwap` | `60.36 MiB` / `0 kB` | **`60.36 MiB` / `0 kB`** | `< 64 MiB` & `0 kB` PASS |
+| Gate 2 独立重启确定性 (SHA ×2) | `10/10` (20/20 PASS) | **`10/10` R1=R2 且 `10/10` 与 `6ddb659` 逐比特一致** | 100% 比特级确定性 |
+| Gate 2 冷 Prefill `4K / 12K / 32K` (tok/s) | `3,253 / 3,583 / 3,530` | **`3,251 / 3,585 / 3,530`** | 零回退 |
+| Gate 2 `CachedTTFT4` (PASS2_HOT) | `0.161 s` | **`0.175 s`**（含线性 Host KV 防污染回填） | 守住 `~0.16–0.17 s` |
+| Gate 2 `SrvDec` 冷 / 暖均值 (tok/s) | `76.00 / 81.96` | **`76.45 / 82.44`** | 冷 `+0.6%`、暖 **`+0.6%` 略优** |
+| Gate 3 `170K T1` Prefill / Decode | `3,297` / `50.52` | **`3,306` / `49.17`** (T2 `694 ms / 57.0 tok/s`) | 5/5 PASS，T2 Decode `+3.7%` |
+| Gate 3 `290K T1/T2/T3` Decode (tok/s) | `64.96 / 63.45 / 62.51` | **`63.09 / 64.98 / 64.74`** (T2 `635 ms`, T3 `452 ms`) | 5/5 PASS，T2/T3 Decode `+2.4% / +3.6%` |
+| Gate 4 180K 停机重启 NVMe 水合 | `0.921 s` / SHA 一致 / 跨档拒载 | **`0.834 s` (`183,688` tok, `2.608 GiB`) / SHA 一致 / 跨档拒载 + 双档共存 (`0600`/`0700`)** | 提速 `-9.4%`，`< 1.0 s` PASS |
+| Gate 5 PPL (vs Avalon `8.1921`) | `8.0292` (×2 比特一致) | **`8.0292` (×2 比特一致, `-1.99%` vs Avalon)** | 100% 逐比特无损 |
+| Gate 6 100 轮长短混合零泄漏 | `100/100`, `16139.4 MiB`, RSS `6.08 GiB` | **`100/100`, 稳态 `16137.8 MiB` (`turn 80→100 +0.0 MiB`), RSS `4.81 GiB`** | 零泄漏且 VRAM/RSS 均更低 |
+| Gate 7 双档位回归 (`fp16` + `int8`) + Test 4 | 9/9 `RC=0` | **9/9 `RC=0` + Test 4 全部 P0/P1/P2 专项回归双档 PASS** | 100% PASS |
+
+- **落盘证据路径**：`logs/stage1_fix_build.log`、`logs/stage1_fix_ldd.log`、`logs/stage1_fix_kernels.log`、`logs/stage1_fix_sha.log`、`logs/stage1_fix_g2_r{1,2}_{ab,srv,mon}.log`、`logs/stage1_fix_g3_{stress,srv,mon}.log`、`logs/stage1_fix_hydrate_180k.log`、`logs/stage1_fix_g4_srv_{cold,restart,fp16_reject}.log`、`logs/stage1_fix_ppl{,_r2}.log`、`logs/stage1_fix_100turns.log`、`logs/stage1_fix_g6_srv.log`、`logs/stage1_fix_g7_{cpu_vnni,hyd_int8,hyd_fp16,pf32k_int8,pf512k_int8,pf32k_fp16,pf512k_fp16,mtp_int8,mtp_fp16}.log`。

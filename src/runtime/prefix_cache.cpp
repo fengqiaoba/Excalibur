@@ -9,6 +9,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <limits>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -127,11 +128,134 @@ bool ensure_directory_recursive(const std::string& dir_path) {
         if ((dir_path[i] == '/' && i > 0) || (i + 1 == dir_path.size())) {
             struct stat st{};
             if (::stat(acc.c_str(), &st) != 0) {
-                if (::mkdir(acc.c_str(), 0755) != 0 && ::stat(acc.c_str(), &st) != 0) {
+                if (::mkdir(acc.c_str(), 0700) != 0 && ::stat(acc.c_str(), &st) != 0) {
                     return false;
                 }
             }
         }
+    }
+    (void)::chmod(dir_path.c_str(), 0700);
+    return true;
+}
+
+bool safe_align_up_u64(uint64_t v, uint64_t align, uint64_t* out) noexcept {
+    if (align == 0ULL || (align & (align - 1ULL)) != 0ULL) {
+        return false;
+    }
+    const uint64_t mask = align - 1ULL;
+    if (v > UINT64_MAX - mask) {
+        return false;
+    }
+    *out = (v + mask) & ~mask;
+    return true;
+}
+
+bool validate_hydration_header(const HydrationFileHeader& hdr,
+                               uint64_t file_size,
+                               const StateManager* opt_sm,
+                               std::string* err_out) {
+    if (file_size < sizeof(HydrationFileHeader)) {
+        return set_err(err_out, "Truncated NVMe session header");
+    }
+    if (std::memcmp(hdr.magic, kHydrationMagic.data(), kHydrationMagic.size()) != 0 ||
+        hdr.format_version != kHydrationFormatVersion) {
+        return set_err(err_out, "Invalid magic or format version in NVMe session");
+    }
+    const uint64_t expect_hdr_crc =
+        crc64_ecma(&hdr, sizeof(HydrationFileHeader) - sizeof(uint64_t), 0);
+    if (expect_hdr_crc != hdr.header_crc64) {
+        return set_err(err_out, "Header CRC64 mismatch in NVMe session");
+    }
+    constexpr uint32_t kKnownFlags = kHydFlagHasHostKv | kHydFlagHasLastHNextn | kHydFlagKvInt8;
+    if ((hdr.flags & ~kKnownFlags) != 0U || hdr.kv_precision > 1U) {
+        return set_err(err_out, "Invalid flags or kv_precision in NVMe session header");
+    }
+    const bool flag_int8 = (hdr.flags & kHydFlagKvInt8) != 0U;
+    if ((hdr.kv_precision == 1U) != flag_int8) {
+        return set_err(err_out, "Inconsistent kv_precision and flags in NVMe session header");
+    }
+
+    const uint32_t max_seq_lim =
+        (opt_sm != nullptr) ? opt_sm->max_seq_len() : kTargetMaxContext;
+    if (hdr.seq_len == 0U || hdr.seq_len > max_seq_lim ||
+        hdr.mtp_kv_len > hdr.seq_len ||
+        hdr.vram_kv_window == 0U || hdr.vram_kv_window > kTargetMaxContext ||
+        hdr.active_vram_kv != std::min(hdr.seq_len, hdr.vram_kv_window) ||
+        hdr.active_pool_blocks != (hdr.seq_len / kIndexerPoolStride) ||
+        hdr.num_qsa_layers == 0U || hdr.num_qsa_layers > 16U ||
+        hdr.gdn_conv_channels == 0U || hdr.gdn_conv_channels > kGdnConvChannels * 4U ||
+        hdr.ple_conv_channels == 0U || hdr.ple_conv_channels > kHcTotalWidth * 4U ||
+        hdr.mtp_pending_count > hdr.seq_len) {
+        return set_err(err_out, "Invalid dimensions or bounds in NVMe session header");
+    }
+
+    if (opt_sm != nullptr) {
+        if (hdr.kv_precision != static_cast<uint32_t>(opt_sm->kv_precision())) {
+            return set_err(err_out,
+                           std::string("KV precision mismatch in NVMe session (file=") +
+                               ((hdr.kv_precision == 1U) ? "int8" : "fp16") + ", engine=" +
+                               kv_precision_name(opt_sm->kv_precision()) + ")");
+        }
+        if (hdr.vram_kv_window != opt_sm->vram_kv_window() ||
+            hdr.num_qsa_layers != opt_sm->num_qsa_layers() ||
+            hdr.gdn_conv_channels != opt_sm->config().gdn_conv_channels ||
+            hdr.ple_conv_channels != opt_sm->config().ple_conv_channels) {
+            return set_err(err_out, "StateManager dimensions incompatible with NVMe session");
+        }
+    }
+
+    const bool has_host_kv = (hdr.flags & kHydFlagHasHostKv) != 0U;
+    const bool has_last_h = (hdr.flags & kHydFlagHasLastHNextn) != 0U;
+    const uint64_t cell_bytes = kv_cell_bytes(static_cast<KvPrecision>(hdr.kv_precision));
+
+    const uint64_t exp_bytes[kSecCount] = {
+        static_cast<uint64_t>(hdr.seq_len) * sizeof(int32_t),                                    // kSecTokens
+        static_cast<uint64_t>(hdr.mtp_pending_count) * sizeof(MtpPendingRefresh),                // kSecMtpPending
+        static_cast<uint64_t>(kNumGdnLayers) * kGdnMatrixElemsPerLayer * sizeof(float),          // kSecGdnS
+        static_cast<uint64_t>(kNumGdnLayers) * kConvHistoryRingSlots * hdr.gdn_conv_channels *
+            sizeof(float),                                                                        // kSecGdnConv
+        static_cast<uint64_t>(kConvHistoryRingSlots) * hdr.ple_conv_channels * sizeof(float),    // kSecPleConv
+        static_cast<uint64_t>(hdr.num_qsa_layers) * hdr.active_pool_blocks * kIndexerDim *
+            sizeof(fp16_t),                                                                       // kSecQsaIdxPool
+        static_cast<uint64_t>(hdr.num_qsa_layers) * kIndexerTailSlots * kIndexerDim *
+            sizeof(fp16_t),                                                                       // kSecQsaIdxTail
+        static_cast<uint64_t>(hdr.num_qsa_layers) * hdr.active_vram_kv * cell_bytes,             // kSecQsaVramK
+        static_cast<uint64_t>(hdr.num_qsa_layers) * hdr.active_vram_kv * cell_bytes,             // kSecQsaVramV
+        has_host_kv ? (static_cast<uint64_t>(hdr.num_qsa_layers) * hdr.seq_len * cell_bytes) : 0ULL,  // kSecHostKvK
+        has_host_kv ? (static_cast<uint64_t>(hdr.num_qsa_layers) * hdr.seq_len * cell_bytes) : 0ULL,  // kSecHostKvV
+        has_last_h ? (static_cast<uint64_t>(kHcTotalWidth) * sizeof(float)) : 0ULL,              // kSecLastHNextn
+    };
+
+    uint64_t cur_off = sizeof(HydrationFileHeader);
+    for (uint32_t id = 0; id < kSecCount; ++id) {
+        const HydrationSectionDesc& sec = hdr.sections[id];
+        if (id == kSecLastHNextn && !has_last_h) {
+            if (sec.offset != 0ULL || sec.bytes != 0ULL) {
+                return set_err(err_out, "Unexpected non-zero LastHNextn section descriptor");
+            }
+            continue;
+        }
+        uint64_t aligned_off = 0ULL;
+        if (!safe_align_up_u64(cur_off, kHydrationPageAlign, &aligned_off)) {
+            return set_err(err_out, "Section offset overflow in NVMe session header");
+        }
+        if (sec.offset != aligned_off || sec.bytes != exp_bytes[id]) {
+            return set_err(err_out, "Section offset or size mismatch in NVMe session header");
+        }
+        if (sec.bytes > UINT64_MAX - sec.offset || sec.offset + sec.bytes > file_size) {
+            return set_err(err_out, "Section exceeds file size in NVMe session header");
+        }
+        cur_off = sec.offset + sec.bytes;
+    }
+    for (uint32_t id = kSecCount; id < 16U; ++id) {
+        if (hdr.sections[id].offset != 0ULL || hdr.sections[id].bytes != 0ULL) {
+            return set_err(err_out, "Unexpected trailing section descriptor in NVMe session header");
+        }
+    }
+    uint64_t exp_total = 0ULL;
+    if (!safe_align_up_u64(cur_off, kHydrationPageAlign, &exp_total) ||
+        hdr.total_file_bytes != exp_total || file_size != hdr.total_file_bytes) {
+        return set_err(err_out, "Total file size mismatch in NVMe session header");
     }
     return true;
 }
@@ -342,47 +466,6 @@ uint64_t compute_ram_meta_crc(const PrefixCheckpoint& c) noexcept {
     return crc;
 }
 
-uint64_t compute_checkpoint_crc(const PrefixCheckpoint& c) noexcept {
-    uint64_t crc = 0;
-    crc = crc64_ecma(&c.seq_len, sizeof(c.seq_len), crc);
-    crc = crc64_ecma(&c.mtp_kv_len, sizeof(c.mtp_kv_len), crc);
-    crc = crc64_ecma(&c.num_qsa_layers, sizeof(c.num_qsa_layers), crc);
-    crc = crc64_ecma(&c.gdn_conv_channels, sizeof(c.gdn_conv_channels), crc);
-    crc = crc64_ecma(&c.ple_conv_channels, sizeof(c.ple_conv_channels), crc);
-    const uint32_t kv_p = static_cast<uint32_t>(c.kv_precision);
-    crc = crc64_ecma(&kv_p, sizeof(kv_p), crc);
-    if (!c.tokens.empty()) {
-        crc = crc64_ecma(c.tokens.data(), c.tokens.size() * sizeof(int32_t), crc);
-    }
-    if (!c.gdn_s.empty()) {
-        crc = crc64_ecma(c.gdn_s.data(), c.gdn_s.size() * sizeof(float), crc);
-    }
-    if (!c.gdn_conv_ring.empty()) {
-        crc = crc64_ecma(c.gdn_conv_ring.data(), c.gdn_conv_ring.size() * sizeof(float), crc);
-    }
-    if (!c.ple_conv_ring.empty()) {
-        crc = crc64_ecma(c.ple_conv_ring.data(), c.ple_conv_ring.size() * sizeof(float), crc);
-    }
-    if (!c.qsa_idx_pool.empty()) {
-        crc = crc64_ecma(c.qsa_idx_pool.data(), c.qsa_idx_pool.size() * sizeof(fp16_t), crc);
-    }
-    if (!c.qsa_idx_tail.empty()) {
-        crc = crc64_ecma(c.qsa_idx_tail.data(), c.qsa_idx_tail.size() * sizeof(fp16_t), crc);
-    }
-    if (!c.qsa_vram_k.empty()) {
-        crc = crc64_ecma(c.qsa_vram_k.data(), c.qsa_vram_k.size(), crc);
-    }
-    if (!c.qsa_vram_v.empty()) {
-        crc = crc64_ecma(c.qsa_vram_v.data(), c.qsa_vram_v.size(), crc);
-    }
-    if (!c.host_kv_k.empty()) {
-        crc = crc64_ecma(c.host_kv_k.data(), c.host_kv_k.size(), crc);
-    }
-    if (!c.host_kv_v.empty()) {
-        crc = crc64_ecma(c.host_kv_v.data(), c.host_kv_v.size(), crc);
-    }
-    return crc;
-}
 
 }  // namespace
 
@@ -470,118 +553,6 @@ std::size_t PrefixCheckpoint::memory_bytes() const noexcept {
            ple_conv_ring.size() * sizeof(float) + qsa_idx_pool.size() * sizeof(fp16_t) +
            qsa_idx_tail.size() * sizeof(fp16_t) + qsa_vram_k.size() +
            qsa_vram_v.size() + host_kv_k.size() + host_kv_v.size();
-}
-
-StateSnapshot PrefixCheckpoint::to_state_snapshot() const {
-    StateSnapshot s{};
-    s.seq_len = seq_len;
-    s.mtp_kv_len = mtp_kv_len;
-    s.num_qsa_layers = num_qsa_layers;
-    s.gdn_conv_channels = gdn_conv_channels;
-    s.ple_conv_channels = ple_conv_channels;
-    s.kv_precision = kv_precision;
-    s.token_history = tokens;
-    s.mtp_pending = mtp_pending;
-    s.gdn_s = gdn_s;
-    s.gdn_conv_ring = gdn_conv_ring;
-    s.ple_conv_ring = ple_conv_ring;
-    s.qsa_k_active = qsa_vram_k;
-    s.qsa_v_active = qsa_vram_v;
-    s.qsa_k_pool_active = qsa_idx_pool;
-
-    const uint32_t active_tail = seq_len % kIndexerPoolStride;
-    s.qsa_k_tail_active.resize(
-        static_cast<std::size_t>(num_qsa_layers) * active_tail * kIndexerDim);
-    if (active_tail > 0U &&
-        qsa_idx_tail.size() >=
-            static_cast<std::size_t>(num_qsa_layers) * kIndexerTailSlots * kIndexerDim) {
-        for (uint32_t q = 0; q < num_qsa_layers; ++q) {
-            std::memcpy(
-                s.qsa_k_tail_active.data() + static_cast<std::size_t>(q) * active_tail * kIndexerDim,
-                qsa_idx_tail.data() + static_cast<std::size_t>(q) * kIndexerTailSlots * kIndexerDim,
-                static_cast<std::size_t>(active_tail) * kIndexerDim * sizeof(fp16_t));
-        }
-    }
-
-    uint64_t crc = 0;
-    crc = crc64_ecma(&s.seq_len, sizeof(s.seq_len), crc);
-    crc = crc64_ecma(&s.mtp_kv_len, sizeof(s.mtp_kv_len), crc);
-    crc = crc64_ecma(&s.num_qsa_layers, sizeof(s.num_qsa_layers), crc);
-    crc = crc64_ecma(&s.gdn_conv_channels, sizeof(s.gdn_conv_channels), crc);
-    crc = crc64_ecma(&s.ple_conv_channels, sizeof(s.ple_conv_channels), crc);
-    const uint32_t kv_p = static_cast<uint32_t>(s.kv_precision);
-    crc = crc64_ecma(&kv_p, sizeof(kv_p), crc);
-    if (!s.token_history.empty()) {
-        crc = crc64_ecma(s.token_history.data(), s.token_history.size() * sizeof(int32_t), crc);
-    }
-    if (!s.gdn_s.empty()) crc = crc64_ecma(s.gdn_s.data(), s.gdn_s.size() * sizeof(float), crc);
-    if (!s.gdn_conv_ring.empty()) {
-        crc = crc64_ecma(s.gdn_conv_ring.data(), s.gdn_conv_ring.size() * sizeof(float), crc);
-    }
-    if (!s.ple_conv_ring.empty()) {
-        crc = crc64_ecma(s.ple_conv_ring.data(), s.ple_conv_ring.size() * sizeof(float), crc);
-    }
-    if (!s.qsa_k_active.empty()) {
-        crc = crc64_ecma(s.qsa_k_active.data(), s.qsa_k_active.size(), crc);
-    }
-    if (!s.qsa_v_active.empty()) {
-        crc = crc64_ecma(s.qsa_v_active.data(), s.qsa_v_active.size(), crc);
-    }
-    if (!s.qsa_k_pool_active.empty()) {
-        crc = crc64_ecma(
-            s.qsa_k_pool_active.data(), s.qsa_k_pool_active.size() * sizeof(fp16_t), crc);
-    }
-    if (!s.qsa_k_tail_active.empty()) {
-        crc = crc64_ecma(
-            s.qsa_k_tail_active.data(), s.qsa_k_tail_active.size() * sizeof(fp16_t), crc);
-    }
-    if (!s.mtp_pending.empty()) {
-        crc = crc64_ecma(
-            s.mtp_pending.data(), s.mtp_pending.size() * sizeof(MtpPendingRefresh), crc);
-    }
-    s.payload_crc64 = crc;
-    return s;
-}
-
-PrefixCheckpoint PrefixCheckpoint::from_state_snapshot(const StateSnapshot& snap,
-                                                       uint32_t vram_kv_window,
-                                                       uint64_t model_fingerprint) {
-    PrefixCheckpoint c{};
-    c.model_fingerprint = model_fingerprint;
-    c.seq_len = snap.seq_len;
-    c.mtp_kv_len = snap.mtp_kv_len;
-    c.vram_kv_window = vram_kv_window;
-    c.num_qsa_layers = snap.num_qsa_layers;
-    c.gdn_conv_channels = snap.gdn_conv_channels;
-    c.ple_conv_channels = snap.ple_conv_channels;
-    c.kv_precision = snap.kv_precision;
-    c.tokens = snap.token_history;
-    c.mtp_pending = snap.mtp_pending;
-    c.gdn_s = snap.gdn_s;
-    c.gdn_conv_ring = snap.gdn_conv_ring;
-    c.ple_conv_ring = snap.ple_conv_ring;
-    c.qsa_vram_k = snap.qsa_k_active;
-    c.qsa_vram_v = snap.qsa_v_active;
-    c.qsa_idx_pool = snap.qsa_k_pool_active;
-
-    c.qsa_idx_tail.assign(
-        static_cast<std::size_t>(snap.num_qsa_layers) * kIndexerTailSlots * kIndexerDim, fp16_t{0});
-    const uint32_t active_tail = snap.seq_len % kIndexerPoolStride;
-    if (active_tail > 0U &&
-        snap.qsa_k_tail_active.size() ==
-            static_cast<std::size_t>(snap.num_qsa_layers) * active_tail * kIndexerDim) {
-        for (uint32_t q = 0; q < snap.num_qsa_layers; ++q) {
-            std::memcpy(
-                c.qsa_idx_tail.data() +
-                    static_cast<std::size_t>(q) * kIndexerTailSlots * kIndexerDim,
-                snap.qsa_k_tail_active.data() +
-                    static_cast<std::size_t>(q) * active_tail * kIndexerDim,
-                static_cast<std::size_t>(active_tail) * kIndexerDim * sizeof(fp16_t));
-        }
-    }
-    c.prefix_sha256 = compute_tokens_sha256(c.tokens);
-    c.payload_crc64 = compute_checkpoint_crc(c);
-    return c;
 }
 
 // ============================================================================
@@ -854,21 +825,44 @@ void PrefixCache::release_deferred_bg_copy() noexcept {
     bg_kv_cv_.notify_all();
 }
 
-void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes) {
+void PrefixCache::flush_deferred_bg_copy() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    wait_bg_kv_locked();
+}
+
+void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes,
+                                            const Sha256Digest* opt_protected_sha,
+                                            uint32_t opt_protected_seq_len) {
     wait_bg_kv_locked();
     if (cfg_.max_ram_slots == 0U) {
         ram_slots_.clear();
         ram_used_bytes_ = 0;
         return;
     }
+    auto is_protected = [&](const PrefixCheckpoint& s) -> bool {
+        return opt_protected_sha != nullptr &&
+               s.seq_len == opt_protected_seq_len &&
+               s.prefix_sha256 == *opt_protected_sha;
+    };
     while (!ram_slots_.empty() &&
            (ram_slots_.size() >= cfg_.max_ram_slots ||
-            (cfg_.max_ram_bytes > 0U && ram_used_bytes_ + incoming_bytes > cfg_.max_ram_bytes))) {
-        auto victim = std::min_element(ram_slots_.begin(),
-                                       ram_slots_.end(),
-                                       [](const PrefixCheckpoint& a, const PrefixCheckpoint& b) {
-                                           return a.lru_tick < b.lru_tick;
-                                       });
+            (cfg_.max_ram_bytes > 0U &&
+             (incoming_bytes > cfg_.max_ram_bytes ||
+              ram_used_bytes_ > cfg_.max_ram_bytes - incoming_bytes)))) {
+        auto victim = ram_slots_.end();
+        for (auto it = ram_slots_.begin(); it != ram_slots_.end(); ++it) {
+            if (is_protected(*it)) continue;
+            if (victim == ram_slots_.end() || it->lru_tick < victim->lru_tick) {
+                victim = it;
+            }
+        }
+        if (victim == ram_slots_.end()) {
+            victim = std::min_element(ram_slots_.begin(),
+                                      ram_slots_.end(),
+                                      [](const PrefixCheckpoint& a, const PrefixCheckpoint& b) {
+                                          return a.lru_tick < b.lru_tick;
+                                      });
+        }
         const std::size_t v_bytes = victim->memory_bytes();
         ram_used_bytes_ = (ram_used_bytes_ >= v_bytes) ? (ram_used_bytes_ - v_bytes) : 0U;
         ram_slots_.erase(victim);
@@ -929,19 +923,10 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
 
         struct stat st{};
         HydrationFileHeader hdr{};
-        const bool stat_ok = (::fstat(fd, &st) == 0 && st.st_size >= 4096);
+        const bool stat_ok = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096);
         const bool hdr_ok = stat_ok && pread_exact(fd, &hdr, sizeof(hdr), 0);
         if (!hdr_ok ||
-            std::memcmp(hdr.magic, kHydrationMagic.data(), kHydrationMagic.size()) != 0 ||
-            hdr.format_version != kHydrationFormatVersion || hdr.seq_len == 0 ||
-            static_cast<uint64_t>(st.st_size) < hdr.total_file_bytes) {
-            ::close(fd);
-            continue;
-        }
-
-        const uint64_t expect_hdr_crc =
-            crc64_ecma(&hdr, sizeof(HydrationFileHeader) - sizeof(uint64_t), 0);
-        if (expect_hdr_crc != hdr.header_crc64) {
+            !validate_hydration_header(hdr, static_cast<uint64_t>(st.st_size), nullptr, nullptr)) {
             ::close(fd);
             continue;
         }
@@ -949,12 +934,7 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
             ::close(fd);
             continue;
         }
-
         const HydrationSectionDesc& tok_sec = hdr.sections[kSecTokens];
-        if (tok_sec.bytes != static_cast<uint64_t>(hdr.seq_len) * sizeof(int32_t)) {
-            ::close(fd);
-            continue;
-        }
         std::vector<int32_t> toks(hdr.seq_len);
         uint64_t tok_crc = 0;
         const bool tok_ok =
@@ -973,6 +953,7 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
         e.file_path = full_path;
         e.model_fingerprint = hdr.model_fingerprint;
         e.seq_len = hdr.seq_len;
+        e.kv_precision = (hdr.kv_precision == 1U) ? KvPrecision::kInt8 : KvPrecision::kFp16;
         e.file_bytes = static_cast<std::size_t>(st.st_size);
         e.lru_tick = ++tick_counter_;
         e.prefix_sha256 = sha;
@@ -983,8 +964,15 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
     return true;
 }
 
-bool PrefixCache::insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
+bool PrefixCache::insert_checkpoint_locked(PrefixCheckpoint ckpt,
+                                           std::size_t deferred_extra_bytes,
+                                           const Sha256Digest* opt_protected_sha,
+                                           uint32_t opt_protected_seq_len,
+                                           PrefixCheckpoint** out_slot_ptr,
+                                           std::string* err_out) {
+    if (out_slot_ptr != nullptr) {
+        *out_slot_ptr = nullptr;
+    }
     wait_bg_kv_locked();
     if (!initialized_) {
         return set_err(err_out, "PrefixCache not initialized");
@@ -1000,30 +988,40 @@ bool PrefixCache::insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out)
         return true;
     }
 
-    // Replace existing slot if exact same (seq_len, prefix_sha256, model_fingerprint)
-    for (auto& existing : ram_slots_) {
-        if (existing.seq_len == ckpt.seq_len &&
-            existing.model_fingerprint == ckpt.model_fingerprint &&
-            existing.prefix_sha256 == ckpt.prefix_sha256) {
-            const std::size_t old_b = existing.memory_bytes();
+    const std::size_t base_bytes = ckpt.memory_bytes();
+    if (deferred_extra_bytes > (std::numeric_limits<std::size_t>::max() - base_bytes)) {
+        return set_err(err_out, "Checkpoint byte size overflow");
+    }
+    const std::size_t total_incoming = base_bytes + deferred_extra_bytes;
+    if (cfg_.max_ram_bytes > 0U && total_incoming > cfg_.max_ram_bytes) {
+        return set_err(err_out, "Checkpoint exceeds PrefixCache max_ram_bytes cap");
+    }
+
+    // Remove existing exact-match slot first so replacement respects max_ram_bytes cap
+    for (auto it = ram_slots_.begin(); it != ram_slots_.end(); ++it) {
+        if (it->seq_len == ckpt.seq_len &&
+            it->model_fingerprint == ckpt.model_fingerprint &&
+            it->prefix_sha256 == ckpt.prefix_sha256) {
+            const std::size_t old_b = it->memory_bytes();
             ram_used_bytes_ = (ram_used_bytes_ >= old_b) ? (ram_used_bytes_ - old_b) : 0U;
-            const std::size_t new_b = ckpt.memory_bytes();
-            existing = std::move(ckpt);
-            ram_used_bytes_ += new_b;
-            ++stats_.ram_captures;
-            return true;
+            ram_slots_.erase(it);
+            break;
         }
     }
 
-    const std::size_t incoming = ckpt.memory_bytes();
-    enforce_ram_budget_locked(incoming);
-    if (cfg_.max_ram_bytes > 0U && incoming > cfg_.max_ram_bytes) {
-        return set_err(err_out, "Checkpoint exceeds PrefixCache max_ram_bytes cap");
-    }
-    ram_used_bytes_ += incoming;
+    enforce_ram_budget_locked(total_incoming, opt_protected_sha, opt_protected_seq_len);
+    ram_used_bytes_ += total_incoming;
     ram_slots_.push_back(std::move(ckpt));
+    if (out_slot_ptr != nullptr) {
+        *out_slot_ptr = &ram_slots_.back();
+    }
     ++stats_.ram_captures;
     return true;
+}
+
+bool PrefixCache::insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return insert_checkpoint_locked(std::move(ckpt), 0ULL, nullptr, 0U, nullptr, err_out);
 }
 
 bool PrefixCache::capture_checkpoint(const StateManager& sm,
@@ -1358,34 +1356,68 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
     const uint32_t cap_W = c.vram_kv_window;
     const uint32_t cap_active_kv = active_kv;
     const uint32_t cap_nq = c.num_qsa_layers;
-    if (!insert_checkpoint(std::move(c), err_out)) {
-        return false;
-    }
-    if (defer_ram_kv) {
+    {
         std::lock_guard<std::mutex> lk(mu_);
         wait_bg_kv_locked();
-        const std::size_t extra_kv_bytes = 2ULL * kv_total_bytes;
-        const std::size_t extra_pool_bytes = defer_ram_pool ? (pool_total_el * sizeof(fp16_t)) : 0ULL;
-        PrefixCheckpoint* slot_ptr = nullptr;
-        for (auto it = ram_slots_.rbegin(); it != ram_slots_.rend(); ++it) {
-            if (it->seq_len == cap_seq_len && it->qsa_vram_k.empty()) {
-                slot_ptr = &(*it);
-                break;
-            }
-        }
-        const fp16_t* parent_pool_src = nullptr;
-        if (slot_ptr != nullptr && defer_ram_pool) {
+        const std::size_t extra_kv_bytes = defer_ram_kv ? (2ULL * kv_total_bytes) : 0ULL;
+        bool use_defer_pool = defer_ram_kv && defer_ram_pool;
+        if (use_defer_pool) {
+            bool parent_alive = false;
+            std::size_t parent_bytes = 0ULL;
             for (const auto& s_slot : ram_slots_) {
                 if (s_slot.seq_len == bg_parent_seq_len &&
                     s_slot.prefix_sha256 == bg_parent_sha &&
                     !s_slot.qsa_idx_pool.empty()) {
-                    parent_pool_src = s_slot.qsa_idx_pool.data();
+                    parent_alive = true;
+                    parent_bytes = s_slot.memory_bytes();
                     break;
                 }
             }
+            const std::size_t needed_with_parent =
+                c.memory_bytes() + extra_kv_bytes + pool_total_el * sizeof(fp16_t) + parent_bytes;
+            if (!parent_alive || cfg_.max_ram_slots < 2U ||
+                (cfg_.max_ram_bytes > 0U && needed_with_parent > cfg_.max_ram_bytes)) {
+                use_defer_pool = false;
+                if (active_pool > 0U) {
+                    resize_thp(c.qsa_idx_pool, pool_total_el);
+                    for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+                        const std::size_t p_elems = static_cast<std::size_t>(active_pool) * kIndexerDim;
+                        if (!download_vram_via_dma_ring_locked(
+                                c.qsa_idx_pool.data() + q * p_elems,
+                                sm.qsa_indexer_pool_by_slot(q, 0),
+                                p_elems * sizeof(fp16_t), stream)) {
+                            return set_err(err_out, "DMA ring export failed for fallback QSA pooled indexer");
+                        }
+                    }
+                }
+            }
         }
-        if (slot_ptr != nullptr) {
-            ram_used_bytes_ += extra_kv_bytes + (parent_pool_src != nullptr ? extra_pool_bytes : 0ULL);
+        const std::size_t extra_pool_bytes = use_defer_pool ? (pool_total_el * sizeof(fp16_t)) : 0ULL;
+        PrefixCheckpoint* slot_ptr = nullptr;
+        if (!insert_checkpoint_locked(std::move(c),
+                                      extra_kv_bytes + extra_pool_bytes,
+                                      use_defer_pool ? &bg_parent_sha : nullptr,
+                                      use_defer_pool ? bg_parent_seq_len : 0U,
+                                      &slot_ptr,
+                                      err_out)) {
+            return false;
+        }
+        if (defer_ram_kv && slot_ptr != nullptr) {
+            const fp16_t* parent_pool_src = nullptr;
+            if (use_defer_pool) {
+                for (const auto& s_slot : ram_slots_) {
+                    if (s_slot.seq_len == bg_parent_seq_len &&
+                        s_slot.prefix_sha256 == bg_parent_sha &&
+                        !s_slot.qsa_idx_pool.empty()) {
+                        parent_pool_src = s_slot.qsa_idx_pool.data();
+                        break;
+                    }
+                }
+                if (parent_pool_src == nullptr) {
+                    ram_used_bytes_ =
+                        (ram_used_bytes_ >= extra_pool_bytes) ? (ram_used_bytes_ - extra_pool_bytes) : 0U;
+                }
+            }
             const uint32_t win_start = cap_seq_len - cap_active_kv;
             const uint32_t r0 = win_start % cap_W;
             const uint32_t tail_n = cap_active_kv - r0;
@@ -1742,6 +1774,41 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
             std::memset(sm->host_kv_k_raw_by_slot(q, c.seq_len), 0, rem_b);
             std::memset(sm->host_kv_v_raw_by_slot(q, c.seq_len), 0, rem_b);
         }
+    } else if (sm->host_kv_k_raw_by_slot(0, 0) != nullptr && c.seq_len <= win) {
+        const std::size_t layer_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
+        const std::size_t total_kv_b = static_cast<std::size_t>(c.num_qsa_layers) * layer_bytes;
+        if (c.qsa_vram_k.size() >= total_kv_b && c.qsa_vram_v.size() >= total_kv_b) {
+            auto copy_host_layer = [&](uint32_t q) {
+                const uint32_t valid_len =
+                    (q < kNumBackboneQsaLayers) ? active_kv : std::min(active_kv, c.mtp_kv_len);
+                if (valid_len > 0U) {
+                    const std::size_t copy_bytes = static_cast<std::size_t>(valid_len) * cell_bytes;
+                    std::memcpy(sm->host_kv_k_raw_by_slot(q, 0),
+                                c.qsa_vram_k.data() + static_cast<std::size_t>(q) * layer_bytes,
+                                copy_bytes);
+                    std::memcpy(sm->host_kv_v_raw_by_slot(q, 0),
+                                c.qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_bytes,
+                                copy_bytes);
+                }
+                const uint32_t clear_to = std::max(old_seq_len, c.seq_len);
+                if (clear_to > valid_len) {
+                    const std::size_t rem_b =
+                        static_cast<std::size_t>(clear_to - valid_len) * cell_bytes;
+                    std::memset(sm->host_kv_k_raw_by_slot(q, valid_len), 0, rem_b);
+                    std::memset(sm->host_kv_v_raw_by_slot(q, valid_len), 0, rem_b);
+                }
+            };
+            if (total_kv_b >= (4ULL << 20)) {
+                const uint32_t mid_q = c.num_qsa_layers / 2U;
+                std::thread t0([&]() {
+                    for (uint32_t q = 0; q < mid_q; ++q) copy_host_layer(q);
+                });
+                for (uint32_t q = mid_q; q < c.num_qsa_layers; ++q) copy_host_layer(q);
+                t0.join();
+            } else {
+                for (uint32_t q = 0; q < c.num_qsa_layers; ++q) copy_host_layer(q);
+            }
+        }
     }
 
     if (stream != nullptr) {
@@ -2029,14 +2096,16 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
 
     const std::string hex16 = sha256_to_hex(sha, 16);
     const std::string final_path =
-        hyd_dir + "/session_" + std::to_string(hdr.seq_len) + "_" + hex16 + ".xhyd";
+        hyd_dir + "/session_" + kv_precision_name(sm.kv_precision()) + "_" +
+        std::to_string(hdr.seq_len) + "_" + hex16 + ".xhyd";
     const std::string tmp_path =
         final_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(t0 & 0xFFFFFU);
 
-    const int fd = ::open(tmp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = ::open(tmp_path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) {
         return set_err(err_out, "Failed to open temporary NVMe session file: " + tmp_path);
     }
+    (void)::fchmod(fd, 0600);
     if (::ftruncate(fd, static_cast<off_t>(hdr.total_file_bytes)) != 0) {
         ::close(fd);
         (void)::unlink(tmp_path.c_str());
@@ -2248,44 +2317,20 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
 
     struct stat st{};
     HydrationFileHeader hdr{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 4096 || !pread_exact(fd, &hdr, sizeof(hdr), 0)) {
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 4096 ||
+        !pread_exact(fd, &hdr, sizeof(hdr), 0)) {
         ::close(fd);
         return set_err(err_out, "Truncated or unreadable NVMe session header: " + file_path);
     }
-    if (std::memcmp(hdr.magic, kHydrationMagic.data(), kHydrationMagic.size()) != 0 ||
-        hdr.format_version != kHydrationFormatVersion ||
-        static_cast<uint64_t>(st.st_size) < hdr.total_file_bytes) {
+    std::string hdr_err;
+    if (!validate_hydration_header(hdr, static_cast<uint64_t>(st.st_size), sm, &hdr_err)) {
         ::close(fd);
-        return set_err(err_out, "Invalid magic/version/size in NVMe session: " + file_path);
-    }
-    const uint64_t hdr_crc =
-        crc64_ecma(&hdr, sizeof(HydrationFileHeader) - sizeof(uint64_t), 0);
-    if (hdr_crc != hdr.header_crc64) {
-        ::close(fd);
-        return set_err(err_out, "Header CRC64 mismatch in NVMe session: " + file_path);
-    }
-    const uint32_t expected_kv_prec = static_cast<uint32_t>(sm->kv_precision());
-    const uint32_t file_kv_prec =
-        (hdr.kv_precision != 0U) ? hdr.kv_precision : ((hdr.flags & kHydFlagKvInt8) ? 1U : 0U);
-    if (file_kv_prec != expected_kv_prec) {
-        ::close(fd);
-        return set_err(err_out,
-                       std::string("KV precision mismatch in NVMe session (file=") +
-                           ((file_kv_prec == 1U) ? "int8" : "fp16") + ", engine=" +
-                           kv_precision_name(sm->kv_precision()) + "): " + file_path);
+        return set_err(err_out, hdr_err + ": " + file_path);
     }
     if (expected_fp != 0ULL && hdr.model_fingerprint != 0ULL &&
         hdr.model_fingerprint != expected_fp) {
         ::close(fd);
         return set_err(err_out, "Model fingerprint mismatch in NVMe session: " + file_path);
-    }
-    if (hdr.seq_len == 0 || hdr.seq_len > sm->max_seq_len() ||
-        hdr.vram_kv_window != sm->vram_kv_window() ||
-        hdr.num_qsa_layers != sm->num_qsa_layers() ||
-        hdr.gdn_conv_channels != sm->config().gdn_conv_channels ||
-        hdr.ple_conv_channels != sm->config().ple_conv_channels) {
-        ::close(fd);
-        return set_err(err_out, "StateManager dimensions incompatible with NVMe session");
     }
 
     const bool file_has_host_kv = (hdr.flags & kHydFlagHasHostKv) != 0U;
@@ -2586,6 +2631,26 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
 
     host_reader.join();
     ::close(fd);
+    if (gpu_ok && host_io_ok.load() && !file_has_host_kv && sm_has_host_kv &&
+        hdr.seq_len <= hdr.vram_kv_window && vram_kv_layer_bytes > 0U) {
+        const std::size_t cell_b = sm->kv_cell_bytes();
+        for (uint32_t q = 0; q < hdr.num_qsa_layers; ++q) {
+            const uint32_t valid_len =
+                (q < kNumBackboneQsaLayers) ? hdr.active_vram_kv
+                                            : std::min(hdr.active_vram_kv, hdr.mtp_kv_len);
+            if (valid_len > 0U) {
+                const std::size_t copy_b = static_cast<std::size_t>(valid_len) * cell_b;
+                std::memcpy(sm->host_kv_k_raw_by_slot(q, 0), p_vk + q * vram_kv_layer_bytes, copy_b);
+                std::memcpy(sm->host_kv_v_raw_by_slot(q, 0), p_vv + q * vram_kv_layer_bytes, copy_b);
+            }
+            const uint32_t clear_to = std::max(old_seq_len, hdr.seq_len);
+            if (clear_to > valid_len) {
+                const std::size_t rem_b = static_cast<std::size_t>(clear_to - valid_len) * cell_b;
+                std::memset(sm->host_kv_k_raw_by_slot(q, valid_len), 0, rem_b);
+                std::memset(sm->host_kv_v_raw_by_slot(q, valid_len), 0, rem_b);
+            }
+        }
+    }
     vram_slab.release();
 
     if (!gpu_ok || !host_io_ok.load()) {

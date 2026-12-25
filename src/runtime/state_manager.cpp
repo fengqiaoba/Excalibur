@@ -4,6 +4,8 @@
 #include <hip/hip_runtime.h>
 #endif
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -657,10 +659,36 @@ bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) 
 
 bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream) {
     if (!initialized_ || snap.magic != 0x5843414C53544154ULL || snap.format_version != 2U ||
-        snap.seq_len > cfg_.max_seq_len || snap.num_qsa_layers != num_qsa_layers_ ||
+        snap.seq_len > cfg_.max_seq_len || snap.mtp_kv_len > snap.seq_len ||
+        snap.num_qsa_layers != num_qsa_layers_ ||
         snap.gdn_conv_channels != cfg_.gdn_conv_channels ||
         snap.ple_conv_channels != cfg_.ple_conv_channels ||
         snap.kv_precision != cfg_.kv_precision) {
+        return false;
+    }
+    const uint32_t active_kv = std::min(snap.seq_len, cfg_.vram_kv_window);
+    const uint32_t active_pool = snap.seq_len / kIndexerPoolStride;
+    const uint32_t active_tail = snap.seq_len % kIndexerPoolStride;
+    const std::size_t cell_bytes = kv_cell_bytes();
+    const std::size_t exp_gdn_s = kNumGdnLayers * kGdnMatrixElemsPerLayer;
+    const std::size_t exp_gdn_conv =
+        static_cast<std::size_t>(kNumGdnLayers) * kConvHistoryRingSlots * cfg_.gdn_conv_channels;
+    const std::size_t exp_ple_conv =
+        static_cast<std::size_t>(kConvHistoryRingSlots) * cfg_.ple_conv_channels;
+    const std::size_t exp_kv = static_cast<std::size_t>(num_qsa_layers_) * active_kv * cell_bytes;
+    const std::size_t exp_pool =
+        static_cast<std::size_t>(num_qsa_layers_) * active_pool * kIndexerDim;
+    const std::size_t exp_tail =
+        static_cast<std::size_t>(num_qsa_layers_) * active_tail * kIndexerDim;
+    if (snap.token_history.size() != snap.seq_len ||
+        snap.mtp_pending.size() > snap.seq_len ||
+        snap.gdn_s.size() != exp_gdn_s ||
+        snap.gdn_conv_ring.size() != exp_gdn_conv ||
+        snap.ple_conv_ring.size() != exp_ple_conv ||
+        snap.qsa_k_active.size() != exp_kv ||
+        snap.qsa_v_active.size() != exp_kv ||
+        snap.qsa_k_pool_active.size() != exp_pool ||
+        snap.qsa_k_tail_active.size() != exp_tail) {
         return false;
     }
     if (compute_snapshot_crc(snap) != snap.payload_crc64) {
@@ -681,11 +709,7 @@ bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream
         return false;
     }
 
-    const uint32_t active_kv = std::min(snap.seq_len, cfg_.vram_kv_window);
-    const uint32_t active_pool = snap.seq_len / kIndexerPoolStride;
-    const uint32_t active_tail = snap.seq_len % kIndexerPoolStride;
 
-    const std::size_t cell_bytes = kv_cell_bytes();
     for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
         if (active_kv > 0U) {
             const std::size_t kv_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
@@ -720,6 +744,30 @@ bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream
                                hipMemcpyHostToDevice,
                                stream) != hipSuccess) {
                 return false;
+            }
+        }
+    }
+
+    if (snap.seq_len <= cfg_.vram_kv_window && active_kv > 0U &&
+        h_kv_k_ != nullptr && h_kv_v_ != nullptr) {
+        const std::size_t layer_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
+        for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
+            const uint32_t valid_len =
+                (q < kNumBackboneQsaLayers) ? active_kv : std::min(active_kv, snap.mtp_kv_len);
+            if (valid_len > 0U) {
+                const std::size_t copy_bytes = static_cast<std::size_t>(valid_len) * cell_bytes;
+                std::memcpy(host_kv_k_raw_by_slot(q, 0),
+                            snap.qsa_k_active.data() + q * layer_bytes,
+                            copy_bytes);
+                std::memcpy(host_kv_v_raw_by_slot(q, 0),
+                            snap.qsa_v_active.data() + q * layer_bytes,
+                            copy_bytes);
+            }
+            if (valid_len < active_kv) {
+                const std::size_t zero_bytes =
+                    static_cast<std::size_t>(active_kv - valid_len) * cell_bytes;
+                std::memset(host_kv_k_raw_by_slot(q, valid_len), 0, zero_bytes);
+                std::memset(host_kv_v_raw_by_slot(q, valid_len), 0, zero_bytes);
             }
         }
     }
@@ -793,6 +841,17 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
     if (out_snap == nullptr) {
         return set_err(err_out, "Null out_snap");
     }
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return set_err(err_out, "Invalid or non-regular StateSnapshot file: " + path);
+    }
+    constexpr uint64_t kHeaderBytes =
+        sizeof(uint64_t) * 2ULL + sizeof(uint32_t) * 7ULL;
+    uint64_t remaining = static_cast<uint64_t>(st.st_size);
+    if (remaining < kHeaderBytes) {
+        return set_err(err_out, "Truncated StateSnapshot header: " + path);
+    }
+
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) {
         return set_err(err_out, "Failed to open StateSnapshot: " + path);
@@ -808,27 +867,71 @@ bool StateManager::load_snapshot_from_file(const std::string& path,
     f.read(reinterpret_cast<char*>(&s.ple_conv_channels), sizeof(s.ple_conv_channels));
     uint32_t kv_p = 0;
     f.read(reinterpret_cast<char*>(&kv_p), sizeof(kv_p));
-    s.kv_precision = (kv_p == 1U) ? KvPrecision::kInt8 : KvPrecision::kFp16;
     f.read(reinterpret_cast<char*>(&s.payload_crc64), sizeof(s.payload_crc64));
+    remaining -= kHeaderBytes;
 
-    auto read_vec = [&](auto& vec) -> bool {
-        uint64_t count = 0;
-        if (!f.read(reinterpret_cast<char*>(&count), sizeof(count))) return false;
-        vec.resize(static_cast<std::size_t>(count));
-        if (count > 0 &&
-            !f.read(reinterpret_cast<char*>(vec.data()),
-                    static_cast<std::streamsize>(count * sizeof(vec[0])))) {
+    if (!f || s.magic != 0x5843414C53544154ULL || s.format_version != 2U || kv_p > 1U ||
+        s.seq_len > kTargetMaxContext || s.mtp_kv_len > s.seq_len ||
+        s.num_qsa_layers == 0U || s.num_qsa_layers > 16U ||
+        s.gdn_conv_channels == 0U || s.gdn_conv_channels > kGdnConvChannels * 4U ||
+        s.ple_conv_channels == 0U || s.ple_conv_channels > kHcTotalWidth * 4U) {
+        return set_err(err_out, "Invalid StateSnapshot header fields: " + path);
+    }
+    s.kv_precision = (kv_p == 1U) ? KvPrecision::kInt8 : KvPrecision::kFp16;
+
+    const uint64_t cell_bytes = ::xcal::kv_cell_bytes(s.kv_precision);
+    const uint64_t exp_tokens = s.seq_len;
+    const uint64_t exp_gdn_s = static_cast<uint64_t>(kNumGdnLayers) * kGdnMatrixElemsPerLayer;
+    const uint64_t exp_gdn_conv =
+        static_cast<uint64_t>(kNumGdnLayers) * kConvHistoryRingSlots * s.gdn_conv_channels;
+    const uint64_t exp_ple_conv =
+        static_cast<uint64_t>(kConvHistoryRingSlots) * s.ple_conv_channels;
+    const uint64_t max_qsa_kv =
+        static_cast<uint64_t>(s.num_qsa_layers) * s.seq_len * cell_bytes;
+    const uint64_t exp_pool =
+        static_cast<uint64_t>(s.num_qsa_layers) * (s.seq_len / kIndexerPoolStride) * kIndexerDim;
+    const uint64_t exp_tail =
+        static_cast<uint64_t>(s.num_qsa_layers) * (s.seq_len % kIndexerPoolStride) * kIndexerDim;
+    const uint64_t max_mtp_pending = s.seq_len;
+
+    auto read_vec = [&](auto& vec, uint64_t min_count, uint64_t max_count) -> bool {
+        if (remaining < sizeof(uint64_t)) {
             return false;
         }
+        uint64_t count = 0;
+        if (!f.read(reinterpret_cast<char*>(&count), sizeof(count))) {
+            return false;
+        }
+        remaining -= sizeof(uint64_t);
+        constexpr uint64_t kElemSize = sizeof(typename std::decay_t<decltype(vec)>::value_type);
+        if (count < min_count || count > max_count || count > remaining / kElemSize) {
+            return false;
+        }
+        const uint64_t bytes = count * kElemSize;
+        vec.resize(static_cast<std::size_t>(count));
+        if (bytes > 0ULL &&
+            !f.read(reinterpret_cast<char*>(vec.data()), static_cast<std::streamsize>(bytes))) {
+            return false;
+        }
+        remaining -= bytes;
         return true;
     };
 
-    if (!f || s.magic != 0x5843414C53544154ULL || s.format_version != 2U || kv_p > 1U ||
-        !read_vec(s.token_history) || !read_vec(s.gdn_s) || !read_vec(s.gdn_conv_ring) ||
-        !read_vec(s.ple_conv_ring) || !read_vec(s.qsa_k_active) || !read_vec(s.qsa_v_active) ||
-        !read_vec(s.qsa_k_pool_active) || !read_vec(s.qsa_k_tail_active) ||
-        !read_vec(s.mtp_pending)) {
-        return set_err(err_out, "Corrupt or truncated StateSnapshot: " + path);
+    if (!read_vec(s.token_history, exp_tokens, exp_tokens) ||
+        !read_vec(s.gdn_s, exp_gdn_s, exp_gdn_s) ||
+        !read_vec(s.gdn_conv_ring, exp_gdn_conv, exp_gdn_conv) ||
+        !read_vec(s.ple_conv_ring, exp_ple_conv, exp_ple_conv) ||
+        !read_vec(s.qsa_k_active, 0ULL, max_qsa_kv) ||
+        !read_vec(s.qsa_v_active, 0ULL, max_qsa_kv) ||
+        !read_vec(s.qsa_k_pool_active, exp_pool, exp_pool) ||
+        !read_vec(s.qsa_k_tail_active, exp_tail, exp_tail) ||
+        !read_vec(s.mtp_pending, 0ULL, max_mtp_pending)) {
+        return set_err(err_out, "Corrupt, oversized, or truncated StateSnapshot: " + path);
+    }
+    const std::size_t kv_unit = static_cast<std::size_t>(s.num_qsa_layers) * cell_bytes;
+    if (remaining != 0ULL || s.qsa_k_active.size() != s.qsa_v_active.size() ||
+        (kv_unit > 0U && (s.qsa_k_active.size() % kv_unit) != 0U)) {
+        return set_err(err_out, "Malformed StateSnapshot section size or trailing bytes: " + path);
     }
     if (compute_snapshot_crc(s) != s.payload_crc64) {
         return set_err(err_out, "CRC64 mismatch in StateSnapshot: " + path);

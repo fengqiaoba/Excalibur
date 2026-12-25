@@ -11,11 +11,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
+#include <system_error>
 
 namespace xcal {
 
@@ -475,12 +478,82 @@ bool JsonValue::get_bool(std::string_view key, bool def) const noexcept {
     return (f != nullptr && f->is_bool()) ? f->bool_val : def;
 }
 
+namespace {
+
+bool json_to_int64_strict(const JsonValue& v,
+                          int64_t min_val,
+                          int64_t max_val,
+                          int64_t* out) noexcept {
+    if (!v.is_number()) {
+        return false;
+    }
+    int64_t iv = 0;
+    if (v.is_int) {
+        iv = v.int_val;
+    } else {
+        if (!std::isfinite(v.num_val) || std::trunc(v.num_val) != v.num_val) {
+            return false;
+        }
+        // Strictly < 2^63 because double(INT64_MAX) rounds up to 2^63 (UB on cast to int64_t).
+        if (v.num_val < -9223372036854775808.0 || v.num_val >= 9223372036854775808.0) {
+            return false;
+        }
+        iv = static_cast<int64_t>(v.num_val);
+    }
+    if (iv < min_val || iv > max_val) {
+        return false;
+    }
+    if (out != nullptr) {
+        *out = iv;
+    }
+    return true;
+}
+
+bool json_to_int32_strict(const JsonValue& v,
+                          int32_t min_val,
+                          int32_t max_val,
+                          int32_t* out) noexcept {
+    int64_t iv = 0;
+    if (!json_to_int64_strict(v, static_cast<int64_t>(min_val), static_cast<int64_t>(max_val), &iv)) {
+        return false;
+    }
+    if (out != nullptr) {
+        *out = static_cast<int32_t>(iv);
+    }
+    return true;
+}
+
+bool json_get_finite_number_strict(const JsonValue& obj,
+                                   std::string_view key,
+                                   double def,
+                                   double* out,
+                                   std::string* err_out) {
+    const JsonValue* f = obj.find(key);
+    if (f == nullptr || f->is_null()) {
+        *out = def;
+        return true;
+    }
+    if (!f->is_number() || !std::isfinite(f->num_val)) {
+        return set_err(err_out, std::string("Invalid numeric parameter: ") + std::string(key));
+    }
+    *out = f->num_val;
+    return true;
+}
+
+}  // namespace
+
 int64_t JsonValue::get_int(std::string_view key, int64_t def) const noexcept {
     const JsonValue* f = find(key);
     if (f == nullptr || !f->is_number()) {
         return def;
     }
-    return f->is_int ? f->int_val : static_cast<int64_t>(f->num_val);
+    int64_t iv = def;
+    return json_to_int64_strict(*f,
+                                std::numeric_limits<int64_t>::min(),
+                                std::numeric_limits<int64_t>::max(),
+                                &iv)
+               ? iv
+               : def;
 }
 
 double JsonValue::get_number(std::string_view key, double def) const noexcept {
@@ -1124,33 +1197,86 @@ enum class HttpReadStatus : uint8_t {
     kEof = 1,
     kPayloadTooLarge = 2,
     kBadRequest = 3,
+    kHeaderTooLarge = 4,
 };
+
+bool parse_strict_u64_dec(std::string_view sv, uint64_t* out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    uint64_t val = 0ULL;
+    for (char c : sv) {
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        const uint64_t d = static_cast<uint64_t>(c - '0');
+        if (val > (UINT64_MAX - d) / 10ULL) {
+            return false;
+        }
+        val = val * 10ULL + d;
+    }
+    *out = val;
+    return true;
+}
+
+bool parse_strict_u64_hex(std::string_view sv, uint64_t* out) noexcept {
+    if (sv.empty()) {
+        return false;
+    }
+    uint64_t val = 0ULL;
+    for (char c : sv) {
+        uint64_t d = 0ULL;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = 10ULL + static_cast<uint64_t>(c - 'a');
+        } else if (c >= 'A' && c <= 'F') {
+            d = 10ULL + static_cast<uint64_t>(c - 'A');
+        } else {
+            return false;
+        }
+        if (val > (UINT64_MAX >> 4U)) {
+            return false;
+        }
+        val = (val << 4U) | d;
+    }
+    *out = val;
+    return true;
+}
 
 ssize_t recv_interruptible(int fd,
                            void* buf,
                            std::size_t len,
                            const std::atomic<bool>* running,
-                           uint32_t timeout_sec) {
-    const uint64_t max_ms = (timeout_sec > 0U) ? (static_cast<uint64_t>(timeout_sec) * 1000ULL) : 0ULL;
-    uint64_t waited_ms = 0ULL;
+                           bool has_deadline,
+                           std::chrono::steady_clock::time_point deadline) {
     while (true) {
         if (running != nullptr && !running->load(std::memory_order_acquire)) {
             return 0;
         }
+        int poll_ms = 200;
+        if (has_deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return 0;
+            }
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            poll_ms = static_cast<int>(std::min<int64_t>(200, std::max<int64_t>(1, rem)));
+        }
         pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        const int pr = ::poll(&pfd, 1, 200);
+        const int pr = ::poll(&pfd, 1, poll_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         if (pr == 0) {
-            waited_ms += 200ULL;
-            if (max_ms > 0ULL && waited_ms >= max_ms) {
-                return 0;
-            }
             continue;
+        }
+        if (running != nullptr && !running->load(std::memory_order_acquire)) {
+            return 0;
         }
         const ssize_t n = ::recv(fd, buf, len, 0);
         if (n < 0 && errno == EINTR) continue;
@@ -1165,18 +1291,27 @@ HttpReadStatus read_http_request(int fd,
                                  const std::atomic<bool>* running,
                                  uint32_t timeout_sec) {
     constexpr std::size_t kMaxHeaderBytes = 65536;
+    constexpr std::size_t kMaxChunkLineBytes = 1024;
+    constexpr std::size_t kMaxTrailerBytes = 65536;
     char tmp[16384];
+    const bool has_deadline = (timeout_sec > 0U);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
 
     std::size_t hdr_end = std::string::npos;
     while ((hdr_end = conn_buf->find("\r\n\r\n")) == std::string::npos) {
         if (conn_buf->size() > kMaxHeaderBytes) {
-            return HttpReadStatus::kBadRequest;
+            return HttpReadStatus::kHeaderTooLarge;
         }
-        const ssize_t n = recv_interruptible(fd, tmp, sizeof(tmp), running, timeout_sec);
+        const ssize_t n =
+            recv_interruptible(fd, tmp, sizeof(tmp), running, has_deadline, deadline);
         if (n <= 0) {
             return HttpReadStatus::kEof;
         }
         conn_buf->append(tmp, static_cast<std::size_t>(n));
+    }
+    if (hdr_end > kMaxHeaderBytes) {
+        return HttpReadStatus::kHeaderTooLarge;
     }
 
     const std::string hdr_block = conn_buf->substr(0, hdr_end);
@@ -1210,11 +1345,15 @@ HttpReadStatus read_http_request(int fd,
                     ? std::string_view(hdr_block).substr(cur)
                     : std::string_view(hdr_block).substr(cur, eol - cur);
             const std::size_t colon = line.find(':');
-            if (colon != std::string_view::npos) {
-                std::string k = to_lower_ascii(trim_ws(line.substr(0, colon)));
-                std::string v(trim_ws(line.substr(colon + 1U)));
-                out->headers.emplace_back(std::move(k), std::move(v));
+            if (colon == std::string_view::npos) {
+                return HttpReadStatus::kBadRequest;
             }
+            std::string k = to_lower_ascii(trim_ws(line.substr(0, colon)));
+            if (k.empty()) {
+                return HttpReadStatus::kBadRequest;
+            }
+            std::string v(trim_ws(line.substr(colon + 1U)));
+            out->headers.emplace_back(std::move(k), std::move(v));
             if (eol == std::string::npos) break;
             cur = eol + 2U;
         }
@@ -1227,6 +1366,49 @@ HttpReadStatus read_http_request(int fd,
         out->keep_alive = true;
     }
 
+    // Strict RFC 9112 Transfer-Encoding / Content-Length validation
+    bool has_te = false;
+    bool te_chunked = false;
+    bool has_cl = false;
+    uint64_t parsed_cl = 0ULL;
+    for (const auto& kv : out->headers) {
+        if (kv.first == "transfer-encoding") {
+            if (has_te) {
+                return HttpReadStatus::kBadRequest;
+            }
+            has_te = true;
+            const std::string te_val = to_lower_ascii(trim_ws(kv.second));
+            if (te_val != "chunked") {
+                return HttpReadStatus::kBadRequest;
+            }
+            te_chunked = true;
+        } else if (kv.first == "content-length") {
+            std::string_view rem_sv(kv.second);
+            if (rem_sv.empty()) {
+                return HttpReadStatus::kBadRequest;
+            }
+            while (true) {
+                const std::size_t comma = rem_sv.find(',');
+                const std::string_view part =
+                    trim_ws((comma == std::string_view::npos) ? rem_sv : rem_sv.substr(0, comma));
+                uint64_t v = 0ULL;
+                if (!parse_strict_u64_dec(part, &v)) {
+                    return HttpReadStatus::kBadRequest;
+                }
+                if (has_cl && v != parsed_cl) {
+                    return HttpReadStatus::kBadRequest;
+                }
+                parsed_cl = v;
+                has_cl = true;
+                if (comma == std::string_view::npos) break;
+                rem_sv.remove_prefix(comma + 1U);
+            }
+        }
+    }
+    if (has_te && has_cl) {
+        return HttpReadStatus::kBadRequest;
+    }
+
     const std::string expect_hdr = to_lower_ascii(out->header("expect"));
     if (expect_hdr.find("100-continue") != std::string::npos) {
         static constexpr char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -1235,37 +1417,40 @@ HttpReadStatus read_http_request(int fd,
         }
     }
 
-    const std::string te_hdr = to_lower_ascii(out->header("transfer-encoding"));
-    if (te_hdr.find("chunked") != std::string::npos) {
+    if (te_chunked) {
         // Full HTTP/1.1 chunked request body decoder (required for ai_gateway.py httpx proxy!)
         while (true) {
             std::size_t crlf = std::string::npos;
             while ((crlf = conn_buf->find("\r\n")) == std::string::npos) {
-                if (conn_buf->size() > 1024U) {
+                if (conn_buf->size() > kMaxChunkLineBytes) {
                     return HttpReadStatus::kBadRequest;
                 }
-                const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-                if (n < 0 && errno == EINTR) continue;
+                const ssize_t n =
+                    recv_interruptible(fd, tmp, sizeof(tmp), running, has_deadline, deadline);
                 if (n <= 0) return HttpReadStatus::kEof;
                 conn_buf->append(tmp, static_cast<std::size_t>(n));
+            }
+            if (crlf > kMaxChunkLineBytes) {
+                return HttpReadStatus::kBadRequest;
             }
             std::string size_line = conn_buf->substr(0, crlf);
             conn_buf->erase(0, crlf + 2U);
             const std::size_t semi = size_line.find(';');
-            if (semi != std::string::npos) {
-                size_line.resize(semi);
+            std::string_view hex_sv =
+                (semi != std::string::npos) ? std::string_view(size_line).substr(0, semi)
+                                            : std::string_view(size_line);
+            while (!hex_sv.empty() && (hex_sv.back() == ' ' || hex_sv.back() == '\t')) {
+                hex_sv.remove_suffix(1U);
             }
-            char* endp = nullptr;
-            errno = 0;
-            const unsigned long long chunk_sz = std::strtoull(size_line.c_str(), &endp, 16);
-            if (errno != 0 || endp == size_line.c_str()) {
+            uint64_t chunk_sz = 0ULL;
+            if (!parse_strict_u64_hex(hex_sv, &chunk_sz)) {
                 return HttpReadStatus::kBadRequest;
             }
-            if (chunk_sz > max_body_bytes || out->body.size() + chunk_sz > max_body_bytes) {
+            if (chunk_sz > max_body_bytes || out->body.size() > max_body_bytes - chunk_sz) {
                 return HttpReadStatus::kPayloadTooLarge;
             }
             if (chunk_sz == 0ULL) {
-                // Consume final CRLF (or optional chunk trailers ending with empty line)
+                // Consume final CRLF (or bounded optional chunk trailers ending with empty line)
                 while (true) {
                     if (conn_buf->size() >= 2U && (*conn_buf)[0] == '\r' &&
                         (*conn_buf)[1] == '\n') {
@@ -1274,11 +1459,17 @@ HttpReadStatus read_http_request(int fd,
                     }
                     const std::size_t tr_end = conn_buf->find("\r\n\r\n");
                     if (tr_end != std::string::npos) {
+                        if (tr_end > kMaxTrailerBytes) {
+                            return HttpReadStatus::kHeaderTooLarge;
+                        }
                         conn_buf->erase(0, tr_end + 4U);
                         break;
                     }
-                    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-                    if (n < 0 && errno == EINTR) continue;
+                    if (conn_buf->size() > kMaxTrailerBytes + 4U) {
+                        return HttpReadStatus::kHeaderTooLarge;
+                    }
+                    const ssize_t n =
+                        recv_interruptible(fd, tmp, sizeof(tmp), running, has_deadline, deadline);
                     if (n <= 0) return HttpReadStatus::kEof;
                     conn_buf->append(tmp, static_cast<std::size_t>(n));
                 }
@@ -1287,8 +1478,8 @@ HttpReadStatus read_http_request(int fd,
 
             const std::size_t need = static_cast<std::size_t>(chunk_sz) + 2U;
             while (conn_buf->size() < need) {
-                const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-                if (n < 0 && errno == EINTR) continue;
+                const ssize_t n =
+                    recv_interruptible(fd, tmp, sizeof(tmp), running, has_deadline, deadline);
                 if (n <= 0) return HttpReadStatus::kEof;
                 conn_buf->append(tmp, static_cast<std::size_t>(n));
             }
@@ -1301,18 +1492,11 @@ HttpReadStatus read_http_request(int fd,
         }
     }
 
-    const std::string cl_hdr = out->header("content-length");
-    if (!cl_hdr.empty()) {
-        char* endp = nullptr;
-        errno = 0;
-        const unsigned long long cl = std::strtoull(cl_hdr.c_str(), &endp, 10);
-        if (errno != 0 || endp == cl_hdr.c_str()) {
-            return HttpReadStatus::kBadRequest;
-        }
-        if (cl > max_body_bytes) {
+    if (has_cl) {
+        if (parsed_cl > max_body_bytes) {
             return HttpReadStatus::kPayloadTooLarge;
         }
-        const auto need = static_cast<std::size_t>(cl);
+        const auto need = static_cast<std::size_t>(parsed_cl);
         out->body.reserve(need);
         if (!conn_buf->empty()) {
             const std::size_t take = std::min(need, conn_buf->size());
@@ -1321,12 +1505,9 @@ HttpReadStatus read_http_request(int fd,
         }
         while (out->body.size() < need) {
             const std::size_t rem = need - out->body.size();
-            const ssize_t n = ::recv(fd, tmp, std::min<std::size_t>(sizeof(tmp), rem), 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                return HttpReadStatus::kEof;
-            }
-            if (n == 0) {
+            const ssize_t n = recv_interruptible(
+                fd, tmp, std::min<std::size_t>(sizeof(tmp), rem), running, has_deadline, deadline);
+            if (n <= 0) {
                 return HttpReadStatus::kEof;
             }
             out->body.append(tmp, static_cast<std::size_t>(n));
@@ -1496,24 +1677,46 @@ bool parse_chat_completion_request(const JsonValue& root,
         return false;
     }
 
-    if (const JsonValue* mt = root.find("max_tokens"); mt != nullptr && mt->is_number()) {
-        req.max_tokens = static_cast<int32_t>(mt->is_int ? mt->int_val : mt->num_val);
-    } else if (const JsonValue* mct = root.find("max_completion_tokens");
-               mct != nullptr && mct->is_number()) {
-        req.max_tokens = static_cast<int32_t>(mct->is_int ? mct->int_val : mct->num_val);
-    } else if (const JsonValue* np = root.find("n_predict"); np != nullptr && np->is_number()) {
-        req.max_tokens = static_cast<int32_t>(np->is_int ? np->int_val : np->num_val);
+    const int32_t vocab_limit =
+        (tokenizer != nullptr && tokenizer->is_initialized() && tokenizer->vocab_size() > 0U)
+            ? static_cast<int32_t>(tokenizer->vocab_size())
+            : static_cast<int32_t>(kVocabSize);
+
+    const JsonValue* max_tok_v = root.find("max_tokens");
+    if (max_tok_v == nullptr || max_tok_v->is_null()) {
+        max_tok_v = root.find("max_completion_tokens");
+    }
+    if (max_tok_v == nullptr || max_tok_v->is_null()) {
+        max_tok_v = root.find("n_predict");
+    }
+    if (max_tok_v != nullptr && !max_tok_v->is_null()) {
+        if (!json_to_int32_strict(*max_tok_v, 0, std::numeric_limits<int32_t>::max(), &req.max_tokens)) {
+            return set_err(err_out, "Invalid max_tokens (must be a non-negative 32-bit integer)");
+        }
     }
 
-    req.temperature = root.get_number("temperature", 0.0);
-    req.top_p = root.get_number("top_p", 1.0);
-    req.top_k = static_cast<int32_t>(root.get_int("top_k", 0));
-    req.min_p = root.get_number("min_p", 0.0);
-    req.repeat_penalty = root.get_number("repeat_penalty", 1.0);
-    req.presence_penalty = root.get_number("presence_penalty", 0.0);
-    req.frequency_penalty = root.get_number("frequency_penalty", 0.0);
-    if (const JsonValue* sv = root.find("seed"); sv != nullptr && sv->is_number()) {
-        req.seed = sv->is_int ? sv->int_val : static_cast<int64_t>(sv->num_val);
+    if (!json_get_finite_number_strict(root, "temperature", 0.0, &req.temperature, err_out) ||
+        !json_get_finite_number_strict(root, "top_p", 1.0, &req.top_p, err_out) ||
+        !json_get_finite_number_strict(root, "min_p", 0.0, &req.min_p, err_out) ||
+        !json_get_finite_number_strict(root, "repeat_penalty", 1.0, &req.repeat_penalty, err_out) ||
+        !json_get_finite_number_strict(root, "presence_penalty", 0.0, &req.presence_penalty, err_out) ||
+        !json_get_finite_number_strict(root, "frequency_penalty", 0.0, &req.frequency_penalty, err_out)) {
+        return false;
+    }
+    if (const JsonValue* tkv = root.find("top_k"); tkv != nullptr && !tkv->is_null()) {
+        if (!json_to_int32_strict(*tkv, 0, std::numeric_limits<int32_t>::max(), &req.top_k)) {
+            return set_err(err_out, "Invalid top_k (must be a non-negative 32-bit integer)");
+        }
+    }
+    if (const JsonValue* sv = root.find("seed"); sv != nullptr && !sv->is_null()) {
+        int64_t seed_val = 0;
+        if (!json_to_int64_strict(*sv,
+                                  std::numeric_limits<int64_t>::min(),
+                                  std::numeric_limits<int64_t>::max(),
+                                  &seed_val)) {
+            return set_err(err_out, "Invalid seed (must be a 64-bit integer)");
+        }
+        req.seed = seed_val;
     }
 
     if (const JsonValue* st = root.find("stop")) {
@@ -1528,12 +1731,16 @@ bool parse_chat_completion_request(const JsonValue& root,
         }
     }
     if (const JsonValue* stids = root.find("stop_token_ids");
-        stids != nullptr && stids->is_array()) {
+        stids != nullptr && !stids->is_null()) {
+        if (!stids->is_array()) {
+            return set_err(err_out, "stop_token_ids must be an array of token IDs");
+        }
         for (const auto& item : stids->arr_val) {
-            if (item.is_number()) {
-                req.stop_token_ids.push_back(
-                    static_cast<int32_t>(item.is_int ? item.int_val : item.num_val));
+            int32_t tid = 0;
+            if (!json_to_int32_strict(item, 0, vocab_limit - 1, &tid)) {
+                return set_err(err_out, "Invalid or out-of-range token ID in stop_token_ids");
             }
+            req.stop_token_ids.push_back(tid);
         }
     }
 
@@ -1657,31 +1864,70 @@ bool HttpServer::start(const HttpServerConfig& cfg,
         bound_port_ = cfg_.port;
     }
 
-    listen_fd_ = fd;
+    listen_fd_.store(fd, std::memory_order_release);
     ready_.store(initial_ready, std::memory_order_release);
     running_.store(true, std::memory_order_release);
-    accept_thread_ = std::thread(&HttpServer::accept_loop, this);
+    try {
+        accept_thread_ = std::thread(&HttpServer::accept_loop, this);
+    } catch (const std::system_error& e) {
+        running_.store(false, std::memory_order_release);
+        const int close_fd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+        if (close_fd >= 0) {
+            ::close(close_fd);
+        }
+        bound_port_ = 0;
+        return set_err(err_out, std::string("Failed to spawn accept thread: ") + e.what());
+    }
     return true;
 }
 
-void HttpServer::stop() noexcept {
-    const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
-    if (listen_fd_ >= 0) {
-        (void)::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-    }
-    if (was_running && accept_thread_.joinable()) {
-        accept_thread_.join();
-    }
-    std::vector<std::thread> to_join;
+void HttpServer::reap_finished_workers() noexcept {
+    std::vector<std::unique_ptr<ConnWorker>> done;
     {
         std::lock_guard<std::mutex> lk(conn_threads_mu_);
-        to_join.swap(conn_threads_);
+        auto it = conn_workers_.begin();
+        while (it != conn_workers_.end()) {
+            if ((*it)->finished.load(std::memory_order_acquire)) {
+                done.push_back(std::move(*it));
+                it = conn_workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
-    for (auto& t : to_join) {
-        if (t.joinable()) {
-            t.join();
+    for (auto& w : done) {
+        if (w->th.joinable()) {
+            w->th.join();
+        }
+    }
+}
+
+void HttpServer::stop() noexcept {
+    running_.store(false, std::memory_order_release);
+    const int lfd = listen_fd_.load(std::memory_order_acquire);
+    if (lfd >= 0) {
+        (void)::shutdown(lfd, SHUT_RDWR);
+    }
+    if (accept_thread_.joinable()) {
+        accept_thread_.join();
+    }
+    const int close_lfd = listen_fd_.exchange(-1, std::memory_order_acq_rel);
+    if (close_lfd >= 0) {
+        ::close(close_lfd);
+    }
+    std::vector<std::unique_ptr<ConnWorker>> to_join;
+    {
+        std::lock_guard<std::mutex> lk(conn_threads_mu_);
+        for (auto& w : conn_workers_) {
+            if (w != nullptr && w->fd >= 0) {
+                (void)::shutdown(w->fd, SHUT_RDWR);
+            }
+        }
+        to_join.swap(conn_workers_);
+    }
+    for (auto& w : to_join) {
+        if (w != nullptr && w->th.joinable()) {
+            w->th.join();
         }
     }
     bound_port_ = 0;
@@ -1689,14 +1935,16 @@ void HttpServer::stop() noexcept {
 
 void HttpServer::accept_loop() {
     while (running_.load(std::memory_order_acquire)) {
-        pollfd pfd{};
-        pfd.fd = listen_fd_;
-        pfd.events = POLLIN;
-        if (pfd.fd < 0) {
+        const int lfd = listen_fd_.load(std::memory_order_acquire);
+        if (lfd < 0) {
             break;
         }
+        pollfd pfd{};
+        pfd.fd = lfd;
+        pfd.events = POLLIN;
         const int pr = ::poll(&pfd, 1, 100);
         if (pr <= 0) {
+            reap_finished_workers();
             continue;
         }
         if (!running_.load(std::memory_order_acquire)) {
@@ -1704,7 +1952,7 @@ void HttpServer::accept_loop() {
         }
         sockaddr_in caddr{};
         socklen_t clen = sizeof(caddr);
-        const int cfd = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&caddr), &clen);
+        const int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&caddr), &clen);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             if (!running_.load(std::memory_order_acquire)) break;
@@ -1724,13 +1972,52 @@ void HttpServer::accept_loop() {
             (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         }
 
-        std::lock_guard<std::mutex> lk(conn_threads_mu_);
-        // Prune finished connection threads lazily if list grows
-        if (conn_threads_.size() > cfg_.max_concurrent_connections * 2U) {
-            // Keep bounded by joining oldest completed threads on stop; spawn detached-safe worker
+        reap_finished_workers();
+        const std::size_t max_conns =
+            std::max<std::size_t>(1U, static_cast<std::size_t>(cfg_.max_concurrent_connections));
+        bool rejected = false;
+        {
+            std::lock_guard<std::mutex> lk(conn_threads_mu_);
+            if (conn_workers_.size() >= max_conns) {
+                rejected = true;
+            } else {
+                auto w = std::make_unique<ConnWorker>();
+                w->fd = cfd;
+                ConnWorker* raw_w = w.get();
+                try {
+                    w->th = std::thread(&HttpServer::handle_connection_entry, this, raw_w);
+                    conn_workers_.push_back(std::move(w));
+                } catch (...) {
+                    rejected = true;
+                }
+            }
         }
-        conn_threads_.emplace_back(&HttpServer::handle_connection, this, cfd);
+        if (rejected) {
+            timeval short_tv{};
+            short_tv.tv_sec = 1;
+            short_tv.tv_usec = 0;
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &short_tv, sizeof(short_tv));
+            (void)send_openai_error(cfd,
+                                    503,
+                                    "Service Unavailable",
+                                    "Server concurrent connection limit reached",
+                                    "server_error",
+                                    false);
+            (void)::shutdown(cfd, SHUT_RDWR);
+            ::close(cfd);
+        }
     }
+}
+
+void HttpServer::handle_connection_entry(ConnWorker* worker) {
+    const int client_fd = worker->fd;
+    handle_connection(client_fd);
+    {
+        std::lock_guard<std::mutex> lk(conn_threads_mu_);
+        worker->fd = -1;
+    }
+    ::close(client_fd);
+    worker->finished.store(true, std::memory_order_release);
 }
 
 void HttpServer::handle_connection(int client_fd) {
@@ -1749,6 +2036,15 @@ void HttpServer::handle_connection(int client_fd) {
                                     413,
                                     "Payload Too Large",
                                     "Request body exceeds max_body_bytes limit",
+                                    "invalid_request_error",
+                                    false);
+            break;
+        }
+        if (st == HttpReadStatus::kHeaderTooLarge) {
+            (void)send_openai_error(client_fd,
+                                    431,
+                                    "Request Header Fields Too Large",
+                                    "HTTP header or chunk trailer exceeds size limit",
                                     "invalid_request_error",
                                     false);
             break;
@@ -2178,17 +2474,47 @@ void HttpServer::handle_connection(int client_fd) {
             comp_req.request_id = "cmpl-xcal-" + std::to_string(rid);
             comp_req.model = root.get_string("model", cfg_.model_id);
             comp_req.stream = root.get_bool("stream", false);
-            comp_req.max_tokens = static_cast<int32_t>(root.get_int("max_tokens", 256));
-            if (comp_req.max_tokens < 0) comp_req.max_tokens = 256;
-            comp_req.temperature = root.get_number("temperature", 0.0);
-            comp_req.top_p = root.get_number("top_p", 1.0);
-            comp_req.top_k = static_cast<int32_t>(root.get_int("top_k", 0));
-            comp_req.min_p = root.get_number("min_p", 0.0);
-            comp_req.presence_penalty = root.get_number("presence_penalty", 0.0);
-            comp_req.frequency_penalty = root.get_number("frequency_penalty", 0.0);
-            comp_req.repeat_penalty = root.get_number("repeat_penalty", 1.0);
-            if (const JsonValue* sd = root.find("seed"); sd != nullptr && sd->is_number()) {
-                comp_req.seed = sd->int_val;
+            std::string param_err;
+            const int32_t vocab_limit =
+                (tokenizer_ != nullptr && tokenizer_->is_initialized() && tokenizer_->vocab_size() > 0U)
+                    ? static_cast<int32_t>(tokenizer_->vocab_size())
+                    : static_cast<int32_t>(kVocabSize);
+            comp_req.max_tokens = 256;
+            const JsonValue* mtv = root.find("max_tokens");
+            if (mtv == nullptr || mtv->is_null()) mtv = root.find("max_completion_tokens");
+            if (mtv == nullptr || mtv->is_null()) mtv = root.find("n_predict");
+            if (mtv != nullptr && !mtv->is_null()) {
+                if (!json_to_int32_strict(*mtv, 0, std::numeric_limits<int32_t>::max(), &comp_req.max_tokens)) {
+                    param_err = "Invalid max_tokens (must be a non-negative 32-bit integer)";
+                }
+            }
+            if (param_err.empty()) {
+                (void)(json_get_finite_number_strict(root, "temperature", 0.0, &comp_req.temperature, &param_err) &&
+                       json_get_finite_number_strict(root, "top_p", 1.0, &comp_req.top_p, &param_err) &&
+                       json_get_finite_number_strict(root, "min_p", 0.0, &comp_req.min_p, &param_err) &&
+                       json_get_finite_number_strict(root, "presence_penalty", 0.0, &comp_req.presence_penalty, &param_err) &&
+                       json_get_finite_number_strict(root, "frequency_penalty", 0.0, &comp_req.frequency_penalty, &param_err) &&
+                       json_get_finite_number_strict(root, "repeat_penalty", 1.0, &comp_req.repeat_penalty, &param_err));
+            }
+            if (param_err.empty()) {
+                if (const JsonValue* tkv = root.find("top_k"); tkv != nullptr && !tkv->is_null()) {
+                    if (!json_to_int32_strict(*tkv, 0, std::numeric_limits<int32_t>::max(), &comp_req.top_k)) {
+                        param_err = "Invalid top_k (must be a non-negative 32-bit integer)";
+                    }
+                }
+            }
+            if (param_err.empty()) {
+                if (const JsonValue* sd = root.find("seed"); sd != nullptr && !sd->is_null()) {
+                    int64_t seed_val = 0;
+                    if (!json_to_int64_strict(*sd,
+                                              std::numeric_limits<int64_t>::min(),
+                                              std::numeric_limits<int64_t>::max(),
+                                              &seed_val)) {
+                        param_err = "Invalid seed (must be a 64-bit integer)";
+                    } else {
+                        comp_req.seed = seed_val;
+                    }
+                }
             }
             if (const JsonValue* stp = root.find("stop"); stp != nullptr) {
                 if (stp->is_string() && !stp->str_val.empty()) {
@@ -2201,22 +2527,59 @@ void HttpServer::handle_connection(int client_fd) {
                     }
                 }
             }
+            if (param_err.empty()) {
+                if (const JsonValue* stids = root.find("stop_token_ids");
+                    stids != nullptr && !stids->is_null()) {
+                    if (!stids->is_array()) {
+                        param_err = "stop_token_ids must be an array of token IDs";
+                    } else {
+                        for (const auto& item : stids->arr_val) {
+                            int32_t tid = 0;
+                            if (!json_to_int32_strict(item, 0, vocab_limit - 1, &tid)) {
+                                param_err = "Invalid or out-of-range token ID in stop_token_ids";
+                                break;
+                            }
+                            comp_req.stop_token_ids.push_back(tid);
+                        }
+                    }
+                }
+            }
             if (const JsonValue* so = root.find("stream_options"); so != nullptr && so->is_object()) {
                 comp_req.include_usage = so->get_bool("include_usage", true);
             }
 
-            if (const JsonValue* pv = root.find("prompt"); pv != nullptr) {
-                if (pv->is_string()) {
-                    if (tokenizer_ != nullptr && tokenizer_->is_initialized()) {
-                        comp_req.prompt_tokens = tokenizer_->encode(pv->str_val, false);
-                    }
-                } else if (pv->is_array()) {
-                    for (const auto& iv : pv->arr_val) {
-                        if (iv.is_number()) {
-                            comp_req.prompt_tokens.push_back(static_cast<int32_t>(iv.int_val));
+            if (param_err.empty()) {
+                if (const JsonValue* pv = root.find("prompt"); pv != nullptr) {
+                    if (pv->is_string()) {
+                        if (tokenizer_ != nullptr && tokenizer_->is_initialized()) {
+                            comp_req.prompt_tokens = tokenizer_->encode(pv->str_val, false);
                         }
+                    } else if (pv->is_array()) {
+                        for (const auto& iv : pv->arr_val) {
+                            int32_t tid = 0;
+                            if (!json_to_int32_strict(iv, 0, vocab_limit - 1, &tid)) {
+                                param_err = "Invalid or out-of-range token ID in prompt array";
+                                break;
+                            }
+                            comp_req.prompt_tokens.push_back(tid);
+                        }
+                    } else if (!pv->is_null()) {
+                        param_err = "prompt must be a string or an array of token IDs";
                     }
                 }
+            }
+            if (!param_err.empty()) {
+                root = JsonValue{};
+                raw_req.body.clear();
+                raw_req.body.shrink_to_fit();
+                (void)send_openai_error(client_fd,
+                                        400,
+                                        "Bad Request",
+                                        param_err,
+                                        "invalid_request_error",
+                                        keep_alive);
+                if (!keep_alive) break;
+                continue;
             }
             root = JsonValue{};
             raw_req.body.clear();
@@ -2409,8 +2772,6 @@ void HttpServer::handle_connection(int client_fd) {
                                 keep_alive);
         if (!keep_alive) break;
     }
-
-    ::close(client_fd);
 }
 
 }  // namespace xcal

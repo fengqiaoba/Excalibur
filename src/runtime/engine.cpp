@@ -3369,6 +3369,61 @@ struct Engine::Impl {
     bool prefill_rb1_valid_ = false;
     const float* last_prefill_h_nextn_dev_ = nullptr;
     uint32_t host_kv_synced_len_ = 0;
+
+    bool mirror_host_kv_up_to(uint32_t target_pos, bool include_mtp) noexcept {
+        if (target_pos <= host_kv_synced_len_ ||
+            state_mgr_.host_kv_k_by_slot(0) == nullptr ||
+            state_mgr_.host_kv_v_by_slot(0) == nullptr) {
+            return true;
+        }
+        const uint32_t win = state_mgr_.vram_kv_window();
+        const uint32_t min_vram_pos = (target_pos > win) ? (target_pos - win) : 0U;
+        const uint32_t from_pos = std::max(host_kv_synced_len_, min_vram_pos);
+        if (from_pos >= target_pos) {
+            host_kv_synced_len_ = target_pos;
+            return true;
+        }
+        struct MirrorEvents {
+            hipEvent_t events[2]{};
+            ~MirrorEvents() {
+                for (hipEvent_t event : events) {
+                    if (event != nullptr) (void)hipEventDestroy(event);
+                }
+            }
+        } dma;
+        for (auto& event : dma.events) {
+            if (hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess) {
+                return false;
+            }
+        }
+        const uint32_t num_qsa =
+            include_mtp ? state_mgr_.num_qsa_layers()
+                        : std::min<uint32_t>(kNumBackboneQsaLayers, state_mgr_.num_qsa_layers());
+        for (uint32_t q = 0; q < num_qsa; ++q) {
+            const uint32_t end_pos =
+                (q < kNumBackboneQsaLayers) ? target_pos
+                                            : std::min(target_pos, state_mgr_.mtp_kv_len());
+            if (end_pos <= from_pos) {
+                continue;
+            }
+            QsaKvCacheGpu kv{};
+            kv.kv_precision = state_mgr_.kv_precision();
+            kv.d_k_f16 = state_mgr_.qsa_vram_k_by_slot(q, 0);
+            kv.d_v_f16 = state_mgr_.qsa_vram_v_by_slot(q, 0);
+            kv.h_k_host_kv = state_mgr_.host_kv_k_by_slot(q, 0);
+            kv.h_v_host_kv = state_mgr_.host_kv_v_by_slot(q, 0);
+            kv.vram_ring_capacity = win;
+            kv.h_spill_bounce_pinned = static_cast<uint8_t*>(shared_dma_ring_.host_base());
+            kv.spill_bounce_bytes = shared_dma_ring_.capacity();
+            if (qsa_mirror_host_kv_range_gpu(kv, from_pos, end_pos - from_pos,
+                                             stream_compute_, dma.events, &cpu_pool_) != hipSuccess) {
+                (void)hipStreamSynchronize(stream_compute_);
+                return false;
+            }
+        }
+        host_kv_synced_len_ = target_pos;
+        return true;
+    }
     uint32_t streamer_alias_slots_ = 0;
     uint32_t streamer_alias_start_slot_ = 0;
     uint32_t prefill_alias_start_slot_ = 0;
@@ -5902,14 +5957,12 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         const uint32_t win_pf = impl_->state_mgr_.vram_kv_window();
         const bool need_cold_slab = has_host_kv_pf && ((pos_start + n_tokens) > win_pf);
         if (need_cold_slab && impl_->host_kv_synced_len_ < pos_start) {
-            const uint32_t from_p = impl_->host_kv_synced_len_;
-            const uint32_t span_p = pos_start - from_p;
-            for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
-                if (qsa_mirror_host_kv_range_gpu(impl_->prefill_views_.qsa_kv[q], from_p, span_p, stream, nullptr, &impl_->cpu_pool_) != hipSuccess) {
-                    return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
-                }
+            if (!impl_->mirror_host_kv_up_to(pos_start, /*include_mtp=*/false)) {
+                return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
             }
-            impl_->host_kv_synced_len_ = pos_start;
+        }
+        if (impl_->expert_cache_.acquire_coherence_on_stream(stream) != hipSuccess) {
+            return set_err(err_out, "prefill_tokens: ExpertCache coherence acquire failed");
         }
         const bool own_temp_session = !impl_->in_prefill_session_;
         if (own_temp_session && impl_->streamer_alias_slots_ > 0U) {
@@ -6084,8 +6137,17 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         const bool need_head = is_last_chunk && (last_token_out != nullptr);
         DecodeOutputs* chunk_out = is_last_chunk ? last_token_out : nullptr;
 
+        const bool need_cold_kv_short = has_host_kv && ((cur_pos + kt) > kv_cap);
+        if (need_cold_kv_short && impl_->host_kv_synced_len_ < cur_pos) {
+            if (!impl_->mirror_host_kv_up_to(cur_pos, /*include_mtp=*/false)) {
+                return set_err(err_out, "prefill_tokens: short pre-wrap host KV mirror failed");
+            }
+        }
+        if (impl_->expert_cache_.acquire_coherence_on_stream(impl_->stream_compute_) != hipSuccess) {
+            return set_err(err_out, "prefill_tokens: ExpertCache coherence acquire failed");
+        }
         if (use_zs) {
-            const bool need_cold_kv = has_host_kv && ((cur_pos + kt) > kv_cap);
+            const bool need_cold_kv = need_cold_kv_short;
             const bool hit_full_graph =
                 !need_cold_kv && (kt <= 4U) &&
                 (pmode == PrefillGemmMode::kDecodeExactFp32) &&
@@ -6148,6 +6210,15 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                     /*defer_gdn_commit=*/false, trunk_prec, chunk_out, err_out, pmode)) {
                 return false;
             }
+            if (need_cold_kv_short) {
+                for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
+                    if (mirror_qsa_kv_range_to_host(
+                            impl_->qsa_kv_views_[q], cur_pos, kt, impl_->stream_compute_) != hipSuccess) {
+                        return set_err(err_out, "Failed mirroring sync short-prefill KV to host");
+                    }
+                }
+                impl_->host_kv_synced_len_ = cur_pos + kt;
+            }
         }
 
         if (h_all_nextn_out != nullptr) {
@@ -6178,11 +6249,19 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
     }
     impl_->prefill_rb1_valid_ = false;
     (void)impl_->expert_cache_.poll_async_replacement();
+    if (impl_->expert_cache_.acquire_coherence_on_stream(impl_->stream_compute_) != hipSuccess) {
+        return set_err(err_out, "forward_decode_tokens: ExpertCache coherence acquire failed");
+    }
     const uint32_t step_start_pos = impl_->state_mgr_.seq_len();
     const bool has_host_kv = (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
                               impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
     const bool need_cold_kv_sync =
         has_host_kv && ((step_start_pos + n_tokens) > impl_->state_mgr_.vram_kv_window());
+    if (need_cold_kv_sync && impl_->host_kv_synced_len_ < step_start_pos) {
+        if (!impl_->mirror_host_kv_up_to(step_start_pos, /*include_mtp=*/false)) {
+            return set_err(err_out, "forward_decode_tokens: lazy pre-wrap host KV mirror failed");
+        }
+    }
     const bool use_defer = defer_gdn_commit || (n_tokens > 1U);
     bool ok = false;
     if (impl_->active_mode_ == SchedMode::kSync) {
@@ -6238,7 +6317,15 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
                 std::memcpy(reinterpret_cast<uint8_t*>(ekv.h_v_host_kv) + h_off,
                             bounce + static_cast<std::size_t>(q * 2U + 1U) * stride_bytes, stride_bytes);
             }
+        } else {
+            for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
+                if (mirror_qsa_kv_range_to_host(
+                        impl_->qsa_kv_views_[q], step_start_pos, n_tokens, impl_->stream_compute_) != hipSuccess) {
+                    return set_err(err_out, "Failed fallback decode KV mirror");
+                }
+            }
         }
+        impl_->host_kv_synced_len_ = step_start_pos + n_tokens;
     }
     return ok;
 }
@@ -6259,6 +6346,7 @@ bool Engine::rollback_to(uint32_t target_pos) noexcept {
                                        impl_->stream_compute_)) {
         return false;
     }
+    impl_->host_kv_synced_len_ = std::min(impl_->host_kv_synced_len_, target_pos);
     for (uint32_t q = 0; q < impl_->state_mgr_.num_qsa_layers(); ++q) {
         auto& kv = impl_->qsa_kv_views_[q];
         if (kv.d_idx_k_raw == nullptr || kv.idx_raw_cap == 0U) {
@@ -6747,45 +6835,8 @@ bool Engine::sync_state_to_state_manager() noexcept {
     const uint32_t tail_cnt = seq_len % kIndexerPoolStride;
     const uint32_t tail_base = seq_len - tail_cnt;
     const uint32_t num_qsa = impl_->state_mgr_.num_qsa_layers();
-    if (seq_len > impl_->host_kv_synced_len_ &&
-        impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
-        impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr) {
-        const uint32_t win = impl_->state_mgr_.vram_kv_window();
-        const uint32_t min_vram_pos = (seq_len > win) ? (seq_len - win) : 0U;
-        const uint32_t from_pos = std::max(impl_->host_kv_synced_len_, min_vram_pos);
-        // Use the same two-slot pinned DMA ring as QSA prefill. Pipeline
-        // each D2H transfer with the CPU copy into non-pinned host KV.
-        struct MirrorEvents {
-            hipEvent_t events[2]{};
-            ~MirrorEvents() {
-                for (hipEvent_t event : events) {
-                    if (event != nullptr) (void)hipEventDestroy(event);
-                }
-            }
-        } dma;
-        for (auto& event : dma.events) {
-            if (hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess) {
-                return false;
-            }
-        }
-        for (uint32_t q = 0; q < num_qsa; ++q) {
-            QsaKvCacheGpu kv{};
-            kv.kv_precision = impl_->state_mgr_.kv_precision();
-            kv.d_k_f16 = impl_->state_mgr_.qsa_vram_k_by_slot(q, 0);
-            kv.d_v_f16 = impl_->state_mgr_.qsa_vram_v_by_slot(q, 0);
-            kv.h_k_host_kv = impl_->state_mgr_.host_kv_k_by_slot(q, 0);
-            kv.h_v_host_kv = impl_->state_mgr_.host_kv_v_by_slot(q, 0);
-            kv.vram_ring_capacity = win;
-            kv.h_spill_bounce_pinned =
-                static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
-            kv.spill_bounce_bytes = impl_->shared_dma_ring_.capacity();
-            if (qsa_mirror_host_kv_range_gpu(kv, from_pos, seq_len - from_pos,
-                                              stream, dma.events, &impl_->cpu_pool_) != hipSuccess) {
-                (void)hipStreamSynchronize(stream);
-                return false;
-            }
-        }
-        impl_->host_kv_synced_len_ = seq_len;
+    if (!impl_->mirror_host_kv_up_to(seq_len, /*include_mtp=*/true)) {
+        return false;
     }
     for (uint32_t q = 0; q < num_qsa; ++q) {
         const auto& ekv = impl_->qsa_kv_views_[q];

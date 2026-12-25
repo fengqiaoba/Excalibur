@@ -223,13 +223,18 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE int32_t sdot8_i8_u2(const uint2& w, const uint2& 
 XCAL_DEVICE XCAL_ALWAYS_INLINE void wave32_quantize_q8_lane(float val,
                                                             int8_t& out_q,
                                                             float& out_d_f16_f32) noexcept {
-    const float amax = wave32_max_f32(fabsf(val));
+    const float clean_val = isfinite(val) ? val : 0.0f;
+    const float amax = wave32_max_f32(fabsf(clean_val));
     const float d = amax / 127.0f;
-    out_d_f16_f32 = dev_f16_bits_to_f32(dev_f32_to_f16_bits(d));
-    const float id = (amax != 0.0f) ? (127.0f / amax) : 0.0f;
-    int32_t qi = static_cast<int32_t>(rintf(val * id));
-    qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
-    out_q = static_cast<int8_t>(qi);
+    uint16_t d_bits = dev_f32_to_f16_bits(d);
+    if ((d_bits & 0x7C00U) == 0x7C00U) {
+        d_bits = 0x7BFFU;  // Clamp non-finite FP16 scale to max finite (65504.0f)
+    }
+    out_d_f16_f32 = dev_f16_bits_to_f32(d_bits);
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    const float scaled = clean_val * id;
+    const float clamped = fminf(fmaxf(isfinite(scaled) ? scaled : 0.0f, -127.0f), 127.0f);
+    out_q = static_cast<int8_t>(static_cast<int32_t>(rintf(clamped)));
 }
 
 // Quantizes 1 QSA KV head (256 dims = 8 groups of 32 held across 32 Wave32 lanes as d = lane + k*32)
@@ -242,13 +247,17 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE void wave32_store_kv_head_q8(
     uint16_t my_d_bits = 0U;
     #pragma unroll
     for (uint32_t k = 0U; k < 8U; ++k) {
-        const float amax = wave32_max_f32(fabsf(v[k]));
-        const uint16_t d_bits = dev_f32_to_f16_bits(amax * (1.0f / 127.0f));
+        const float clean_v = isfinite(v[k]) ? v[k] : 0.0f;
+        const float amax = wave32_max_f32(fabsf(clean_v));
+        uint16_t d_bits = dev_f32_to_f16_bits(amax * (1.0f / 127.0f));
+        if ((d_bits & 0x7C00U) == 0x7C00U) {
+            d_bits = 0x7BFFU;  // Clamp non-finite FP16 scale to max finite (65504.0f)
+        }
         const float d_f32 = dev_f16_bits_to_f32(d_bits);
         const float id = (d_f32 > 0.0f) ? (1.0f / d_f32) : 0.0f;
-        int32_t qi = static_cast<int32_t>(rintf(v[k] * id));
-        qi = (qi < -127) ? -127 : ((qi > 127) ? 127 : qi);
-        qs[k * 32U + lane] = static_cast<int8_t>(qi);
+        const float scaled = clean_v * id;
+        const float clamped = fminf(fmaxf(isfinite(scaled) ? scaled : 0.0f, -127.0f), 127.0f);
+        qs[k * 32U + lane] = static_cast<int8_t>(static_cast<int32_t>(rintf(clamped)));
         if (lane == k) {
             my_d_bits = d_bits;
         }

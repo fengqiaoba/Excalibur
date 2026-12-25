@@ -102,6 +102,11 @@ bool ExpertCache::init(const ExpertCacheConfig& cfg, std::string* err_out) {
         release();
         return set_err(err_out, "Failed to create ev_sdma");
     }
+    if (hipEventCreateWithFlags(&ev_publish_, hipEventDisableTiming) != hipSuccess) {
+        release();
+        return set_err(err_out, "Failed to create ev_publish");
+    }
+    compute_acquire_pending_ = false;
 
     slot_owners_.resize(total_slots_);
     if (!clear_mappings()) {
@@ -137,6 +142,7 @@ void ExpertCache::lfu_worker_loop() noexcept {
             }
         }
         bool ok = true;
+        bool any_enqueued = false;
         for (const auto& op : pending_batch_ops_) {
             if (op.src_host == nullptr || op.dst_slot < 0) continue;
             if (hipMemcpyAsync(slot_raw_device_ptr(op.dst_slot), op.src_host,
@@ -145,9 +151,15 @@ void ExpertCache::lfu_worker_loop() noexcept {
                 ok = false;
                 break;
             }
+            any_enqueued = true;
         }
-        if (ok && hipStreamSynchronize(stream_sdma_) != hipSuccess) {
-            ok = false;
+        if (ok) {
+            if (hipStreamSynchronize(stream_sdma_) != hipSuccess) {
+                ok = false;
+            }
+        } else if (any_enqueued) {
+            // Drain already-enqueued async DMA transfers before spare slots can be recycled.
+            (void)hipStreamSynchronize(stream_sdma_);
         }
         {
             std::lock_guard<std::mutex> lk(lfu_mu_);
@@ -174,6 +186,11 @@ void ExpertCache::release() noexcept {
         (void)hipEventDestroy(ev_sdma_);
         ev_sdma_ = nullptr;
     }
+    if (ev_publish_ != nullptr) {
+        (void)hipEventDestroy(ev_publish_);
+        ev_publish_ = nullptr;
+    }
+    compute_acquire_pending_ = false;
     if (stream_sdma_ != nullptr) {
         (void)hipStreamDestroy(stream_sdma_);
         stream_sdma_ = nullptr;
@@ -270,8 +287,10 @@ void ExpertCache::mirror_layer_map_to_gpu(uint32_t layer) noexcept {
 #endif
     } else {
         int16_t* d_dst = d_expert_to_slot_ + static_cast<std::size_t>(layer) * kNumExperts;
-        (void)hipMemcpy(d_dst, src, kLayerMapBytes, hipMemcpyHostToDevice);
+        (void)hipMemcpyAsync(d_dst, src, kLayerMapBytes, hipMemcpyHostToDevice, stream_sdma_);
+        (void)hipStreamSynchronize(stream_sdma_);
     }
+    mark_gpu_published();
 }
 
 void ExpertCache::mirror_all_maps_to_gpu() noexcept {
@@ -280,8 +299,22 @@ void ExpertCache::mirror_all_maps_to_gpu() noexcept {
     }
     if (h_rebar_expert_to_slot_ != nullptr) {
         for (uint32_t l = 0; l < kNumBackboneLayers; ++l) {
-            mirror_layer_map_to_gpu(l);
+            constexpr std::size_t kLayerMapBytes = kNumExperts * sizeof(int16_t);
+            const auto* src = reinterpret_cast<const uint8_t*>(h_expert_to_slot_[l].data());
+            auto* dst = reinterpret_cast<uint8_t*>(h_rebar_expert_to_slot_ +
+                                                   static_cast<std::size_t>(l) * kNumExperts);
+#if defined(__x86_64__) || defined(_M_X64)
+            for (std::size_t off = 0; off < kLayerMapBytes; off += 64) {
+                _movdir64b(dst + off, src + off);
+            }
+#else
+            std::memcpy(dst, src, kLayerMapBytes);
+#endif
         }
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_sfence();
+#endif
+        mark_gpu_published();
         return;
     }
     constexpr std::size_t kAllMapsBytes =
@@ -289,6 +322,26 @@ void ExpertCache::mirror_all_maps_to_gpu() noexcept {
     (void)hipMemcpyAsync(d_expert_to_slot_, h_expert_to_slot_[0].data(), kAllMapsBytes,
                          hipMemcpyHostToDevice, stream_sdma_);
     (void)hipStreamSynchronize(stream_sdma_);
+    mark_gpu_published();
+}
+
+void ExpertCache::mark_gpu_published() noexcept {
+    if (stream_sdma_ != nullptr && ev_publish_ != nullptr) {
+        if (hipEventRecord(ev_publish_, stream_sdma_) == hipSuccess) {
+            compute_acquire_pending_ = true;
+        }
+    }
+}
+
+hipError_t ExpertCache::acquire_coherence_on_stream(hipStream_t compute_stream) noexcept {
+    if (!compute_acquire_pending_ || ev_publish_ == nullptr) {
+        return hipSuccess;
+    }
+    const hipError_t err = hipStreamWaitEvent(compute_stream, ev_publish_, 0);
+    if (err == hipSuccess) {
+        compute_acquire_pending_ = false;
+    }
+    return err;
 }
 
 bool ExpertCache::warmup_uniform(const PackLoader* pack,
@@ -628,6 +681,9 @@ bool ExpertCache::poll_async_replacement() noexcept {
             bst = batch_state_.load(std::memory_order_acquire);
         }
         if (bst == 3) {
+            if (stream_sdma_ != nullptr) {
+                (void)hipStreamSynchronize(stream_sdma_);
+            }
             for (const auto& op : pending_batch_ops_) {
                 if (op.dst_slot >= 0) spare_pool_.push_back(op.dst_slot);
             }
@@ -675,6 +731,9 @@ bool ExpertCache::poll_async_replacement() noexcept {
         return false;  // Non-blocking: keep old expert_to_slot mapping untouched!
     }
     if (st != hipSuccess) {
+        if (stream_sdma_ != nullptr) {
+            (void)hipStreamSynchronize(stream_sdma_);
+        }
         if (pending_.victim_slot >= 0) {
             spare_pool_.push_back(pending_.staging_slot);
         } else {
@@ -1104,15 +1163,6 @@ void ExpertCache::reset_session_counts() noexcept {
     prev_step_hits_ = stats_.vram_hits;
     ema_recent_queries_ = 0ULL;
     ema_recent_hits_ = 0ULL;
-}
-
-void ExpertCache::add_session_counts(const uint32_t* counts_40x256) noexcept {
-    if (counts_40x256 == nullptr) return;
-    for (uint32_t l = 0; l < kNumBackboneLayers; ++l) {
-        for (uint32_t e = 0; e < kNumExperts; ++e) {
-            session_counts_[l][e] += counts_40x256[l * kNumExperts + e];
-        }
-    }
 }
 
 void ExpertCache::export_session_counts(std::vector<uint32_t>* out) const {

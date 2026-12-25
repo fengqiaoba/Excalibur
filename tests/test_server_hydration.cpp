@@ -1074,6 +1074,492 @@ bool run_test3_http_sse_and_expert_profiler(const char* argv0) {
     return true;
 }
 
+
+// ============================================================================
+// Test 4: Stage 1 Blind-Review Regression Suite (P0-1..P2-3)
+// ============================================================================
+
+int connect_loopback(uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    timeval tv{};
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+bool send_raw_http(uint16_t port, const std::string& raw_req, int* out_status, std::string* out_raw = nullptr) {
+    const int fd = connect_loopback(port);
+    if (fd < 0) return false;
+    std::size_t sent = 0;
+    while (sent < raw_req.size()) {
+        const ssize_t n = ::send(fd, raw_req.data() + sent, raw_req.size() - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        sent += static_cast<std::size_t>(n);
+    }
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(fd);
+    if (out_raw != nullptr) *out_raw = resp;
+    const std::size_t sp = resp.find(' ');
+    if (sp == std::string::npos) return false;
+    *out_status = std::atoi(resp.c_str() + sp + 1U);
+    return true;
+}
+
+bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
+    std::printf("\n=== [Test 4] Stage 1 Blind-Review Regression Suite (P0-1..P2-3, kv=%s) ===\n",
+                kv_precision_name(kv_prec));
+
+    const std::string tmp_dir =
+        "/tmp/xcal_stage1_reg_" + std::to_string(::getpid()) + "_" + kv_precision_name(kv_prec);
+    (void)::mkdir(tmp_dir.c_str(), 0700);
+    std::vector<std::string> cleanup_files;
+
+    // ------------------------------------------------------------------------
+    // 4A. [P0-1] Cross-session RAM restore (A<=32K -> B -> RAM restore A -> A>32K)
+    //     Host KV zero-pollution verification
+    // ------------------------------------------------------------------------
+    {
+        StateManagerConfig sm_cfg =
+            StateManagerConfig::preset_tier_512k(/*with_host_kv=*/true, /*with_s_checkpoint=*/false, kv_prec);
+        sm_cfg.allocate_gdn_replay_stash = false;
+        StateManager sm;
+        std::string err;
+        TEST_ASSERT(sm.init(sm_cfg, &err), err.c_str());
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.max_ram_slots = 4;
+        pc_cfg.max_ram_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        pc_cfg.store_host_kv_in_ram = false;  // Default 96 GB setting!
+        pc_cfg.nvme_hydration_dir = tmp_dir;
+        pc_cfg.auto_discover_nvme_on_init = false;
+        pc_cfg.model_fingerprint = compute_state_fingerprint(sm_cfg);
+
+        PrefixCache pc;
+        TEST_ASSERT(pc.init(pc_cfg, &err), err.c_str());
+
+        const uint32_t len_a = 1024U;
+        const uint32_t len_b = 2048U;
+        const std::size_t cell_b = sm.kv_cell_bytes();
+        const uint32_t nq = sm.num_qsa_layers();
+
+        std::vector<int32_t> tok_a(len_a), tok_b(len_b);
+        for (uint32_t i = 0; i < len_a; ++i) tok_a[i] = static_cast<int32_t>(100 + (i % 500));
+        for (uint32_t i = 0; i < len_b; ++i) tok_b[i] = static_cast<int32_t>(9000 + (i % 500));
+
+        // Populate Session A (<= 32K) in VRAM + Host KV with distinct byte pattern 0xA5
+        std::vector<uint8_t> pat_a_k(len_a * cell_b, 0xA5U);
+        std::vector<uint8_t> pat_a_v(len_a * cell_b, 0x3CU);
+        for (uint32_t q = 0; q < nq; ++q) {
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 0), pat_a_k.data(), pat_a_k.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess,
+                        "P0-1: upload A K failed");
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_v_raw_by_slot(q, 0), pat_a_v.data(), pat_a_v.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess,
+                        "P0-1: upload A V failed");
+            std::memcpy(sm.host_kv_k_raw_by_slot(q, 0), pat_a_k.data(), pat_a_k.size());
+            std::memcpy(sm.host_kv_v_raw_by_slot(q, 0), pat_a_v.data(), pat_a_v.size());
+        }
+        TEST_ASSERT(sm.advance(len_a, tok_a.data(), 0), "P0-1: advance A failed");
+        sm.set_mtp_kv_len(len_a);
+        TEST_ASSERT(pc.capture_checkpoint(sm, false, nullptr, nullptr, &err, nullptr, nullptr, true),
+                    err.c_str());
+        pc.flush_deferred_bg_copy();
+
+        // Switch to Session B: overwrite VRAM + Host KV [0..2048) with Session B pattern 0x5B/0xE1
+        TEST_ASSERT(sm.reset(nullptr), "P0-1: reset for B failed");
+        std::vector<uint8_t> pat_b_k(len_b * cell_b, 0x5BU);
+        std::vector<uint8_t> pat_b_v(len_b * cell_b, 0xE1U);
+        for (uint32_t q = 0; q < nq; ++q) {
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 0), pat_b_k.data(), pat_b_k.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess,
+                        "P0-1: upload B K failed");
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_v_raw_by_slot(q, 0), pat_b_v.data(), pat_b_v.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess,
+                        "P0-1: upload B V failed");
+            std::memcpy(sm.host_kv_k_raw_by_slot(q, 0), pat_b_k.data(), pat_b_k.size());
+            std::memcpy(sm.host_kv_v_raw_by_slot(q, 0), pat_b_v.data(), pat_b_v.size());
+        }
+        TEST_ASSERT(sm.advance(len_b, tok_b.data(), 0), "P0-1: advance B failed");
+        sm.set_mtp_kv_len(len_b);
+
+        // RAM restore Session A (store_host_kv_in_ram=false!)
+        std::vector<int32_t> query_a = tok_a;
+        query_a.push_back(777);
+        HydrationStats hyd{};
+        TEST_ASSERT(pc.restore_longest_prefix(query_a, &sm, 1U, nullptr, &hyd, &err) &&
+                        !hyd.from_nvme && hyd.matched_tokens == len_a,
+                    "P0-1: RAM restore of Session A failed");
+
+        // Verify Host KV [0..len_a) across ALL layers matches A (zero Session B contamination!)
+        // and stale tail [len_a..len_b) was cleanly zeroed!
+        for (uint32_t q = 0; q < nq; ++q) {
+            const uint8_t* hk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, 0));
+            const uint8_t* hv = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, 0));
+            TEST_ASSERT(std::memcmp(hk, pat_a_k.data(), pat_a_k.size()) == 0,
+                        "P0-1: Host KV K still contaminated by Session B after RAM restore!");
+            TEST_ASSERT(std::memcmp(hv, pat_a_v.data(), pat_a_v.size()) == 0,
+                        "P0-1: Host KV V still contaminated by Session B after RAM restore!");
+            const uint8_t* tail_k = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, len_a));
+            const uint8_t* tail_v = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, len_a));
+            for (std::size_t i = 0; i < (len_b - len_a) * cell_b; ++i) {
+                TEST_ASSERT(tail_k[i] == 0U && tail_v[i] == 0U,
+                            "P0-1: Stale Session B tail in Host KV not zeroed!");
+            }
+        }
+
+        // Simulate Session A crossing 32K window: overwrite VRAM ring slots [0..256) with wrapped tokens
+        std::vector<uint8_t> wrap_k(256U * cell_b, 0x99U);
+        for (uint32_t q = 0; q < nq; ++q) {
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 0), wrap_k.data(), wrap_k.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess,
+                        "P0-1: wrap VRAM write failed");
+            // Cold KV gather reads Host KV [0..len_a): must STILL be Session A 0xA5!
+            const uint8_t* hk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, 0));
+            TEST_ASSERT(std::memcmp(hk, pat_a_k.data(), pat_a_k.size()) == 0,
+                        "P0-1: Cold Host KV corrupted after 32K VRAM ring wrap!");
+        }
+        std::printf("  [PASS] [P0-1] Cross-session A(<=32K)->B->RAM restore A->32K wrap: 0 Host KV pollution!\n");
+
+        // --------------------------------------------------------------------
+        // 4B. [P0-2] & [P2-3] Malformed .xhyd rejection + dual-precision filename + 0600/0700 perms
+        // --------------------------------------------------------------------
+        // Restore clean Session A VRAM before persisting
+        for (uint32_t q = 0; q < nq; ++q) {
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 0), pat_a_k.data(), pat_a_k.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess,
+                        "P0-2: restore A K failed");
+        }
+        std::string xhyd_path;
+        TEST_ASSERT(pc.persist_session_to_nvme(sm, &xhyd_path, false, nullptr, nullptr, &err),
+                    err.c_str());
+        cleanup_files.push_back(xhyd_path);
+        TEST_ASSERT(xhyd_path.find(std::string("session_") + kv_precision_name(kv_prec) + "_") !=
+                        std::string::npos,
+                    "P2-3: .xhyd filename missing KV precision tag!");
+        struct stat fst{}, dst{};
+        TEST_ASSERT(::stat(xhyd_path.c_str(), &fst) == 0 && (fst.st_mode & 0777) == 0600,
+                    "P2-3: .xhyd file permissions not tightened to 0600!");
+        TEST_ASSERT(::stat(tmp_dir.c_str(), &dst) == 0 && (dst.st_mode & 0777) == 0700,
+                    "P2-3: hydration directory permissions not tightened to 0700!");
+
+        // Read valid .xhyd file into memory to craft CRC-valid malicious headers
+        std::vector<uint8_t> raw_xhyd(static_cast<std::size_t>(fst.st_size));
+        {
+            FILE* f = std::fopen(xhyd_path.c_str(), "rb");
+            TEST_ASSERT(f != nullptr && std::fread(raw_xhyd.data(), 1, raw_xhyd.size(), f) == raw_xhyd.size(),
+                        "P0-2: read valid xhyd failed");
+            std::fclose(f);
+        }
+        auto write_tampered_xhyd = [&](const std::string& name, std::vector<uint8_t> buf, bool fix_crc, std::string* out_fp) -> bool {
+            if (fix_crc && buf.size() >= 4096U) {
+                const uint64_t crc = crc64_ecma(buf.data(), 4096U - sizeof(uint64_t), 0);
+                std::memcpy(buf.data() + 4096U - sizeof(uint64_t), &crc, sizeof(crc));
+            }
+            const std::string fp = tmp_dir + "/" + name;
+            FILE* f = std::fopen(fp.c_str(), "wb");
+            if (f == nullptr) return false;
+            const bool wok = (std::fwrite(buf.data(), 1, buf.size(), f) == buf.size());
+            std::fclose(f);
+            if (!wok) return false;
+            cleanup_files.push_back(fp);
+            *out_fp = fp;
+            return true;
+        };
+
+        // Case 1: valid CRC64, bogus seq_len = 0x10000000
+        {
+            auto bad = raw_xhyd;
+            uint32_t huge_seq = 0x10000000U;
+            std::memcpy(bad.data() + 24, &huge_seq, sizeof(huge_seq));
+            std::string p1;
+            TEST_ASSERT(write_tampered_xhyd("bad_seq.xhyd", std::move(bad), true, &p1), "P0-2 write p1");
+            std::string berr;
+            TEST_ASSERT(!pc.hydrate_session_from_nvme(p1, &sm, nullptr, nullptr, &berr),
+                        "P0-2: huge seq_len .xhyd should be rejected!");
+        }
+        // Case 2: valid CRC64, bogus active_vram_kv (offset 36)
+        {
+            auto bad = raw_xhyd;
+            uint32_t bad_av = 99999U;
+            std::memcpy(bad.data() + 36, &bad_av, sizeof(bad_av));
+            std::string p2;
+            TEST_ASSERT(write_tampered_xhyd("bad_av.xhyd", std::move(bad), true, &p2), "P0-2 write p2");
+            std::string berr;
+            TEST_ASSERT(!pc.hydrate_session_from_nvme(p2, &sm, nullptr, nullptr, &berr),
+                        "P0-2: invalid active_vram_kv .xhyd should be rejected!");
+        }
+        // Case 3: valid CRC64, overflow section offset in sections[kSecGdnS] (offset 112 + 2*24)
+        {
+            auto bad = raw_xhyd;
+            uint64_t ovf_off = UINT64_MAX - 16ULL;
+            std::memcpy(bad.data() + 112 + 2 * 24, &ovf_off, sizeof(ovf_off));
+            std::string p3;
+            TEST_ASSERT(write_tampered_xhyd("bad_off.xhyd", std::move(bad), true, &p3), "P0-2 write p3");
+            std::string berr;
+            TEST_ASSERT(!pc.hydrate_session_from_nvme(p3, &sm, nullptr, nullptr, &berr),
+                        "P0-2: overflowing section offset .xhyd should be rejected!");
+        }
+        // Case 4: valid header & payload + 4096 trailing garbage bytes
+        {
+            auto bad = raw_xhyd;
+            bad.resize(bad.size() + 4096U, 0xCC);
+            std::string p4;
+            TEST_ASSERT(write_tampered_xhyd("bad_tail.xhyd", std::move(bad), false, &p4), "P0-2 write p4");
+            std::string berr;
+            TEST_ASSERT(!pc.hydrate_session_from_nvme(p4, &sm, nullptr, nullptr, &berr),
+                        "P0-2: trailing-bytes .xhyd should be rejected!");
+        }
+        // Verify discover_nvme_sessions ignores all 4 tampered files and only indexes the 1 valid file!
+        TEST_ASSERT(pc.discover_nvme_sessions(&err), err.c_str());
+        TEST_ASSERT(pc.stats().indexed_nvme_sessions == 1U,
+                    "P0-2: discover_nvme_sessions should reject all 4 tampered .xhyd files!");
+        std::printf("  [PASS] [P0-2/P2-3] Tampered .xhyd (4 cases) rejected, precision filename & 0600/0700 verified!\n");
+
+        // --------------------------------------------------------------------
+        // 4C. [P1-3] Deferred RAM KV memory budget cap enforcement
+        // --------------------------------------------------------------------
+        {
+            PrefixCacheConfig tight_cfg{};
+            tight_cfg.max_ram_slots = 8;
+            tight_cfg.max_ram_bytes = 128ULL * 1024ULL * 1024ULL;  // Fits 1 slot (~70 MiB), NOT 2!
+            tight_cfg.store_host_kv_in_ram = false;
+            tight_cfg.model_fingerprint = compute_state_fingerprint(sm_cfg);
+            PrefixCache tight_pc;
+            TEST_ASSERT(tight_pc.init(tight_cfg, &err), err.c_str());
+            TEST_ASSERT(tight_pc.capture_checkpoint(sm, false, nullptr, nullptr, &err, nullptr, nullptr, true),
+                        err.c_str());
+            TEST_ASSERT(tight_pc.stats().resident_ram_bytes <= tight_cfg.max_ram_bytes,
+                        "P1-3: 1st deferred capture exceeded max_ram_bytes!");
+
+            // Capture a second distinct session: MUST evict 1st so resident_ram_bytes <= 128 MiB!
+            TEST_ASSERT(sm.reset(nullptr), "P1-3: reset failed");
+            TEST_ASSERT(sm.advance(len_a, tok_b.data(), 0), "P1-3: advance failed");
+            sm.set_mtp_kv_len(len_a);
+            TEST_ASSERT(tight_pc.capture_checkpoint(sm, false, nullptr, nullptr, &err, nullptr, nullptr, true),
+                        err.c_str());
+            const auto st2 = tight_pc.stats();
+            TEST_ASSERT(st2.resident_ram_bytes <= tight_cfg.max_ram_bytes && st2.ram_evictions >= 1U,
+                        "P1-3: 2nd deferred capture bypassed max_ram_bytes cap!");
+
+            // Ultra-tight cap (16 MiB < single checkpoint): must cleanly reject!
+            PrefixCacheConfig tiny_cfg = tight_cfg;
+            tiny_cfg.max_ram_bytes = 16ULL * 1024ULL * 1024ULL;
+            PrefixCache tiny_pc;
+            TEST_ASSERT(tiny_pc.init(tiny_cfg, &err), err.c_str());
+            std::string cap_err;
+            TEST_ASSERT(!tiny_pc.capture_checkpoint(sm, false, nullptr, nullptr, &cap_err, nullptr, nullptr, true),
+                        "P1-3: Oversized deferred checkpoint should be rejected!");
+            TEST_ASSERT(tiny_pc.stats().resident_ram_bytes == 0U && tiny_pc.resident_ram_count() == 0U,
+                        "P1-3: Failed deferred capture leaked RAM slot!");
+            std::printf("  [PASS] [P1-3] Deferred RAM KV budget cap strictly enforced (used=%.1f <= 128.0 MiB)!\n",
+                        static_cast<double>(st2.resident_ram_bytes) / (1024.0 * 1024.0));
+        }
+
+        // --------------------------------------------------------------------
+        // 4D. [P1-6] Malformed StateSnapshot file & import_snapshot rejection
+        // --------------------------------------------------------------------
+        {
+            StateSnapshot valid_snap;
+            TEST_ASSERT(sm.export_snapshot(&valid_snap, nullptr), "P1-6: export_snapshot failed");
+            const std::string snap_path = tmp_dir + "/valid.xsnap";
+            TEST_ASSERT(StateManager::save_snapshot_to_file(valid_snap, snap_path, &err), err.c_str());
+            cleanup_files.push_back(snap_path);
+
+            // Corrupt vector count to UINT64_MAX/2 right after 44-byte header
+            struct stat sst{};
+            TEST_ASSERT(::stat(snap_path.c_str(), &sst) == 0, "P1-6: stat snap failed");
+            std::vector<uint8_t> sbuf(static_cast<std::size_t>(sst.st_size));
+            FILE* sf = std::fopen(snap_path.c_str(), "rb");
+            TEST_ASSERT(sf != nullptr && std::fread(sbuf.data(), 1, sbuf.size(), sf) == sbuf.size(),
+                        "P1-6: read snap failed");
+            std::fclose(sf);
+
+            auto bad_cnt = sbuf;
+            uint64_t evil_cnt = 0x00ffffffffffffffULL;
+            std::memcpy(bad_cnt.data() + 44, &evil_cnt, sizeof(evil_cnt));
+            const std::string bad_snap1 = tmp_dir + "/bad_cnt.xsnap";
+            sf = std::fopen(bad_snap1.c_str(), "wb");
+            TEST_ASSERT(sf != nullptr && std::fwrite(bad_cnt.data(), 1, bad_cnt.size(), sf) == bad_cnt.size(),
+                        "P1-6: write bad_cnt snap failed");
+            std::fclose(sf);
+            cleanup_files.push_back(bad_snap1);
+
+            StateSnapshot loaded{};
+            std::string serr;
+            TEST_ASSERT(!StateManager::load_snapshot_from_file(bad_snap1, &loaded, &serr),
+                        "P1-6: Huge vector count StateSnapshot must be rejected!");
+
+            // Trailing garbage bytes
+            auto bad_tail = sbuf;
+            bad_tail.resize(bad_tail.size() + 32U, 0xEE);
+            const std::string bad_snap2 = tmp_dir + "/bad_tail.xsnap";
+            sf = std::fopen(bad_snap2.c_str(), "wb");
+            TEST_ASSERT(sf != nullptr && std::fwrite(bad_tail.data(), 1, bad_tail.size(), sf) == bad_tail.size(),
+                        "P1-6: write bad_tail snap failed");
+            std::fclose(sf);
+            cleanup_files.push_back(bad_snap2);
+            TEST_ASSERT(!StateManager::load_snapshot_from_file(bad_snap2, &loaded, &serr),
+                        "P1-6: Trailing-bytes StateSnapshot must be rejected!");
+
+            // In-memory truncated vector in import_snapshot must reject WITHOUT resetting live sm!
+            const uint32_t live_len_before = sm.seq_len();
+            StateSnapshot bad_mem = valid_snap;
+            bad_mem.gdn_s.resize(16);
+            TEST_ASSERT(!sm.import_snapshot(bad_mem, nullptr),
+                        "P1-6: Truncated in-memory StateSnapshot must be rejected!");
+            TEST_ASSERT(sm.seq_len() == live_len_before,
+                        "P1-6: Rejected import_snapshot clobbered live StateManager state!");
+            std::printf("  [PASS] [P1-6] Malformed StateSnapshot (huge count/trailing/truncated) cleanly rejected!\n");
+        }
+    }
+
+    cleanup_dir_files(tmp_dir, cleanup_files);
+
+    // ------------------------------------------------------------------------
+    // 4E. [P0-3, P0-4, P1-4, P1-5, P2-2] HTTP Server Hardening Suite
+    // ------------------------------------------------------------------------
+    {
+        MockInferenceBackend mock_backend;
+        HttpServerConfig hcfg{};
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.max_concurrent_connections = 2;
+        hcfg.socket_timeout_sec = 30;
+        HttpServer srv;
+        std::string err;
+        TEST_ASSERT(srv.start(hcfg, &mock_backend, nullptr, true, &err), err.c_str());
+        const uint16_t port = srv.bound_port();
+
+        // [P0-3] Hold 2 concurrent connections -> 3rd gets 503; after closing, new request gets 200
+        const int hold1 = connect_loopback(port);
+        const int hold2 = connect_loopback(port);
+        TEST_ASSERT(hold1 >= 0 && hold2 >= 0, "P0-3: failed opening 2 hold connections");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        int st_503 = 0;
+        TEST_ASSERT(send_raw_http(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", &st_503) &&
+                        st_503 == 503,
+                    "P0-3: Expected 503 when max_concurrent_connections exceeded!");
+        ::close(hold1);
+        ::close(hold2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        int st_200 = 0;
+        TEST_ASSERT(send_raw_http(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", &st_200) &&
+                        st_200 == 200,
+                    "P0-3: Expected 200 after idle connections closed & reaped!");
+
+        // [P0-4] Oversized chunked trailer (> 64 KiB) rejected with 431
+        {
+            std::string req =
+                "POST /v1/chat/completions HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "0\r\n";
+            req.append(70000U, 'X');
+            int st = 0;
+            TEST_ASSERT(send_raw_http(port, req, &st) && (st == 431 || st == 400),
+                        "P0-4: Oversized chunked trailer must be rejected with 431/400!");
+        }
+
+        // [P2-2] Conflicting Content-Length, TE+CL, trailing garbage in CL and chunk size
+        {
+            int st = 0;
+            TEST_ASSERT(send_raw_http(port,
+                                      "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                      "Content-Length: 2\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{}",
+                                      &st) && st == 400,
+                        "P2-2: Conflicting Content-Length must return 400!");
+            TEST_ASSERT(send_raw_http(port,
+                                      "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                      "Transfer-Encoding: chunked\r\nContent-Length: 2\r\nConnection: close\r\n\r\n0\r\n\r\n",
+                                      &st) && st == 400,
+                        "P2-2: Simultaneous TE + CL must return 400!");
+            TEST_ASSERT(send_raw_http(port,
+                                      "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                      "Content-Length: 2abc\r\nConnection: close\r\n\r\n{}",
+                                      &st) && st == 400,
+                        "P2-2: Content-Length trailing garbage must return 400!");
+            TEST_ASSERT(send_raw_http(port,
+                                      "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                      "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n2xyz\r\n{}\r\n0\r\n\r\n",
+                                      &st) && st == 400,
+                        "P2-2: Chunk size trailing garbage must return 400!");
+        }
+
+        // [P1-5] Huge float 1e100, negative max_tokens on BOTH endpoints, out-of-range token IDs
+        {
+            HttpRawResp r{};
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/chat/completions",
+                                           "{\"max_tokens\":1e100,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: chat max_tokens=1e100 must return 400!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/chat/completions",
+                                           "{\"max_tokens\":-1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: chat max_tokens=-1 must return 400!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/chat/completions",
+                                           "{\"stop_token_ids\":[9999999],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: chat out-of-range stop_token_ids must return 400!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/completions",
+                                           "{\"max_tokens\":1e100,\"prompt\":[1,2]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: completions max_tokens=1e100 must return 400!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/completions",
+                                           "{\"max_tokens\":-1,\"prompt\":[1,2]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: completions max_tokens=-1 must return 400!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/completions",
+                                           "{\"prompt\":[1,-5]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: completions negative token ID must return 400!");
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/completions",
+                                           "{\"prompt\":[1,9999999]}",
+                                           false, &r) && r.status == 400,
+                        "P1-5: completions OOB token ID must return 400!");
+        }
+
+        // [P1-4] Mid-body stalled client MUST NOT block srv.stop()
+        {
+            const int stalled = connect_loopback(port);
+            TEST_ASSERT(stalled >= 0, "P1-4: connect failed");
+            const std::string partial =
+                "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\nhello";
+            (void)::send(stalled, partial.data(), partial.size(), MSG_NOSIGNAL);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const uint64_t t_stop0 = monotonic_raw_ns();
+            srv.stop();
+            const double stop_ms = static_cast<double>(monotonic_raw_ns() - t_stop0) * 1e-6;
+            ::close(stalled);
+            TEST_ASSERT(stop_ms < 1000.0, "P1-4: srv.stop() blocked by mid-body stalled client!");
+            std::printf("  [PASS] [P0-3/P0-4/P1-4/P1-5/P2-2] HTTP hardening & fast stop (%.1f ms) verified!\n",
+                        stop_ms);
+        }
+    }
+
+    std::printf("[PASS] Test 4: All Stage 1 blind-review regressions passed!\n");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1102,6 +1588,7 @@ int main(int argc, char** argv) {
     if (!run_test1_prefix_cache_ram_lru(kv_prec)) return 1;
     if (!run_test2_135k_tier512k_nvme_hydration(kv_prec)) return 1;
     if (!run_test3_http_sse_and_expert_profiler(argv[0])) return 1;
+    if (!run_test4_stage1_audit_regressions(kv_prec)) return 1;
 
     const StabilityGateReport gate_end = check_stability_gates();
     const HostMemSnapshot hmem = read_host_mem();

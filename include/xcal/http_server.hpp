@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -305,14 +306,22 @@ public:
     }
 
 private:
+    struct ConnWorker {
+        int fd = -1;
+        std::atomic<bool> finished{false};
+        std::thread th;
+    };
+
     void accept_loop();
+    void reap_finished_workers() noexcept;
+    void handle_connection_entry(ConnWorker* worker);
     void handle_connection(int client_fd);
 
     HttpServerConfig cfg_{};
     InferenceBackend* backend_ = nullptr;
     const Tokenizer* tokenizer_ = nullptr;
 
-    int listen_fd_ = -1;
+    std::atomic<int> listen_fd_{-1};
     uint16_t bound_port_ = 0;
     std::atomic<bool> running_{false};
     std::atomic<bool> ready_{false};
@@ -323,7 +332,7 @@ private:
     std::mutex infer_mu_;
     std::thread accept_thread_;
     std::mutex conn_threads_mu_;
-    std::vector<std::thread> conn_threads_;
+    std::vector<std::unique_ptr<ConnWorker>> conn_workers_;
 };
 
 }  // namespace xcal

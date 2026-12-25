@@ -1105,7 +1105,8 @@ bool PrefillBf16Context::run_qwen4_bakeoff(VramArena& arena,
 
 namespace {
 
-template <bool EmitQ8, bool RoundScaleFp16 = true, bool WriteXnF32 = true, bool FusedCombine = false>
+template <bool EmitQ8, bool RoundScaleFp16 = true, bool WriteXnF32 = true,
+          bool FusedCombine = false, bool InPlaceCombine = false>
 __global__ __launch_bounds__(256, 4) void k_hc_prefill_norm_f32(
     const float* __restrict__ res_hc,
     const float* __restrict__ w_norm,
@@ -1127,8 +1128,9 @@ __global__ __launch_bounds__(256, 4) void k_hc_prefill_norm_f32(
 
     const std::size_t base = static_cast<std::size_t>(t) * kHcTotalWidth + c * kHiddenDim;
     const uint32_t e0 = tid * 8U;
-    float4 x0 = *reinterpret_cast<const float4*>(res_hc + base + e0);
-    float4 x1 = *reinterpret_cast<const float4*>(res_hc + base + e0 + 4U);
+    const float* res_src = InPlaceCombine ? res_hc_inout : res_hc;
+    float4 x0 = *reinterpret_cast<const float4*>(res_src + base + e0);
+    float4 x1 = *reinterpret_cast<const float4*>(res_src + base + e0 + 4U);
     (void)combine_block_out; (void)combine_inject; (void)res_hc_inout;
     if constexpr (FusedCombine) {
         const float w_inj = 2.0f * hip_detail::dev_sigmoid(
@@ -1434,12 +1436,23 @@ hipError_t hc_mix_prefill_gpu(PrefillBf16Context& bf16_ctx,
     if (!weights.down_is_bf16) {
         if (skip_xn_write) {
             if (do_fused_combine) {
-                if (q8_scale_mode == Q8ScaleMode::kRoundScaleFp16) {
-                    k_hc_prefill_norm_f32<true, true, false, true><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                const bool inplace_combine = (d_res_hc == d_res_hc_inout);
+                if (inplace_combine) {
+                    if (q8_scale_mode == Q8ScaleMode::kRoundScaleFp16) {
+                        k_hc_prefill_norm_f32<true, true, false, true, true><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                            nullptr, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32,
+                            d_combine_block_out, d_combine_inject, d_res_hc_inout);
+                    } else {
+                        k_hc_prefill_norm_f32<true, false, false, true, true><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                            nullptr, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32,
+                            d_combine_block_out, d_combine_inject, d_res_hc_inout);
+                    }
+                } else if (q8_scale_mode == Q8ScaleMode::kRoundScaleFp16) {
+                    k_hc_prefill_norm_f32<true, true, false, true, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
                         d_res_hc, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32,
                         d_combine_block_out, d_combine_inject, d_res_hc_inout);
                 } else {
-                    k_hc_prefill_norm_f32<true, false, false, true><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
+                    k_hc_prefill_norm_f32<true, false, false, true, false><<<dim3(kHcStreams, n_tokens), dim3(256), 0, stream>>>(
                         d_res_hc, weights.w_norm_f32, eps, nullptr, hc_ws.d_xn_q8, hc_ws.d_xn_d, hc_ws.d_xn_f32,
                         d_combine_block_out, d_combine_inject, d_res_hc_inout);
                 }

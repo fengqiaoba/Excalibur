@@ -1102,6 +1102,9 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
 
     if (cache_n == 0U) {
         const auto tres0 = std::chrono::steady_clock::now();
+        if (prefix_cache_ != nullptr) {
+            prefix_cache_->flush_deferred_bg_copy();
+        }
         if (!engine_->reset_session()) {
             return set_err(err_out, "Engine::reset_session failed");
         }

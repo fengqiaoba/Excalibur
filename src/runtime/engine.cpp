@@ -55,7 +55,8 @@ inline constexpr uint32_t kMaxQsaBuckets = 10U;       // Bucket 0: L<=2051; 1..9
 struct alignas(64) DecodeStepCtlDev {
     uint32_t start_pos = 0;
     uint32_t n_tokens = 1;
-    uint32_t reserved_hdr[2]{0, 0};
+    int32_t rope_pos_delta = 0;  // kv_cell_pos - logical_rope_pos (0 for text-only)
+    uint32_t reserved_hdr = 0;
     PleConvCtlDev ple_ctl{};    // 16 B
     GdnReplayCtlDev gdn_ctl{};  // 32 B
 };
@@ -1794,7 +1795,7 @@ __global__ __launch_bounds__(32, 8) void k_eng_qsa_norm_imrope_kv_append_dev(
     const uint32_t t = blockIdx.y;
     const uint32_t lane = threadIdx.x;
     const uint32_t pos_t = d_ctl->start_pos + t;
-    const int32_t p_t = static_cast<int32_t>(pos_t);
+    const int32_t p_t = static_cast<int32_t>(pos_t) - d_ctl->rope_pos_delta;
 
     if (role < kAttnHeadsQ) {
         const uint32_t h = role;
@@ -3367,6 +3368,9 @@ struct Engine::Impl {
     std::array<float*, kNumGdnLayers> prefill_gdn_conv_ring6_{};
     float* prefill_ple_conv_ring16_ = nullptr;
     bool prefill_rb1_valid_ = false;
+    VisionEncoder vision_encoder_;
+    int32_t rope_pos_delta_ = 0;
+    bool session_has_vision_ = false;
     const float* last_prefill_h_nextn_dev_ = nullptr;
     uint32_t host_kv_synced_len_ = 0;
 
@@ -3536,6 +3540,9 @@ struct Engine::Impl {
             (void)hipStreamSynchronize(stream_compute_);
         }
         destroy_all_graphs();
+        vision_encoder_.release();
+        rope_pos_delta_ = 0;
+        session_has_vision_ = false;
         g_eng_rb_ctx = EngRocblasCtx{};
         if (rb_handle_ != nullptr) {
             (void)rocblas_destroy_handle(rb_handle_);
@@ -3560,6 +3567,8 @@ struct Engine::Impl {
         prefill_gdn_conv_ring6_.fill(nullptr);
         prefill_ple_conv_ring16_ = nullptr;
         prefill_rb1_valid_ = false;
+        rope_pos_delta_ = 0;
+        session_has_vision_ = false;
         prefill_views_ = PrefillEngineViews{};
         last_prefill_timing_ = PrefillTimingBreakdown{};
 
@@ -4680,6 +4689,13 @@ struct Engine::Impl {
             return false;
         }
 
+        if (!cfg.mmproj_path.empty() && cfg.vision_mode != VisionMode::kOff) {
+            if (!vision_encoder_.load_mmproj_gguf(cfg.mmproj_path, err_out)) {
+                release();
+                return false;
+            }
+        }
+
         initialized_ = true;
         if (!reset_session()) {
             release();
@@ -4717,6 +4733,8 @@ struct Engine::Impl {
             return false;
         }
         prefill_rb1_valid_ = false;
+        rope_pos_delta_ = 0;
+        session_has_vision_ = false;
         if (prefill_state_vram_.device_base() != nullptr && prefill_state_vram_.used() > 0U) {
             if (hipMemsetAsync(prefill_state_vram_.device_base(), 0,
                                prefill_state_vram_.used(), stream_compute_) != hipSuccess) {
@@ -5092,6 +5110,7 @@ struct Engine::Impl {
             DecodeStepCtlDev ctl{};
             ctl.start_pos = start_pos;
             ctl.n_tokens = n_tokens;
+            ctl.rope_pos_delta = rope_pos_delta_;
             if (use_rebar_io_) {
 #if defined(__x86_64__) || defined(_M_X64)
                 _movdir64b(h_rebar_step_ctl_, &ctl);
@@ -5305,6 +5324,7 @@ struct Engine::Impl {
         DecodeStepCtlDev ctl{};
         ctl.start_pos = start_pos;
         ctl.n_tokens = n_tokens;
+        ctl.rope_pos_delta = rope_pos_delta_;
         ctl.ple_ctl.conv_bank = ple_state_.conv_bank;
         ctl.ple_ctl.conv_read_slot = ple_state_.conv_read_slot;
         ctl.ple_ctl.update_state = 1U;
@@ -5863,6 +5883,138 @@ void Engine::end_prefill_session(bool adapt_experts) noexcept {
     impl_->prefill_session_has_counts_ = false;
 }
 
+bool Engine::vision_enabled() const noexcept {
+    return impl_->initialized_ && impl_->vision_encoder_.is_loaded();
+}
+
+const VisionEncoder* Engine::vision_encoder() const noexcept {
+    return impl_->vision_encoder_.is_loaded() ? &impl_->vision_encoder_ : nullptr;
+}
+
+int32_t Engine::rope_pos_delta() const noexcept {
+    return impl_->rope_pos_delta_;
+}
+
+bool Engine::session_has_vision() const noexcept {
+    return impl_->session_has_vision_;
+}
+
+bool Engine::encode_image_rgb(const VisionRgbImage& rgb,
+                              VisionEncodedImage* out,
+                              std::string* err_out) {
+    if (!impl_->initialized_) {
+        return set_err(err_out, "Engine not initialized");
+    }
+    if (!impl_->vision_encoder_.is_loaded()) {
+        return set_err(err_out, "Vision encoder not loaded (pass --mmproj <path>)");
+    }
+    if (impl_->in_prefill_session_) {
+        return set_err(err_out, "encode_image_rgb cannot be called inside an active prefill session");
+    }
+    if (!rgb.valid() || out == nullptr) {
+        return set_err(err_out, "encode_image_rgb: invalid rgb image or null output");
+    }
+
+    const std::size_t req_bytes =
+        impl_->vision_encoder_.required_vram_bytes_for_image(rgb.width, rgb.height);
+    if (req_bytes == 0U) {
+        return set_err(err_out, "encode_image_rgb: invalid image dimensions");
+    }
+    const uint32_t need_slots = static_cast<uint32_t>(
+        (req_bytes + kTrunkExpertStrideBytes - 1U) / kTrunkExpertStrideBytes);
+    const uint32_t total_slots = impl_->expert_cache_.total_slots();
+    if (need_slots == 0U || need_slots >= total_slots) {
+        return set_err(err_out, "encode_image_rgb: image requires more VRAM slots (" +
+                                    std::to_string(need_slots) + ") than ExpertCache capacity (" +
+                                    std::to_string(total_slots) + ")");
+    }
+
+    const hipStream_t stream = impl_->stream_compute_;
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+        return set_err(err_out, "encode_image_rgb: stream sync before borrow failed");
+    }
+
+    const uint32_t borrow_start = total_slots - need_slots;
+    (void)impl_->expert_cache_.evict_slots_at_or_above(borrow_start);
+    void* d_borrow_base =
+        impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(borrow_start));
+    const std::size_t d_borrow_bytes =
+        static_cast<std::size_t>(need_slots) * kTrunkExpertStrideBytes;
+
+    // Share Engine bounded pinned DMA ring for zero-GTT H2D/D2H weight/activation streaming
+    void* h_bounce = impl_->shared_dma_ring_.host_base();
+    const std::size_t h_bounce_bytes = impl_->shared_dma_ring_.capacity();
+
+    const bool ok = impl_->vision_encoder_.encode_rgb_on_borrowed_vram(
+        rgb, d_borrow_base, d_borrow_bytes, h_bounce, h_bounce_bytes, stream, out, err_out);
+
+    (void)hipStreamSynchronize(stream);
+    // Immediately restore all borrowed tail slots -> 0 permanent VRAM slots lost!
+    (void)impl_->expert_cache_.refill_evicted_tail_slots(
+        &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
+    (void)impl_->expert_cache_.acquire_coherence_on_stream(stream);
+
+    if (ok) {
+        out->borrowed_vram_slots = need_slots;
+    }
+    return ok;
+}
+
+bool Engine::encode_image_memory(const uint8_t* data,
+                                 std::size_t size,
+                                 VisionEncodedImage* out,
+                                 std::string* err_out) {
+    VisionRgbImage rgb{};
+    if (!vision_decode_image_memory(data, size, &rgb, err_out)) {
+        return false;
+    }
+    return encode_image_rgb(rgb, out, err_out);
+}
+
+bool Engine::encode_image_file(const std::string& path,
+                               VisionEncodedImage* out,
+                               std::string* err_out) {
+    VisionRgbImage rgb{};
+    if (!vision_decode_image_file(path, &rgb, err_out)) {
+        return false;
+    }
+    return encode_image_rgb(rgb, out, err_out);
+}
+
+namespace {
+thread_local const MultimodalPromptPlan* g_active_mm_plan = nullptr;
+}  // namespace
+
+bool Engine::prefill_multimodal(const MultimodalPromptPlan& plan,
+                                DecodeOutputs* last_token_out,
+                                float* h_all_nextn_out,
+                                std::string* err_out) {
+    if (!impl_->initialized_) {
+        return set_err(err_out, "Engine not initialized");
+    }
+    if (!impl_->prefill_pipeline_.is_initialized()) {
+        return set_err(err_out, "prefill_multimodal requires PrefillPipeline enabled");
+    }
+    if (plan.tokens.empty() || plan.pos_4d.size() != plan.tokens.size() * 4U) {
+        return set_err(err_out, "prefill_multimodal: invalid MultimodalPromptPlan");
+    }
+
+    g_active_mm_plan = &plan;
+    const bool ok = prefill_tokens(plan.tokens.data(),
+                                   static_cast<uint32_t>(plan.tokens.size()),
+                                   last_token_out,
+                                   h_all_nextn_out,
+                                   err_out);
+    g_active_mm_plan = nullptr;
+    if (ok) {
+        impl_->rope_pos_delta_ += plan.rope_pos_delta;
+        if (!plan.image_spans.empty()) {
+            impl_->session_has_vision_ = true;
+        }
+    }
+    return ok;
+}
+
 bool Engine::prefill_tokens(const int32_t* tokens,
                             uint32_t n_tokens,
                             DecodeOutputs* last_token_out,
@@ -5875,9 +6027,11 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         return set_err(err_out, "prefill_tokens requires n_tokens >= 1");
     }
 
+    const MultimodalPromptPlan* mm_plan = g_active_mm_plan;
+
     // M6.2 Fast Chunked Prefill Path (chunk = 1024, WY Chunk-64 GDN + Wave32 FA-2 QSA + iu8 WMMA MoE)
     if (impl_->prefill_pipeline_.is_initialized() &&
-        (n_tokens >= 64U || (impl_->state_mgr_.seq_len() > 0U && n_tokens >= 32U))) {
+        (mm_plan != nullptr || n_tokens >= 64U || (impl_->state_mgr_.seq_len() > 0U && n_tokens >= 32U))) {
         const uint32_t pos_start = impl_->state_mgr_.seq_len();
         if (pos_start + n_tokens > impl_->state_mgr_.max_seq_len()) {
             return set_err(err_out, "prefill_tokens: sequence exceeds configured max_seq_len");
@@ -5950,6 +6104,11 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         req.h_all_nextn_out = h_all_nextn_out;
         req.d_last_logits_out = (last_token_out != nullptr) ? impl_->d_logits_ : nullptr;
         req.h_last_logits_out = (last_token_out != nullptr) ? last_token_out->h_logits : nullptr;
+        if (mm_plan != nullptr) {
+            req.h_pos_4d = mm_plan->pos_4d.data();
+            req.image_spans = mm_plan->image_spans.empty() ? nullptr : mm_plan->image_spans.data();
+            req.num_image_spans = static_cast<uint32_t>(mm_plan->image_spans.size());
+        }
 
         const bool has_host_kv_pf =
             (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
@@ -5994,6 +6153,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         {
             const auto& sc = impl_->prefill_pipeline_.scratch();
             const bool used_macro =
+                (mm_plan == nullptr) &&
                 (n_tokens > impl_->prefill_pipeline_.config().max_chunk_tokens) &&
                 (sc.max_macro_tokens > impl_->prefill_pipeline_.config().max_chunk_tokens);
             impl_->last_prefill_h_nextn_dev_ =

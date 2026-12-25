@@ -19,6 +19,7 @@
 #include "xcal/prefill_attn_ops.hpp"
 #include "xcal/prefill_ops.hpp"
 #include "xcal/types.hpp"
+#include "xcal/vision.hpp"
 
 namespace xcal {
 
@@ -137,7 +138,11 @@ struct PrefillTimingBreakdown {
 };
 
 struct PrefillRequestOptions {
-    const int32_t* d_inp_pos_4d = nullptr;     // Optional [4, n_tokens] M-RoPE positions
+    const int32_t* d_inp_pos_4d = nullptr;     // Optional device [4, n_tokens] section-major M-RoPE positions
+    const int32_t* h_pos_4d = nullptr;         // Optional host [n_tokens, 4] token-major {t,h,w,e} M-RoPE positions
+    const MultimodalImageSpan* image_spans = nullptr;  // Optional visual embedding override spans
+    uint32_t num_image_spans = 0;
+    uint32_t span_token_offset = 0;            // Offset of current chunk relative to span.start_index
     bool compute_last_logits = true;           // Final token only: output_hc + [1, 248320] LM head
     bool compute_last_argmax = true;           // Deterministic min-ID-tiebreak argmax over vocab
     float* h_last_logits_out = nullptr;        // Optional host [kVocabSize=248320] FP32
@@ -195,6 +200,7 @@ struct PrefillScratchLayout {
     float* d_last_logits = nullptr;      // [1, 248320] F32
     int8_t* d_head_q8 = nullptr;         // [1, 2048] I8
     float* d_head_d = nullptr;           // [1, 64] F32
+    int32_t* d_inp_pos_4d_scratch = nullptr;  // [4, max_chunk] I32 M-RoPE scratch
 
     float* d_hc_gate_scratch = nullptr;  // Aliased to overlay base [max_chunk, 8192] F32 (0 B extra!)
 
@@ -288,6 +294,7 @@ struct PrefillScratchLayout {
                align_up(kHiddenDim * sizeof(float), 128) +              // d_last_norm
                align_up(kVocabSize * sizeof(float), 128) +              // d_last_logits
                align_up(kHiddenDim * sizeof(int8_t), 128) +             // d_head_q8
+               align_up(4U * c * sizeof(int32_t), 128) +                 // d_inp_pos_4d_scratch
                align_up((kHiddenDim / kQ8BlockSize) * sizeof(float), 128) +  // d_head_d
                align_up(HcMixWorkspaceGpu::required_bytes(max_chunk), 128) +
                overlay_bytes(max_chunk, max_ctx, max_macro) +

@@ -296,6 +296,7 @@ bool PrefillScratchLayout::bind_vram(void* dev_buf,
     d_last_logits = static_cast<float*>(take(kVocabSize * sizeof(float)));
     d_head_q8 = static_cast<int8_t*>(take(kHiddenDim * sizeof(int8_t)));
     d_head_d = static_cast<float*>(take((kHiddenDim / kQ8BlockSize) * sizeof(float)));
+    d_inp_pos_4d_scratch = static_cast<int32_t*>(take(4U * c * sizeof(int32_t)));
 
     const std::size_t hc_bytes = align_up(HcMixWorkspaceGpu::required_bytes(max_chunk), 128);
     void* hc_buf = take(hc_bytes);
@@ -693,6 +694,25 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
     if (!views.host_embd->lookup_token_embd(h_chunk_tokens, n_tokens, h_tok_embd_, views.cpu_pool)) {
         return set_err(err_out, "PrefillPipeline: HostEmbdPle::lookup_token_embd failed");
     }
+    if (opts.image_spans != nullptr && opts.num_image_spans > 0U) {
+        const uint32_t c0 = opts.span_token_offset;
+        const uint32_t c1 = c0 + n_tokens;
+        for (uint32_t si = 0U; si < opts.num_image_spans; ++si) {
+            const auto& sp = opts.image_spans[si];
+            if (sp.embeddings == nullptr || sp.n_tokens == 0U) continue;
+            const uint32_t s0 = sp.start_index;
+            const uint32_t s1 = s0 + sp.n_tokens;
+            const uint32_t ov0 = std::max(c0, s0);
+            const uint32_t ov1 = std::min(c1, s1);
+            if (ov0 < ov1) {
+                const uint32_t cnt = ov1 - ov0;
+                std::memcpy(
+                    h_tok_embd_ + static_cast<std::size_t>(ov0 - c0) * kHiddenDim,
+                    sp.embeddings + static_cast<std::size_t>(ov0 - s0) * kHiddenDim,
+                    static_cast<std::size_t>(cnt) * kHiddenDim * sizeof(float));
+            }
+        }
+    }
     if (!views.host_embd->lookup_ple_sync(h_chunk_tokens,
                                           n_tokens,
                                           views.ple_state.prev_tok_minus2,
@@ -760,6 +780,22 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
     if (!bounced_h2d(scratch_.d_tok_embd, h_tok_embd_, tok_bytes, "hipMemcpyAsync(tok_embd)") ||
         !bounced_h2d(scratch_.d_ple_embd, h_ple_embd_, ple_bytes, "hipMemcpyAsync(ple_embd)")) {
         return false;
+    }
+
+    const int32_t* d_chunk_pos_4d = opts.d_inp_pos_4d;
+    if (opts.h_pos_4d != nullptr && scratch_.d_inp_pos_4d_scratch != nullptr) {
+        std::vector<int32_t> h_pos_sec(static_cast<std::size_t>(n_tokens) * 4U);
+        for (uint32_t t = 0U; t < n_tokens; ++t) {
+            h_pos_sec[0U * n_tokens + t] = opts.h_pos_4d[static_cast<std::size_t>(t) * 4U + 0U];
+            h_pos_sec[1U * n_tokens + t] = opts.h_pos_4d[static_cast<std::size_t>(t) * 4U + 1U];
+            h_pos_sec[2U * n_tokens + t] = opts.h_pos_4d[static_cast<std::size_t>(t) * 4U + 2U];
+            h_pos_sec[3U * n_tokens + t] = opts.h_pos_4d[static_cast<std::size_t>(t) * 4U + 3U];
+        }
+        if (!bounced_h2d(scratch_.d_inp_pos_4d_scratch, h_pos_sec.data(),
+                         h_pos_sec.size() * sizeof(int32_t), "hipMemcpyAsync(pos_4d)")) {
+            return false;
+        }
+        d_chunk_pos_4d = scratch_.d_inp_pos_4d_scratch;
     }
 
     // Broadcast [n_tokens, 2048] token embeddings into 4 HC residual streams [n_tokens, 8192]
@@ -992,7 +1028,7 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
                                                    scratch_.d_attn_gated,
                                                    scratch_.d_hc_mixed,
                                                    d_qg, d_k, d_v, d_ik, d_iq,
-                                                   opts.d_inp_pos_4d,
+                                                   d_chunk_pos_4d,
                                                    direct_attn_out,
                                                    nullptr,
                                                    cfg_.fa2_accum_mode,
@@ -1953,6 +1989,8 @@ bool PrefillPipeline::prefill_sequence(PrefillEngineViews& views,
     // balanced macro splits (e.g. 4K -> 4096, 12K -> 6144+6144, 32K -> 4x8192).
     const bool use_macro =
         (opts.d_inp_pos_4d == nullptr) &&
+        (opts.h_pos_4d == nullptr) &&
+        (opts.num_image_spans == 0U) &&
         (n_tokens > cfg_.max_chunk_tokens) &&
         (scratch_.max_macro_tokens > cfg_.max_chunk_tokens);
 
@@ -2012,6 +2050,12 @@ bool PrefillPipeline::prefill_sequence(PrefillEngineViews& views,
         chunk_opts.d_inp_pos_4d = opts.d_inp_pos_4d
                                       ? (opts.d_inp_pos_4d + static_cast<std::size_t>(off) * 4U)
                                       : nullptr;
+        chunk_opts.h_pos_4d = opts.h_pos_4d
+                                  ? (opts.h_pos_4d + static_cast<std::size_t>(off) * 4U)
+                                  : nullptr;
+        chunk_opts.image_spans = opts.image_spans;
+        chunk_opts.num_image_spans = opts.num_image_spans;
+        chunk_opts.span_token_offset = opts.span_token_offset + off;
         chunk_opts.compute_last_logits = is_final && opts.compute_last_logits;
         chunk_opts.compute_last_argmax = is_final && opts.compute_last_argmax;
         chunk_opts.h_last_logits_out = is_final ? opts.h_last_logits_out : nullptr;

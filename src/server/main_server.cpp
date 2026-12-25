@@ -34,6 +34,9 @@ void print_banner(const xcal::ServerConfig& cfg, std::size_t nvme_sessions_found
     std::printf("  model        : %s (owned_by=%s)\n",
                 cfg.http.model_id.c_str(), cfg.http.owned_by.c_str());
     std::printf("  pack_dir     : %s\n", cfg.engine.pack_dir.c_str());
+    std::printf("  vision       : %s (mmproj=%s)\n",
+                xcal::vision_mode_name(cfg.engine.mmproj_path.empty() ? xcal::VisionMode::kOff : cfg.engine.vision_mode),
+                cfg.engine.mmproj_path.empty() ? "<disabled>" : cfg.engine.mmproj_path.c_str());
     std::printf("  tier / ctx   : %u tokens (VRAM KV window %u, kv=%s [%zu B/tok])\n",
                 cfg.engine.custom_max_seq_len, cfg.engine.custom_vram_kv_window,
                 xcal::kv_precision_name(cfg.engine.kv_precision),

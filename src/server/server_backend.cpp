@@ -340,6 +340,14 @@ bool apply_config_kv(const std::string& raw_key,
     } else if (key == "XCAL_PERSIST_ON_SHUTDOWN") {
         if (!parse_bool_str(val, &b)) return set_err(err_out, "Invalid XCAL_PERSIST_ON_SHUTDOWN: " + val);
         cfg->persist_on_shutdown = b;
+    } else if (key == "XCAL_MMPROJ") {
+        cfg->engine.mmproj_path = val;
+    } else if (key == "XCAL_VISION_MODE") {
+        VisionMode vm = VisionMode::kDynamic;
+        if (!parse_vision_mode_str(val, &vm)) {
+            return set_err(err_out, "Invalid XCAL_VISION_MODE (expected off|dynamic): " + val);
+        }
+        cfg->engine.vision_mode = vm;
     } else if (key == "XCAL_LOG_REQUESTS") {
         if (!parse_bool_str(val, &b)) return set_err(err_out, "Invalid XCAL_LOG_REQUESTS: " + val);
         cfg->http.log_requests_stderr = b;
@@ -535,6 +543,23 @@ bool parse_server_cli_args(int argc,
         } else if (arg == "--pack") {
             if (!require_next(i, arg, &val)) return false;
             cfg->engine.pack_dir = val;
+        } else if (arg == "--mmproj") {
+            if (!require_next(i, arg, &val)) return false;
+            cfg->engine.mmproj_path = val;
+        } else if (arg.rfind("--mmproj=", 0) == 0) {
+            cfg->engine.mmproj_path = std::string(arg.substr(9));
+        } else if (arg == "--vision") {
+            VisionMode vm = VisionMode::kDynamic;
+            if (!require_next(i, arg, &val) || !parse_vision_mode_str(val, &vm)) {
+                return set_err(err_out, "Invalid --vision value (expected off|dynamic)");
+            }
+            cfg->engine.vision_mode = vm;
+        } else if (arg.rfind("--vision=", 0) == 0) {
+            VisionMode vm = VisionMode::kDynamic;
+            if (!parse_vision_mode_str(std::string(arg.substr(9)), &vm)) {
+                return set_err(err_out, "Invalid --vision= value (expected off|dynamic)");
+            }
+            cfg->engine.vision_mode = vm;
         } else if (arg == "--expert-profile") {
             if (!require_next(i, arg, &val)) return false;
             cfg->engine.expert_profile_path = val;
@@ -682,6 +707,8 @@ std::string format_server_config_summary(const ServerConfig& cfg) {
         << "listen=" << cfg.http.host << ":" << cfg.http.port << "\n"
         << "model_id=" << cfg.http.model_id << "\n"
         << "pack_dir=" << cfg.engine.pack_dir << "\n"
+        << "mmproj_path=" << (cfg.engine.mmproj_path.empty() ? "<none>" : cfg.engine.mmproj_path) << "\n"
+        << "vision_mode=" << vision_mode_name(cfg.engine.mmproj_path.empty() ? VisionMode::kOff : cfg.engine.vision_mode) << "\n"
         << "expert_profile=" << cfg.engine.expert_profile_path << "\n"
         << "session_cache_dir=" << cfg.prefix_cache.nvme_hydration_dir << "\n"
         << "max_seq_len=" << cfg.engine.custom_max_seq_len << "\n"
@@ -722,6 +749,8 @@ std::string format_server_cli_usage(const char* argv0) {
         << "  --owned-by <name>              Owner label advertised on /v1/models\n"
         << "  --api-key <key>                API key (prefer XCAL_API_KEY/STRATA_API_KEY env)\n"
         << "  --pack <dir>                   .xcal pack directory\n"
+        << "  --mmproj <path>                Qwen4 mmproj GGUF path (enables dynamic vision)\n"
+        << "  --vision <off|dynamic>         Vision VRAM mode (default dynamic when --mmproj set; 0 B resident VRAM)\n"
         << "  --expert-profile <path>        40x256 expert profile binary\n"
         << "  --session-cache-dir <dir>      NVMe session hydration directory\n"
         << "  --kv <int8|fp16>               QSA KV cache precision (default int8=Q8_0; fp16=lossless)\n"
@@ -987,7 +1016,8 @@ bool ExcaliburBackend::copy_h_nextn_d2h(const float* d_h_nextn,
 }
 
 void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, bool force_persist, bool pause_bg_until_release) {
-    if (prefix_cache_ == nullptr || !prefix_cache_->is_initialized() || engine_ == nullptr) {
+    if (prefix_cache_ == nullptr || !prefix_cache_->is_initialized() || engine_ == nullptr ||
+        engine_->session_has_vision()) {
         return;
     }
     const uint32_t seq_len = engine_->seq_len();

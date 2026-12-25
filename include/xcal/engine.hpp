@@ -19,6 +19,7 @@
 #include "xcal/qsa_ops.hpp"
 #include "xcal/state_manager.hpp"
 #include "xcal/tokenizer.hpp"
+#include "xcal/vision.hpp"
 
 namespace xcal {
 
@@ -81,6 +82,10 @@ struct EngineConfig {
     uint32_t prefill_streamer_ring_slots = 3;  // 3 x 3.19 MiB = 9.56 MiB shared across Engine/ExpertCache/Prefill/PrefixCache
     bool prefill_enable_phase_timing = false;
     bool prefill_run_bf16_bakeoff = false;
+
+    // M8.1-Vision: Host-resident mmproj + zero-resident transient VRAM borrow (--vision dynamic)
+    std::string mmproj_path;
+    VisionMode vision_mode = VisionMode::kDynamic;
 };
 
 // ============================================================================
@@ -180,6 +185,28 @@ public:
                         DecodeOutputs* last_token_out = nullptr,
                         float* h_all_nextn_out = nullptr,
                         std::string* err_out = nullptr);
+
+    // M8.1-Vision: Zero-resident dynamic image encoding & multimodal prefill with 2D IMRoPE
+    bool vision_enabled() const noexcept;
+    const VisionEncoder* vision_encoder() const noexcept;
+    int32_t rope_pos_delta() const noexcept;
+    bool session_has_vision() const noexcept;
+
+    bool encode_image_rgb(const VisionRgbImage& rgb,
+                          VisionEncodedImage* out,
+                          std::string* err_out = nullptr);
+    bool encode_image_memory(const uint8_t* data,
+                             std::size_t size,
+                             VisionEncodedImage* out,
+                             std::string* err_out = nullptr);
+    bool encode_image_file(const std::string& path,
+                           VisionEncodedImage* out,
+                           std::string* err_out = nullptr);
+
+    bool prefill_multimodal(const MultimodalPromptPlan& plan,
+                            DecodeOutputs* last_token_out = nullptr,
+                            float* h_all_nextn_out = nullptr,
+                            std::string* err_out = nullptr);
 
     // Core Decode / Speculative MTP Verify step for T in {1, 2, 3, 4, 5} (zero dummy padding!):
     // - Advances sequence state by `n_tokens` and computes full-vocab `[T, 248320]` FP32 logits,

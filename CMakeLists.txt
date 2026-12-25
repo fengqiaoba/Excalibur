@@ -163,6 +163,7 @@ foreach(_hip_src
     src/hip/ple_kernels.hip
     src/hip/gdn_decode.hip
     src/hip/qsa_decode.hip
+    src/hip/vision_vit.hip
     src/hip/prefill/wmma_bf16_gemm.hip
     src/hip/prefill/wmma_iu8_moe.hip
     src/hip/prefill/gdn_chunk64.hip
@@ -184,6 +185,9 @@ if(XCAL_HIP_SOURCES)
     endif()
     if(EXISTS "${PROJECT_SOURCE_DIR}/src/runtime/prefill_pipeline.cpp")
         list(APPEND _xcal_hip_extra_cxx src/runtime/prefill_pipeline.cpp)
+    endif()
+    if(EXISTS "${PROJECT_SOURCE_DIR}/src/runtime/vision_encoder.cpp")
+        list(APPEND _xcal_hip_extra_cxx src/runtime/vision_encoder.cpp)
     endif()
     add_library(xcal_hip STATIC ${XCAL_HIP_SOURCES} ${_xcal_hip_extra_cxx})
     xcal_configure_target(xcal_hip)
@@ -310,4 +314,11 @@ if(EXISTS "${PROJECT_SOURCE_DIR}/src/server/main_server.cpp" AND
     xcal_configure_target(xcal-server)
     target_include_directories(xcal-server PRIVATE "${PROJECT_SOURCE_DIR}")
     target_link_libraries(xcal-server PRIVATE xcal_hip)
+endif()
+
+if(EXISTS "${PROJECT_SOURCE_DIR}/tests/test_vision_parity.cpp" AND TARGET xcal_hip)
+    add_executable(test_vision_parity tests/test_vision_parity.cpp)
+    xcal_configure_target(test_vision_parity)
+    target_include_directories(test_vision_parity PRIVATE "${PROJECT_SOURCE_DIR}")
+    target_link_libraries(test_vision_parity PRIVATE xcal_hip)
 endif()

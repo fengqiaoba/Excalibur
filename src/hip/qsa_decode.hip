@@ -977,6 +977,402 @@ __global__ __launch_bounds__(512, 2) void k_qsa_topk_512(
 }
 
 // ----------------------------------------------------------------------------
+
+// ----------------------------------------------------------------------------
+// Kernel 5B: Fast 2-Pass 11-bit Histogram + LDS Radix Top-512 Pool Selection (0 spill!)
+//   Grid: (n_tokens), Block: 256 threads (emits ascending topk_pools & vis_cells)
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 2) void k_qsa_topk_512_fast(
+    const float* __restrict__ d_scores,
+    uint32_t start_pos,
+    uint32_t score_stride,
+    int32_t* __restrict__ d_out_topk_pools,
+    int32_t* __restrict__ d_out_vis_cells,
+    uint32_t* __restrict__ d_out_vis_counts) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_cand_u[2048];
+    __shared__ uint32_t s_cand_p[2048];
+    __shared__ uint32_t s_out[512];
+    __shared__ uint32_t s_ctrl[8];
+    __shared__ uint16_t s_eq_flag[8];
+    __shared__ uint16_t s_take_flag[8];
+
+    const uint32_t t = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t lane_mask = (1U << lane) - 1U;
+
+    const uint32_t pos_t = start_pos + t;
+    const uint32_t n_pool_vis = (pos_t + 1U) >> 2U;
+    const uint32_t k_top = (n_pool_vis < kIndexerTopKBlocks) ? n_pool_vis : kIndexerTopKBlocks;
+
+    int32_t* top_dst = d_out_topk_pools + static_cast<std::size_t>(t) * kIndexerTopKBlocks;
+    int32_t* vis_dst = d_out_vis_cells + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+
+    if (n_pool_vis <= kIndexerTopKBlocks) {
+        for (uint32_t i = tid; i < kIndexerTopKBlocks; i += 256U) {
+            top_dst[i] = static_cast<int32_t>(i);
+            if (i < k_top) {
+                const int32_t c0 = static_cast<int32_t>(i * 4U);
+                vis_dst[i * 4U + 0U] = c0;
+                vis_dst[i * 4U + 1U] = c0 + 1;
+                vis_dst[i * 4U + 2U] = c0 + 2;
+                vis_dst[i * 4U + 3U] = c0 + 3;
+            }
+        }
+        if (tid == 0U) {
+            const uint32_t tail_start = n_pool_vis * 4U;
+            const uint32_t tail_cnt = (pos_t + 1U) - tail_start;
+            for (uint32_t r = 0; r < tail_cnt; ++r) {
+                vis_dst[k_top * 4U + r] = static_cast<int32_t>(tail_start + r);
+            }
+            d_out_vis_counts[t] = k_top * 4U + tail_cnt;
+        }
+        return;
+    }
+
+    const float* row = d_scores + static_cast<std::size_t>(t) * score_stride;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8U; ++i) {
+        s_hist[tid + i * 256U] = 0U;
+    }
+    __syncthreads();
+
+    const uint32_t n_vec = n_pool_vis >> 2U;
+    const uint4* row4 = reinterpret_cast<const uint4*>(row);
+    for (uint32_t v = tid; v < n_vec; v += 256U) {
+        const uint4 qv = row4[v];
+        const uint32_t b0 = (qv.x & 0x80000000U) ? 0U : ((qv.x >> 20U) & 0x7ffU);
+        const uint32_t b1 = (qv.y & 0x80000000U) ? 0U : ((qv.y >> 20U) & 0x7ffU);
+        const uint32_t b2 = (qv.z & 0x80000000U) ? 0U : ((qv.z >> 20U) & 0x7ffU);
+        const uint32_t b3 = (qv.w & 0x80000000U) ? 0U : ((qv.w >> 20U) & 0x7ffU);
+        const bool all4 = (b0 == b1) && (b0 == b2) && (b0 == b3);
+        const uint32_t first_b = __shfl(b0, 0, 32);
+        const uint64_t uni_mask = __ballot(all4 && (b0 == first_b));
+        if (static_cast<uint32_t>(uni_mask) == 0xffffffffU) {
+            if (lane == 0U) atomicAdd(&s_hist[first_b], 128U);
+        } else if (all4) {
+            atomicAdd(&s_hist[b0], 4U);
+        } else {
+            atomicAdd(&s_hist[b0], 1U);
+            atomicAdd(&s_hist[b1], 1U);
+            atomicAdd(&s_hist[b2], 1U);
+            atomicAdd(&s_hist[b3], 1U);
+        }
+    }
+    for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
+        const uint32_t u = __float_as_uint(row[p]);
+        const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+        atomicAdd(&s_hist[b], 1U);
+    }
+    __syncthreads();
+
+    {
+        uint32_t sum8 = 0U;
+        const uint32_t hi_bin = 2047U - tid * 8U;
+        #pragma unroll
+        for (uint32_t j = 0; j < 8U; ++j) sum8 += s_hist[hi_bin - j];
+        s_cand_u[tid] = sum8;
+    }
+    __syncthreads();
+
+    if (tid == 0U) {
+        uint32_t krem = kIndexerTopKBlocks;
+        uint32_t chosen_bin = 0U;
+        for (uint32_t blk = 0U; blk < 256U; ++blk) {
+            const uint32_t s8 = s_cand_u[blk];
+            if (s8 >= krem) {
+                const uint32_t hi_b = 2047U - blk * 8U;
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    const uint32_t b = hi_b - j;
+                    const uint32_t c = s_hist[b];
+                    if (c >= krem) { chosen_bin = b; break; }
+                    krem -= c;
+                }
+                break;
+            }
+            krem -= s8;
+        }
+        s_ctrl[0] = chosen_bin;
+        s_ctrl[1] = krem;
+        s_ctrl[4] = 0U;
+        s_ctrl[5] = 0U;
+        s_ctrl[6] = s_hist[chosen_bin];
+    }
+    __syncthreads();
+
+    const uint32_t chosen_bin = s_ctrl[0];
+    const uint32_t krem_after_p1 = s_ctrl[1];
+    const uint32_t bin_cnt = s_ctrl[6];
+
+    auto bitonic_sort_asc = [&](uint32_t* arr, uint32_t pow2_n) {
+        for (uint32_t k = 2U; k <= pow2_n; k <<= 1U) {
+            for (uint32_t j = k >> 1U; j > 0U; j >>= 1U) {
+                for (uint32_t i = tid; i < pow2_n; i += 256U) {
+                    const uint32_t ixj = i ^ j;
+                    if (ixj > i) {
+                        const uint32_t a = arr[i];
+                        const uint32_t b = arr[ixj];
+                        const bool asc = ((i & k) == 0U);
+                        if ((asc && a > b) || (!asc && a < b)) {
+                            arr[i] = b;
+                            arr[ixj] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    };
+
+    if (bin_cnt <= 2048U) {
+        for (uint32_t v = tid; v < n_vec; v += 256U) {
+            const uint4 qv = row4[v];
+            const uint32_t p0 = v << 2U;
+            const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
+            #pragma unroll
+            for (uint32_t k = 0; k < 4U; ++k) {
+                const uint32_t u = us[k];
+                const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+                if (b > chosen_bin) {
+                    const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
+                    if (idx < kIndexerTopKBlocks) s_out[idx] = p0 + k;
+                } else if (b == chosen_bin) {
+                    const uint32_t cidx = atomicAdd(&s_ctrl[5], 1U);
+                    if (cidx < 2048U) {
+                        s_cand_u[cidx] = u;
+                        s_cand_p[cidx] = p0 + k;
+                    }
+                }
+            }
+        }
+        for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
+            const uint32_t u = __float_as_uint(row[p]);
+            const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+            if (b > chosen_bin) {
+                const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
+                if (idx < kIndexerTopKBlocks) s_out[idx] = p;
+            } else if (b == chosen_bin) {
+                const uint32_t cidx = atomicAdd(&s_ctrl[5], 1U);
+                if (cidx < 2048U) {
+                    s_cand_u[cidx] = u;
+                    s_cand_p[cidx] = p;
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t n_cand = s_ctrl[5];
+        uint32_t prefix = (chosen_bin << 20U);
+        uint32_t mask = 0xfff00000U;
+        if (tid == 0U) s_ctrl[1] = krem_after_p1;
+        __syncthreads();
+
+        for (uint32_t pass = 0U; pass < 2U; ++pass) {
+            const uint32_t shift = (pass == 0U) ? 10U : 0U;
+            #pragma unroll
+            for (uint32_t i = 0; i < 4U; ++i) s_hist[tid + i * 256U] = 0U;
+            __syncthreads();
+            for (uint32_t i = tid; i < n_cand; i += 256U) {
+                const uint32_t u = s_cand_u[i];
+                if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
+            }
+            __syncthreads();
+            {
+                const uint32_t hi_b = 1023U - tid * 4U;
+                s_hist[1024U + tid] = s_hist[hi_b] + s_hist[hi_b - 1U] +
+                                      s_hist[hi_b - 2U] + s_hist[hi_b - 3U];
+            }
+            __syncthreads();
+            if (tid == 0U) {
+                uint32_t krem = s_ctrl[1];
+                uint32_t ch = 0U;
+                for (uint32_t blk = 0U; blk < 256U; ++blk) {
+                    const uint32_t s4 = s_hist[1024U + blk];
+                    if (s4 >= krem) {
+                        const uint32_t hi_b = 1023U - blk * 4U;
+                        for (uint32_t j = 0U; j < 4U; ++j) {
+                            const uint32_t b = hi_b - j;
+                            const uint32_t c = s_hist[b];
+                            if (c >= krem) { ch = b; break; }
+                            krem -= c;
+                        }
+                        break;
+                    }
+                    krem -= s4;
+                }
+                s_ctrl[0] = ch;
+                s_ctrl[1] = krem;
+            }
+            __syncthreads();
+            prefix |= (s_ctrl[0] << shift);
+            mask |= (0x3ffU << shift);
+        }
+
+        const uint32_t thresh_u = prefix;
+        const uint32_t need_eq = s_ctrl[1];
+        if (tid == 0U) s_ctrl[2] = 0U;
+        __syncthreads();
+
+        for (uint32_t i = tid; i < n_cand; i += 256U) {
+            const uint32_t u = s_cand_u[i];
+            if (u > thresh_u) {
+                const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
+                if (idx < kIndexerTopKBlocks) s_out[idx] = s_cand_p[i];
+            } else if (u == thresh_u) {
+                const uint32_t eidx = atomicAdd(&s_ctrl[2], 1U);
+                if (eidx < 2048U) s_hist[eidx] = s_cand_p[i];
+            }
+        }
+        __syncthreads();
+
+        const uint32_t n_eq = s_ctrl[2];
+        if (need_eq > 0U) {
+            if (n_eq > need_eq) {
+                uint32_t pow2_eq = 1U;
+                while (pow2_eq < n_eq) pow2_eq <<= 1U;
+                for (uint32_t i = n_eq + tid; i < pow2_eq; i += 256U) s_hist[i] = 0xffffffffU;
+                __syncthreads();
+                bitonic_sort_asc(s_hist, pow2_eq);
+            }
+            const uint32_t base_out = s_ctrl[4];
+            for (uint32_t i = tid; i < need_eq; i += 256U) {
+                if (base_out + i < kIndexerTopKBlocks) s_out[base_out + i] = s_hist[i];
+            }
+            __syncthreads();
+        }
+        bitonic_sort_asc(s_out, 512U);
+    } else {
+        uint32_t prefix = (chosen_bin << 20U);
+        uint32_t mask = 0xfff00000U;
+        for (uint32_t pass = 0U; pass < 2U; ++pass) {
+            const uint32_t shift = (pass == 0U) ? 10U : 0U;
+            #pragma unroll
+            for (uint32_t i = 0; i < 4U; ++i) s_hist[tid + i * 256U] = 0U;
+            __syncthreads();
+            for (uint32_t v = tid; v < n_vec; v += 256U) {
+                const uint4 qv = row4[v];
+                const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
+                #pragma unroll
+                for (uint32_t k = 0; k < 4U; ++k) {
+                    if ((us[k] & mask) == prefix) atomicAdd(&s_hist[(us[k] >> shift) & 0x3ffU], 1U);
+                }
+            }
+            for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
+                const uint32_t u = __float_as_uint(row[p]);
+                if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
+            }
+            __syncthreads();
+            if (tid == 0U) {
+                uint32_t krem = s_ctrl[1];
+                uint32_t ch = 0U;
+                for (int b = 1023; b >= 0; --b) {
+                    const uint32_t c = s_hist[b];
+                    if (c >= krem) { ch = static_cast<uint32_t>(b); break; }
+                    krem -= c;
+                }
+                s_ctrl[0] = ch;
+                s_ctrl[1] = krem;
+            }
+            __syncthreads();
+            prefix |= (s_ctrl[0] << shift);
+            mask |= (0x3ffU << shift);
+        }
+        const uint32_t thresh_u = prefix;
+        const uint32_t need_eq = s_ctrl[1];
+        if (tid == 0U) { s_ctrl[2] = 0U; s_ctrl[3] = 0U; }
+        __syncthreads();
+        for (uint32_t p_base = 0; p_base < n_pool_vis; p_base += 256U) {
+            const uint32_t p = p_base + tid;
+            bool is_gt = false, is_eq = false;
+            if (p < n_pool_vis) {
+                const uint32_t u = __float_as_uint(row[p]);
+                is_gt = (u > thresh_u);
+                is_eq = (u == thresh_u);
+            }
+            const uint32_t eq_ballot = static_cast<uint32_t>(__ballot(is_eq));
+            if (lane == 0U) s_eq_flag[wave_id] = static_cast<uint16_t>(__popc(eq_ballot));
+            __syncthreads();
+            uint32_t eq_wave_pref = 0U;
+            #pragma unroll
+            for (uint32_t w = 0; w < 8U; ++w) { if (w < wave_id) eq_wave_pref += s_eq_flag[w]; }
+            const uint32_t eq_before = eq_wave_pref + __popc(eq_ballot & lane_mask);
+            const bool take = is_gt || (is_eq && (s_ctrl[2] + eq_before < need_eq));
+            const uint32_t tk_ballot = static_cast<uint32_t>(__ballot(take));
+            if (lane == 0U) s_take_flag[wave_id] = static_cast<uint16_t>(__popc(tk_ballot));
+            __syncthreads();
+            uint32_t tk_wave_pref = 0U;
+            #pragma unroll
+            for (uint32_t w = 0; w < 8U; ++w) { if (w < wave_id) tk_wave_pref += s_take_flag[w]; }
+            if (take) {
+                const uint32_t out_idx = s_ctrl[3] + tk_wave_pref + __popc(tk_ballot & lane_mask);
+                if (out_idx < kIndexerTopKBlocks) s_out[out_idx] = p;
+            }
+            __syncthreads();
+            if (tid == 0U) {
+                uint32_t blk_eq = 0U, blk_take = 0U;
+                #pragma unroll
+                for (uint32_t w = 0; w < 8U; ++w) { blk_eq += s_eq_flag[w]; blk_take += s_take_flag[w]; }
+                s_ctrl[2] += blk_eq;
+                s_ctrl[3] += blk_take;
+            }
+            __syncthreads();
+        }
+    }
+
+    for (uint32_t i = tid; i < kIndexerTopKBlocks; i += 256U) {
+        const int32_t pid = static_cast<int32_t>(s_out[i]);
+        top_dst[i] = pid;
+        const int32_t c0 = pid * 4;
+        vis_dst[i * 4U + 0U] = c0;
+        vis_dst[i * 4U + 1U] = c0 + 1;
+        vis_dst[i * 4U + 2U] = c0 + 2;
+        vis_dst[i * 4U + 3U] = c0 + 3;
+    }
+    if (tid == 0U) {
+        const uint32_t tail_start = n_pool_vis * 4U;
+        const uint32_t tail_cnt = (pos_t + 1U) - tail_start;
+        for (uint32_t r = 0; r < tail_cnt; ++r) {
+            vis_dst[kIndexerTopKBlocks * 4U + r] = static_cast<int32_t>(tail_start + r);
+        }
+        d_out_vis_counts[t] = kIndexerTopKBlocks * 4U + tail_cnt;
+    }
+#else
+    (void)d_scores; (void)start_pos; (void)score_stride;
+    (void)d_out_topk_pools; (void)d_out_vis_cells; (void)d_out_vis_counts;
+#endif
+}
+
+
+struct QsaColdKvGather14Job {
+    const uint32_t* u_beg = nullptr;
+    std::size_t n_blks = 0;
+    std::size_t blk_bytes = 0;
+    const uint8_t* src_kv = nullptr;
+    uint8_t* dst_kv = nullptr;
+    uint32_t blks_per_tile = 16U;
+    uint32_t total_tiles = 0;
+    XCAL_CACHELINE_ALIGN std::atomic<uint32_t> next_tile{0};
+};
+
+void qsa_cold_kv_gather14_worker(uint32_t, bool, void* vctx) noexcept {
+    auto* j = static_cast<QsaColdKvGather14Job*>(vctx);
+    const std::size_t blk_bytes = j->blk_bytes;
+    while (true) {
+        const uint32_t tile = j->next_tile.fetch_add(1U, std::memory_order_relaxed);
+        if (tile >= j->total_tiles) break;
+        const std::size_t b0 = static_cast<std::size_t>(tile) * j->blks_per_tile;
+        const std::size_t b1 = std::min(j->n_blks, b0 + j->blks_per_tile);
+        for (std::size_t bi = b0; bi < b1; ++bi) {
+            const std::size_t src_b = static_cast<std::size_t>(j->u_beg[bi]) * blk_bytes;
+            std::memcpy(j->dst_kv + bi * blk_bytes, j->src_kv + src_b, blk_bytes);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 6: Wave32 8:1 GQA Split-K Flash-Decoding (head_dim = 256, 16:2 GQA)
 //   Grid: (num_splits, kAttnHeadsKV=2, n_tokens), Block: 256 threads (8 Waves = 8 Q heads!)
 //   Native RDNA3 packed FP16 (`v_dot2acc_f32_f16` + `v_pk_fma_f16` + 32-cell tile softmax)
@@ -1531,12 +1927,22 @@ hipError_t mirror_qsa_kv_range_to_host(const QsaKvCacheView& kv,
         const std::size_t bytes = static_cast<std::size_t>(span) * cell_bytes;
         const std::size_t d_off = static_cast<std::size_t>(slot) * cell_bytes;
         const std::size_t h_off = static_cast<std::size_t>(pos) * cell_bytes;
-        XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
-            hk_b + h_off, dk_b + d_off, bytes,
-            kv.h_bounce_pinned, kv.bounce_bytes, stream));
-        XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
-            hv_b + h_off, dv_b + d_off, bytes,
-            kv.h_bounce_pinned, kv.bounce_bytes, stream));
+        if (kv.h_bounce_pinned != nullptr && 2ULL * bytes <= kv.bounce_bytes) {
+            auto* bk = static_cast<uint8_t*>(kv.h_bounce_pinned);
+            auto* bv = bk + bytes;
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(bk, dk_b + d_off, bytes, hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(bv, dv_b + d_off, bytes, hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+            std::memcpy(hk_b + h_off, bk, bytes);
+            std::memcpy(hv_b + h_off, bv, bytes);
+        } else {
+            XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
+                hk_b + h_off, dk_b + d_off, bytes,
+                kv.h_bounce_pinned, kv.bounce_bytes, stream));
+            XCAL_HIP_RETURN_IF_ERR(copy_d2h_bounced_qsa(
+                hv_b + h_off, dv_b + d_off, bytes,
+                kv.h_bounce_pinned, kv.bounce_bytes, stream));
+        }
         done += span;
     }
     return hipSuccess;
@@ -1701,7 +2107,8 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
                                     const int32_t* d_mrope_pos_4d,
                                     float eps,
                                     QsaDebugOutputs* dbg,
-                                    hipStream_t stream) noexcept {
+                                    hipStream_t stream,
+                                    bool mirror_host_kv) noexcept {
     if (n_tokens == 0) {
         return hipSuccess;
     }
@@ -1820,10 +2227,16 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
             ws.d_idx_scores, dbg ? dbg->d_idx_score : nullptr);
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
-        k_qsa_topk_512<<<dim3(n_tokens), dim3(512), 0, stream>>>(
-            ws.d_idx_scores, start_pos, score_stride,
-            ws.d_topk_pools, ws.d_vis_cells, ws.d_vis_counts,
-            dbg ? dbg->d_idx_topk : nullptr);
+        if (dbg == nullptr || dbg->d_idx_topk == nullptr) {
+            k_qsa_topk_512_fast<<<dim3(n_tokens), dim3(256), 0, stream>>>(
+                ws.d_idx_scores, start_pos, score_stride,
+                ws.d_topk_pools, ws.d_vis_cells, ws.d_vis_counts);
+        } else {
+            k_qsa_topk_512<<<dim3(n_tokens), dim3(512), 0, stream>>>(
+                ws.d_idx_scores, start_pos, score_stride,
+                ws.d_topk_pools, ws.d_vis_cells, ws.d_vis_counts,
+                dbg->d_idx_topk);
+        }
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
 
@@ -1842,76 +2255,259 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
     if (is_sparse && window_min_pos > 0U && eff_host_k == nullptr &&
         kv_cache.h_k_host_kv != nullptr && kv_cache.h_v_host_kv != nullptr &&
         kv_cache.d_cold_kv_slab != nullptr && kv_cache.cold_kv_slab_bytes >= 16384U) {
-        std::vector<int32_t> h_vis(static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells);
-        std::vector<uint32_t> h_cnt(n_tokens, 0U);
-        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-            h_vis.data(), ws.d_vis_cells, h_vis.size() * sizeof(int32_t),
-            hipMemcpyDeviceToHost, stream));
-        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-            h_cnt.data(), ws.d_vis_counts, h_cnt.size() * sizeof(uint32_t),
-            hipMemcpyDeviceToHost, stream));
-        XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
-
+        const std::size_t topk_count = static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks;
+        const std::size_t vis_count = static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells;
         const std::size_t kCellBytes = kv_cell_bytes(kv_cache.kv_precision);
         const std::size_t kBlkBytes = kIndexerPoolStride * kCellBytes;
-        const uint32_t max_cold_blks =
-            static_cast<uint32_t>(kv_cache.cold_kv_slab_bytes / (2ULL * kBlkBytes));
-        std::vector<uint32_t> uniq_blks;
-        uniq_blks.reserve(static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks);
-        for (uint32_t t = 0; t < n_tokens; ++t) {
-            const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
-            int32_t* row = h_vis.data() + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
-            for (uint32_t i = 0; i < n_vis; ++i) {
-                const uint32_t c = static_cast<uint32_t>(row[i]);
-                if (c < window_min_pos) {
-                    uniq_blks.push_back(c >> 2U);
-                }
-            }
+        const std::size_t half_slab_off = (kv_cache.cold_kv_slab_bytes / 2ULL) & ~127ULL;
+        const uint32_t max_cold_blks = static_cast<uint32_t>(half_slab_off / kBlkBytes);
+
+        // Use pinned tail of shared bounce buffer when available (0 heap alloc, fast D2H/H2D)
+        auto* bounce = static_cast<uint8_t*>(kv_cache.h_bounce_pinned);
+        const std::size_t tail_need =
+            align_up(topk_count * sizeof(int32_t), 256U) + align_up(vis_count * sizeof(int32_t), 256U);
+        const bool use_pin_meta =
+            (bounce != nullptr && kv_cache.bounce_bytes >= tail_need + 2ULL * 1024ULL * 1024ULL &&
+             n_tokens <= kMaxVerifyTokens);
+        const std::size_t avail_bounce =
+            use_pin_meta ? (kv_cache.bounce_bytes - tail_need) : kv_cache.bounce_bytes;
+
+        std::array<int32_t, kMaxVerifyTokens * kIndexerTopKBlocks> h_topk_stack{};
+        std::array<int32_t, kMaxVerifyTokens * kQsaMaxSelectedCells> h_vis_stack{};
+        std::vector<int32_t> h_topk_vec, h_vis_vec;
+        int32_t* h_topk = nullptr;
+        int32_t* h_vis = nullptr;
+        if (use_pin_meta) {
+            h_topk = reinterpret_cast<int32_t*>(bounce + avail_bounce);
+            h_vis = reinterpret_cast<int32_t*>(
+                bounce + avail_bounce + align_up(topk_count * sizeof(int32_t), 256U));
+        } else if (n_tokens <= kMaxVerifyTokens) {
+            h_topk = h_topk_stack.data();
+            h_vis = h_vis_stack.data();
+        } else {
+            h_topk_vec.resize(topk_count);
+            h_vis_vec.resize(vis_count);
+            h_topk = h_topk_vec.data();
+            h_vis = h_vis_vec.data();
         }
-        if (!uniq_blks.empty()) {
-            std::sort(uniq_blks.begin(), uniq_blks.end());
-            uniq_blks.erase(std::unique(uniq_blks.begin(), uniq_blks.end()), uniq_blks.end());
-            if (uniq_blks.size() > max_cold_blks) {
-                return hipErrorOutOfMemory;
+
+        const bool use_fast_topk = (dbg == nullptr || dbg->d_idx_topk == nullptr);
+        if (use_fast_topk) {
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                h_topk, ws.d_topk_pools, topk_count * sizeof(int32_t),
+                hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+
+            std::array<uint32_t, kMaxVerifyTokens * kIndexerTopKBlocks> uniq_stack{};
+            std::vector<uint32_t> uniq_vec;
+            uint32_t* uniq_arr = uniq_stack.data();
+            if (n_tokens > kMaxVerifyTokens) {
+                uniq_vec.resize(topk_count);
+                uniq_arr = uniq_vec.data();
             }
-            const std::size_t n_blks = uniq_blks.size();
-            const std::size_t plane_bytes = n_blks * kBlkBytes;
-            std::vector<uint8_t> h_stage_k(plane_bytes);
-            std::vector<uint8_t> h_stage_v(plane_bytes);
-            const auto* hk_src = reinterpret_cast<const uint8_t*>(kv_cache.h_k_host_kv);
-            const auto* hv_src = reinterpret_cast<const uint8_t*>(kv_cache.h_v_host_kv);
-            for (std::size_t bi = 0; bi < n_blks; ++bi) {
-                const std::size_t src_b = static_cast<std::size_t>(uniq_blks[bi]) * kBlkBytes;
-                std::memcpy(h_stage_k.data() + bi * kBlkBytes, hk_src + src_b, kBlkBytes);
-                std::memcpy(h_stage_v.data() + bi * kBlkBytes, hv_src + src_b, kBlkBytes);
-            }
-            auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
-            auto* d_slab_v = reinterpret_cast<fp16_t*>(
-                static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + align_up(plane_bytes, 128U));
-            XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
-                d_slab_k, h_stage_k.data(), plane_bytes,
-                kv_cache.h_bounce_pinned, kv_cache.bounce_bytes, stream));
-            XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
-                d_slab_v, h_stage_v.data(), plane_bytes,
-                kv_cache.h_bounce_pinned, kv_cache.bounce_bytes, stream));
-            for (uint32_t t = 0; t < n_tokens; ++t) {
-                const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
-                int32_t* row = h_vis.data() + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
-                for (uint32_t i = 0; i < n_vis; ++i) {
-                    const uint32_t c = static_cast<uint32_t>(row[i]);
-                    if (c < window_min_pos) {
-                        const uint32_t b = c >> 2U;
-                        const auto it = std::lower_bound(uniq_blks.begin(), uniq_blks.end(), b);
-                        const uint32_t slot = static_cast<uint32_t>(it - uniq_blks.begin()) * 4U + (c & 3U);
-                        row[i] = -static_cast<int32_t>(slot + 1U);
+            const uint32_t cold_pool_end = (window_min_pos + 3U) >> 2U;
+            uint32_t uniq_n = 0U;
+
+            if (n_tokens == 1U) {
+                uint32_t i = 0U;
+                for (; i < kIndexerTopKBlocks; ++i) {
+                    const uint32_t p = static_cast<uint32_t>(h_topk[i]);
+                    if (p >= cold_pool_end) break;
+                    const uint32_t slot_blk = uniq_n;
+                    uniq_arr[uniq_n++] = p;
+                    const uint32_t c0 = p * 4U;
+                    for (uint32_t r = 0U; r < 4U; ++r) {
+                        const uint32_t c = c0 + r;
+                        h_vis[i * 4U + r] = (c < window_min_pos)
+                                                ? -static_cast<int32_t>(slot_blk * 4U + r + 1U)
+                                                : static_cast<int32_t>(c);
+                    }
+                }
+                if (uniq_n > 0U) {
+                    for (; i < kIndexerTopKBlocks; ++i) {
+                        const int32_t c0 = h_topk[i] * 4;
+                        h_vis[i * 4U + 0U] = c0;
+                        h_vis[i * 4U + 1U] = c0 + 1;
+                        h_vis[i * 4U + 2U] = c0 + 2;
+                        h_vis[i * 4U + 3U] = c0 + 3;
+                    }
+                    const uint32_t pos_t = start_pos;
+                    const uint32_t tail_start = ((pos_t + 1U) >> 2U) * 4U;
+                    const uint32_t tail_cnt = (pos_t + 1U) - tail_start;
+                    for (uint32_t r = 0U; r < tail_cnt; ++r) {
+                        h_vis[kIndexerTopKBlocks * 4U + r] = static_cast<int32_t>(tail_start + r);
+                    }
+                }
+            } else {
+                std::vector<uint32_t> ptr(n_tokens, 0U);
+                while (true) {
+                    uint32_t min_p = cold_pool_end;
+                    for (uint32_t t = 0U; t < n_tokens; ++t) {
+                        if (ptr[t] < kIndexerTopKBlocks) {
+                            const uint32_t p = static_cast<uint32_t>(h_topk[t * kIndexerTopKBlocks + ptr[t]]);
+                            if (p < min_p) min_p = p;
+                        }
+                    }
+                    if (min_p >= cold_pool_end) break;
+                    const uint32_t slot_blk = uniq_n;
+                    uniq_arr[uniq_n++] = min_p;
+                    const uint32_t c0 = min_p * 4U;
+                    for (uint32_t t = 0U; t < n_tokens; ++t) {
+                        if (ptr[t] < kIndexerTopKBlocks &&
+                            static_cast<uint32_t>(h_topk[t * kIndexerTopKBlocks + ptr[t]]) == min_p) {
+                            const uint32_t idx = ptr[t]++;
+                            int32_t* dst = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells + idx * 4U;
+                            for (uint32_t r = 0U; r < 4U; ++r) {
+                                const uint32_t c = c0 + r;
+                                dst[r] = (c < window_min_pos)
+                                             ? -static_cast<int32_t>(slot_blk * 4U + r + 1U)
+                                             : static_cast<int32_t>(c);
+                            }
+                        }
+                    }
+                }
+                if (uniq_n > 0U) {
+                    for (uint32_t t = 0U; t < n_tokens; ++t) {
+                        int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+                        for (uint32_t i = ptr[t]; i < kIndexerTopKBlocks; ++i) {
+                            const int32_t c0 = h_topk[t * kIndexerTopKBlocks + i] * 4;
+                            row[i * 4U + 0U] = c0;
+                            row[i * 4U + 1U] = c0 + 1;
+                            row[i * 4U + 2U] = c0 + 2;
+                            row[i * 4U + 3U] = c0 + 3;
+                        }
+                        const uint32_t pos_t = start_pos + t;
+                        const uint32_t tail_start = ((pos_t + 1U) >> 2U) * 4U;
+                        const uint32_t tail_cnt = (pos_t + 1U) - tail_start;
+                        for (uint32_t r = 0U; r < tail_cnt; ++r) {
+                            row[kIndexerTopKBlocks * 4U + r] = static_cast<int32_t>(tail_start + r);
+                        }
                     }
                 }
             }
+
+            if (uniq_n > 0U) {
+                if (uniq_n > max_cold_blks) {
+                    return hipErrorOutOfMemory;
+                }
+                const std::size_t n_blks = uniq_n;
+                const std::size_t plane_bytes = n_blks * kBlkBytes;
+                const std::size_t plane_aligned = align_up(plane_bytes, 128U);
+                auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
+                auto* d_slab_v = reinterpret_cast<fp16_t*>(
+                    static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + half_slab_off);
+                const auto* hk_src = reinterpret_cast<const uint8_t*>(kv_cache.h_k_host_kv);
+                const auto* hv_src = reinterpret_cast<const uint8_t*>(kv_cache.h_v_host_kv);
+
+                auto gather_plane = [&](const uint8_t* src, uint8_t* dst) {
+                    if (kv_cache.cpu_pool != nullptr && kv_cache.cpu_pool->is_running() && n_blks >= 32U) {
+                        QsaColdKvGather14Job job{};
+                        job.u_beg = uniq_arr;
+                        job.n_blks = n_blks;
+                        job.blk_bytes = kBlkBytes;
+                        job.src_kv = src;
+                        job.dst_kv = dst;
+                        job.blks_per_tile = 16U;
+                        job.total_tiles = static_cast<uint32_t>((n_blks + 15U) / 16U);
+                        kv_cache.cpu_pool->run_custom_with_caller(&qsa_cold_kv_gather14_worker, &job);
+                    } else {
+                        for (std::size_t bi = 0; bi < n_blks; ++bi) {
+                            const std::size_t src_b = static_cast<std::size_t>(uniq_arr[bi]) * kBlkBytes;
+                            std::memcpy(dst + bi * kBlkBytes, src + src_b, kBlkBytes);
+                        }
+                    }
+                };
+
+                if (bounce != nullptr && avail_bounce >= 2ULL * plane_aligned) {
+                    uint8_t* bk = bounce;
+                    uint8_t* bv = bounce + plane_aligned;
+                    gather_plane(hk_src, bk);
+                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_slab_k, bk, plane_bytes, hipMemcpyHostToDevice, stream));
+                    gather_plane(hv_src, bv);
+                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_slab_v, bv, plane_bytes, hipMemcpyHostToDevice, stream));
+                } else {
+                    std::vector<uint8_t> h_stage_k(plane_bytes);
+                    std::vector<uint8_t> h_stage_v(plane_bytes);
+                    gather_plane(hk_src, h_stage_k.data());
+                    XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
+                        d_slab_k, h_stage_k.data(), plane_bytes,
+                        kv_cache.h_bounce_pinned, avail_bounce, stream));
+                    gather_plane(hv_src, h_stage_v.data());
+                    XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
+                        d_slab_v, h_stage_v.data(), plane_bytes,
+                        kv_cache.h_bounce_pinned, avail_bounce, stream));
+                }
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    ws.d_vis_cells, h_vis, vis_count * sizeof(int32_t),
+                    hipMemcpyHostToDevice, stream));
+                if (!use_pin_meta) {
+                    XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+                }
+                eff_host_k = d_slab_k;
+                eff_host_v = d_slab_v;
+            }
+        } else {
+            // Debug-tap path (preserves exact legacy behavior when dbg->d_idx_topk is requested)
+            std::vector<uint32_t> h_cnt(n_tokens, 0U);
             XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                ws.d_vis_cells, h_vis.data(), h_vis.size() * sizeof(int32_t),
-                hipMemcpyHostToDevice, stream));
-            eff_host_k = d_slab_k;
-            eff_host_v = d_slab_v;
+                h_vis, ws.d_vis_cells, vis_count * sizeof(int32_t),
+                hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                h_cnt.data(), ws.d_vis_counts, n_tokens * sizeof(uint32_t),
+                hipMemcpyDeviceToHost, stream));
+            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+            std::vector<uint32_t> uniq_blks;
+            uniq_blks.reserve(topk_count);
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
+                int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+                for (uint32_t i = 0; i < n_vis; ++i) {
+                    const uint32_t c = static_cast<uint32_t>(row[i]);
+                    if (c < window_min_pos) uniq_blks.push_back(c >> 2U);
+                }
+            }
+            if (!uniq_blks.empty()) {
+                std::sort(uniq_blks.begin(), uniq_blks.end());
+                uniq_blks.erase(std::unique(uniq_blks.begin(), uniq_blks.end()), uniq_blks.end());
+                if (uniq_blks.size() > max_cold_blks) return hipErrorOutOfMemory;
+                const std::size_t n_blks = uniq_blks.size();
+                const std::size_t plane_bytes = n_blks * kBlkBytes;
+                std::vector<uint8_t> h_stage_k(plane_bytes), h_stage_v(plane_bytes);
+                const auto* hk_src = reinterpret_cast<const uint8_t*>(kv_cache.h_k_host_kv);
+                const auto* hv_src = reinterpret_cast<const uint8_t*>(kv_cache.h_v_host_kv);
+                for (std::size_t bi = 0; bi < n_blks; ++bi) {
+                    const std::size_t src_b = static_cast<std::size_t>(uniq_blks[bi]) * kBlkBytes;
+                    std::memcpy(h_stage_k.data() + bi * kBlkBytes, hk_src + src_b, kBlkBytes);
+                    std::memcpy(h_stage_v.data() + bi * kBlkBytes, hv_src + src_b, kBlkBytes);
+                }
+                auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
+                auto* d_slab_v = reinterpret_cast<fp16_t*>(
+                    static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + half_slab_off);
+                XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
+                    d_slab_k, h_stage_k.data(), plane_bytes,
+                    kv_cache.h_bounce_pinned, avail_bounce, stream));
+                XCAL_HIP_RETURN_IF_ERR(copy_h2d_bounced_qsa(
+                    d_slab_v, h_stage_v.data(), plane_bytes,
+                    kv_cache.h_bounce_pinned, avail_bounce, stream));
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
+                    int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
+                    for (uint32_t i = 0; i < n_vis; ++i) {
+                        const uint32_t c = static_cast<uint32_t>(row[i]);
+                        if (c < window_min_pos) {
+                            const auto it = std::lower_bound(uniq_blks.begin(), uniq_blks.end(), c >> 2U);
+                            const uint32_t slot = static_cast<uint32_t>(it - uniq_blks.begin()) * 4U + (c & 3U);
+                            row[i] = -static_cast<int32_t>(slot + 1U);
+                        }
+                    }
+                }
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    ws.d_vis_cells, h_vis, vis_count * sizeof(int32_t),
+                    hipMemcpyHostToDevice, stream));
+                if (!use_pin_meta) XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
+                eff_host_k = d_slab_k;
+                eff_host_v = d_slab_v;
+            }
         }
     }
 
@@ -1972,7 +2568,7 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
             dbg->d_attn_output, d_out_attn,
             static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float), stream));
     }
-    if ((start_pos + n_tokens) > kv_cache.vram_kv_cap) {
+    if (mirror_host_kv && (start_pos + n_tokens) > kv_cache.vram_kv_cap) {
         XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
     }
     return hipSuccess;

@@ -77,6 +77,7 @@ struct QsaKvCacheView {
     std::size_t bounce_bytes = 0;
     void* d_cold_kv_slab = nullptr;      // Shared dead-workspace VRAM slab for >32K cold decode blocks
     std::size_t cold_kv_slab_bytes = 0;
+    CpuThreadPool* cpu_pool = nullptr;   // Optional 6P+8E thread pool for fast >32K cold KV gather
 
     fp16_t* d_idx_k_raw = nullptr;       // [idx_raw_cap, 128] FP16 ring of raw un-normed indexer keys
     int32_t* d_idx_pos_4d = nullptr;     // [idx_raw_cap, 4] int32 ring of 4D M-RoPE positions per cell
@@ -270,7 +271,8 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
                                     const int32_t* d_mrope_pos_4d = nullptr,
                                     float eps = kRmsNormEps,
                                     QsaDebugOutputs* dbg = nullptr,
-                                    hipStream_t stream = nullptr) noexcept;
+                                    hipStream_t stream = nullptr,
+                                    bool mirror_host_kv = true) noexcept;
 
 // Executes Post-Attention FFN sublayer (pre-FFN HC -> 256-expert Top-8 MoE +
 // Sigmoid-gated Shared Expert -> HC combine) from `d_res_hc_mid` [n_tokens, 4, 2048]

@@ -161,7 +161,7 @@ inline constexpr uint32_t kDraftVocab65KSize = 65536;
 inline constexpr uint32_t kEosTokenId = 248046;  // <|im_end|>
 inline constexpr uint32_t kModelMaxContext = 1048576;
 inline constexpr uint32_t kTargetMaxContext = 524288;
-inline constexpr uint32_t kMaxDraftSteps = 3;
+inline constexpr uint32_t kMaxDraftSteps = 4;       // Adaptive MTP up to 4 drafts (T in [1..5])
 inline constexpr uint32_t kMaxVerifyTokens = 5;       // T in [1..5]
 inline constexpr uint32_t kPrefillChunkTokens = 1024; // Locks workspace to <= 48 MiB
 

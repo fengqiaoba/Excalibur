@@ -47,10 +47,13 @@ struct MtpDrafterConfig {
     bool enable_online_lfu = true;               // Async online LFU for blk.40 GPU BF16 hot slots
     bool stage_cpu_experts_thp = true;           // Copy experts_mtp.xcal to 2 MiB THP anonymous RAM
     bool use_draft_vocab_65k = true;             // true: 65,536 ascending gather; false: 248,320 full
-    float draft_min_p_threshold = 0.22f;         // Early-stop draft step when p_max < threshold
+    float draft_min_p_threshold = 0.22f;         // Early-stop draft step when p_max < threshold (steps 0..2)
+    float draft_ext_prev_min_p = 0.90f;          // Min prior-step confidence required to attempt step >= 3
+    float draft_ext_min_p = 0.85f;               // Early-stop threshold for extended draft step >= 3
     bool enable_suffix_copy = true;              // Enable < 2 us prefix N-gram suffix copy bypass
-    uint32_t suffix_min_ngram = 4;               // Minimum exact token suffix match (3..5)
-    uint32_t suffix_search_window = 8192;        // Max lookback distance in token history
+    uint32_t suffix_min_ngram = 4;               // Minimum exact token suffix match (3..8)
+    uint32_t suffix_ext_min_ngram = 6;           // Minimum match length to extend suffix copy beyond 3 drafts
+    uint32_t suffix_search_window = 0;           // 0 = full prompt/history lookback (0 VRAM)
     std::size_t vram_safety_margin_bytes = kGpuVramSafetyMarginBytes;
 };
 
@@ -238,7 +241,8 @@ public:
                             float* d_out_logits,
                             DraftHeadSummary* h_out_summary = nullptr,
                             MtpDebugTaps* dbg = nullptr,
-                            hipStream_t stream = nullptr) noexcept;
+                            hipStream_t stream = nullptr,
+                            bool mirror_host_kv = true) noexcept;
 
     // Runs post-attention blk.40 BF16 MoE + Sigmoid Shared Exp + nextn.hc_head + Proposal Head
     // (`draft_vocab_65k[65536]` gather or full `248,320` vocab) directly on `d_res_hc_mid`.
@@ -326,7 +330,7 @@ private:
         std::array<float, kHcTotalWidth> h_prev{};
     };
 
-    static constexpr uint32_t kSuffixHashBuckets = 16384U;  // Power of 2
+    static constexpr uint32_t kSuffixHashBuckets = 65536U;  // Power of 2 (0 VRAM, ~2.3 MiB host RAM)
     static constexpr uint32_t kSuffixBucketWays = 4U;       // 4 most recent positions per bucket
 
     struct SuffixHashBucket {

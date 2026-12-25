@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`Stage 4 · R3-a（ReBAR 16 GiB + 满血 Decode 工程底座）DONE`（无桌面热态 SrvDec 89.54 → 96.20 tok/s [+7.44%]，冷态 SrvDec 78.94 → 87.98 tok/s [+11.45%]，3/5 场景破 101+ tok/s，4K/12K Prefill 同步提速 +9.7%/+8.2%；热专家槽 3,182 → 3,274 [+92]；0 警告、0 ROCm 7.1 串库、320/320 xcal-server 内核 ScratchSize=0、Gate 2 四项回归 RC=0、qwen4_ab_r2 ×2 独立重启 20/20 PASS + 10/10 逐比特确定性 SHA 一致、峰值 GTT 41.33 MiB < 64 MiB、VmSwap=0 kB、16500/16500 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **当前活跃里程碑**：**`Stage 4 · R3-b（无损混合投机自适应 MTP=4 + 距离感知零显存 N-gram + 170K/290K 超长文 Decode 冲刺）DONE`（暖态 SrvDec 96.20 → 102.37 tok/s [+6.41%，突破 102+ tok/s，3/5 场景破 108–112+ tok/s，json_4k EXACT_MATCH]，170K/290K 五项均值 Decode 65.26 → 73.59 tok/s [+12.77%]，290K 三轮均值 72.43 → 80.63 tok/s [+11.32%，T1 飙至 85.86 tok/s +18.0%]；0 槽损失 3,274==3,274、0 警告、0 ROCm 7.1 串库、321/321 xcal-server 内核 ScratchSize=0、PPL 8.0955 [-1.18% vs Avalon]、1,000 步 T=5 全拒回滚 0 脏位、qwen4_ab_r2 ×2 独立重启 20/20 PASS + 10/10 逐比特确定性 SHA 一致、170K/290K 5/5 PASS [ALL_3_FACTS=True]、峰值 GTT 41.33 MiB < 64 MiB、VmSwap=0 kB、16500/16500 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
 - **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=1`, 16 GiB ReBAR)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
@@ -286,3 +286,46 @@
   - **Gate 3（服务态确定性 ×2 独立重启）**：`qwen4_ab_r2` 连续 2 遍独立重启 `xcal-server --config deploy/excalibur.conf` 均 `RC=0`，**20/20 PASS + 10/10 跨重启逐比特 SHA 完全一致**；停服后 `HugePages_Free = 16500/16500`、`VmSwap = 0 kB`。
 - **落盘证据路径**：`logs/r3a_rebar_decode_{base_*,gate1_build,gate1_ldd,gate1_kernels,gate2_cpu_vnni,gate2_runtime_foundations,gate2_e2e_mtp,gate2_vision_base,gate2_vision_parity,gate3_r1_*,gate3_r2_*,gate3_determinism}.log`。
 
+---
+
+### Stage 4 · R3-b（无损混合投机升级：自适应 MTP=4 + 距离感知零显存 N-gram + 170K/290K 超长文 Decode 冲刺，2026-12-26，DONE）
+
+- **目标与物理红线**：基于 `d6534e4`（暖态 `96.20 tok/s`、`3,274` 槽、ReBAR 16 GiB），严守 PLE 16 槽环（安全甜点 `T_max = 5 <= 7`）、零精度妥协、零外挂权重、零常驻槽损失、自由文本与 290K 零倒退，经基线实测画像与逐项独立试错（净收益准入），冲破 100+ tok/s 暖态 Decode 与 80+ tok/s 290K Decode。
+- **关键基线画像（`d6534e4` `[r3b-290k-prof]` + `[r3b-mtp-dist]`）**：
+  1. `qwen4_ab_r2` 800 轮中 `45.1%` 步全接 3 草稿且 `75.6%` 全接步满足 `min(p0,p1,p2) >= 0.90`，固定 `MTP=3` 在极高置信步被人为截断；`suffix_search_window = 8192` 遗漏长文远端匹配；
+  2. `290K` Decode 每步含 **`12.8 ms` 纯 >32K 软件开销**：`Engine` 侧 `9.0 ms`（`sync=4.73` + `remap=1.13` [81,920 次 `std::lower_bound`] + `gather=1.14` + `h2d=0.48` [35% 触发 4 MiB 单面同步] + `launch=1.10` [~600 次 Eager 启动] + `dedup=0.29` + `mirror=0.12 ms`）+ `MtpDrafter` `blk.40` 侧 `+3.8 ms`（旧串行 bitonic `k_qsa_topk_512` + 每步堆分配 `std::vector` + 单线程拷贝 + 投机 `step>=1` 冗余 host KV 同步回写）。
+- **逐项保留 / 放弃清单（严格净收益准入）**：
+  - **[保留 · W1] 自适应高置信 `MTP=4` (`T_max=5`) Full-40L Graph + 距离感知零显存 N-gram 草稿**：
+    - `include/xcal/config.hpp`, `include/xcal/mtp_drafter.hpp`, `src/runtime/mtp_drafter.cpp`, `src/runtime/engine.cpp`, `src/cpu/vnni_q8_moe.cpp`, `src/server/server_backend.cpp`：开放 `kMaxDraftSteps = 4` (`T=1..5` 全入 Full-40L HIP Graph，不改 `kMaxVerifyTokens=5` 零结构膨胀、`K_TOK <= 5` 共享寄存器 `bias128` 省 196 KiB/专家 `wsum` 流量）；引入步进自适应置信门槛（`step 0..2` 保持 `min_p=0.55`，仅当 `min(p0,p1,p2) >= 0.90` 才发起 `step 3` 且要求 `p3 >= 0.85`，避免高熵步白扫 DDR4 冷专家，并暴露 `--draft-ext-prev-min-p` / `--draft-ext-min-p` / `XCAL_MTP_EXT_*` 配置项）；升级零显存后缀哈希至 `65536×4-way`（0 VRAM）并实施距离感知防误匹配（`<=8K` 需 `mlen>=4`、`>8K` 远端全历史需 `mlen>=7`、扩至 4 草稿需 `mlen>=6`）。
+  - **[保留 · W2A] `blk.40` MTP >32K 专项提速（`dr` 5.8–6.5 ms → 3.2–4.8 ms）**：
+    - `include/xcal/qsa_ops.hpp`, `src/hip/qsa_decode.hip`, `src/runtime/mtp_drafter.cpp`：新增 2-Pass 11-bit 直方图 `k_qsa_topk_512_fast`（替代 `blk.40` 旧 5,000-barrier 串行 bitonic）；零堆分配直写 `h_bounce_pinned` + 14 核 `run_custom_with_caller` 流水回捞 K/V；投机自链 `step >= 1` 跳过冗余 `mirror_qsa_kv_range_to_host`；`mirror_qsa_kv_range_to_host` K+V 合并单次同步。
+  - **[保留 · W2B+W2C] Engine 10 层 QSA >32K 11 段预捕获 `LongCtxGraphSet` + O(T×512) 归并 + 8 MiB 流水回捞**：
+    - `src/runtime/engine.cpp`：共享 `kSharedBounceBytes` 4→8 MiB（峰值 GTT 仍稳定 `41.33 MiB < 64 MiB`，彻底消除 35% 单面同步）；固定 `d_slab_k / d_slab_v` 半区偏移以支持 11 段 `LongCtxGraphSet` HIP Graph 预捕获（170K/290K `eg=0` 零 Eager 退化）；仅 D2H `d_topk_pools`（4× 减流）并用 O(T×512) 线性 K 路归并彻底消除 `std::sort` 与 81,920 次 `std::lower_bound`；14 物理核 `run_custom_with_caller` 流水重叠 K 回捞/H2D 与 V 回捞/H2D。
+  - **[放弃并回滚]**：
+    - 5 核拆分的 16-WG 并行 Top-512（`k_*_topk_mwg_p0..p4`）：实测多 4 次核启动开销反而令 `blk.40` `dr` 反慢 `+0.5 ms`、`Engine` 持平，按铁律立刻回滚仅保留单核 2-Pass 直方图；
+    - 无距离门槛 `suffix_search_window=0` + `8-way` 桶：在 290K 重复填充段落与 `json_5k` 引发短 4-gram 假阳性（`290K T3` 接受率跌至 `68.2%`），改为 `4-way` 近期桶 + 远端 `mlen>=7` 后 `290K T3` 接受率回升至 `78.6–80.3%` 且 `170K/290K` 全线暴涨；
+    - `ext_prev/ext = 0.80/0.75`（`turn2_reuse` 单场景 `DIFF`）与 `0.70/0.70`（暖态仅 `98.91`），锁定最优甜点 `0.90/0.85`（`10/10 CONTENT_MATCH` + 102.37 tok/s）。
+- **`d6534e4` 基线 vs `R3-b` 实测对照表（`--config deploy/excalibur.conf`，同一锁定二进制 SHA-256 `e086cc0d3c4fcc70`）**：
+
+| 指标项 | `d6534e4` 基线 (`R3-a`) | `R3-b` Run 1 / 实测 | `R3-b` Run 2 | 净变化 |
+|---|---:|---:|---:|---:|
+| 常驻热专家槽 (`hot_experts`) | `3,274` | **`3,274`** | **`3,274`** | **`0` 槽损失** |
+| **`qwen4_ab_r2` PASS2_HOT `SrvDec`** | `96.20 tok/s` | **`102.12 tok/s`** | **`102.37 tok/s`** | **`+6.41%`（破 102+ tok/s）** |
+| ├ `short_code` / `json_4k` / `tech_12k` | `84.04` / `101.26` / `102.41` | **`110.05` / `108.09` / `112.31`** | **`110.19` / `108.48` / `112.74`** | **`+31.1%` / `+7.1%` / `+10.1%`**（`json_4k EXACT_MATCH`） |
+| └ `long_32k` / `turn2_reuse` | `92.30` / `101.00` | **`95.68` / `84.46`** | **`95.89` / `84.56`** | `long_32k +3.9%` |
+| `qwen4_ab_r2` 冷 Prefill `4K / 12K / 32K` | `3352 / 3606 / 3545` | **`3353 / 3615 / 3544`** | **`3345 / 3609 / 3541`** | 零回归 |
+| `qwen4_ab_r2` `CachedTTFT4` (`PASS2_HOT`) | `0.161 s` | **`0.160 s`** | **`0.160 s`** | **`-0.6%`** |
+| **`stress` `P1 code / json_5k / tech_14k`** | `75.54 / 77.56 / 83.93` | **`77.55 / 80.05 / 82.32`** | — | 短/中自由文本零倒退 |
+| **`stress` `170K T1` Decode / Prefill** | `54.85` / `3298.7` | **`62.21` / `3309.2`** | — | **Decode `+13.42%`**（MTP `87.8%`） |
+| **`stress` `170K T2` Decode / TTFT** | `54.17` / `861 ms` | **`63.87` / `640 ms`** | — | **Decode `+17.91%` / TTFT `-25.7%`** |
+| **`stress` `290K T1` Decode / Prefill** | `72.78` / `3187.6` | **`85.86` / `3193.8`** | — | **Decode `+17.97%`**（MTP `91.7%`） |
+| **`stress` `290K T2` Decode / TTFT** | `73.78` / `607 ms` | **`79.83` / `593 ms`** | — | **Decode `+8.20%`** |
+| **`stress` `290K T3` Decode / TTFT** | `70.72` / `431 ms` | **`76.20` / `415 ms`** | — | **Decode `+7.75%`**（`ALL_3_FACTS=True`） |
+| **170K/290K 五项均值 / 290K 三轮均值** | `65.26` / `72.43 tok/s` | **`73.59` / `80.63 tok/s`** | — | **`+12.77%` / `+11.32%`** |
+| 峰值 `GTT` / `VmSwap` / 退出巨页 | `41.33 MiB` / `0 kB` / `16500` | **`41.33 MiB` / `0 kB` / `16500`** | **`41.33 MiB` / `0 kB` / `16500`** | 全红线 PASS |
+
+- **定向门禁验收（100% PASS）**：
+  - **Gate 1（构建与硬件红线）**：0 编译警告/错误；`ldd build/xcal-server` 100% `/opt/rocm/core-10.2/`（`ROCM71_LEAKS=NONE`）；14 个内嵌 AMDGPU ELF 共 **`321/321` `gfx1101` 内核 `ScratchSize == 0`**；锁定二进制 SHA-256 `e086cc0d3c4fcc708db7791d13587fff225f400ca91287cf6da233f1f3a71ae0`。
+  - **Gate 2（回滚/数值/水合/PPL）**：`test_e2e_mtp --kv int8` `RC=0`（`1280/1280` ×2 100% 匹配 + **1,000 步强制 `T=5` 全 4 草稿拒绝回滚 0 脏位 `rn_rel_L2=0.000e+00`**，5 跨领域冷 sweep `minp=0.65` `66.94 tok/s` 优于基线 `66.11`）；`test_server_hydration --kv int8` `RC=0`（Stage 1 + Stage 3.5 全回归 PASS，`GTT=30.26 MiB`）；`test_single_layer_qsa` `RC=0`；**PPL = `8.0955 ± 0.69928`**（较 Avalon `8.1921` 优 **`-1.18%`**）。
+  - **Gate 3（服务态双基准）**：`qwen4_ab_r2` ×2 独立重启 **20/20 PASS + `10/10` 跨重启逐比特 SHA 完全一致**；`stress_dilution_cache.py` 170K/290K **5/5 PASS (`ALL_3_FACTS=True`)**；停服清理 `.xhyd` 后 `HugePages_Free = 16500/16500`、`VmSwap = 0 kB`。
+- **落盘证据路径**：`logs/r3b_base_stress{,_srv,_mon}.log`、`logs/r3b_spec_290k_gate1_{build,sha,ldd,kernels}.log`、`logs/r3b_spec_290k_g2_{qsa,hydration,ppl,ppl_build,e2e_mtp}.log`、`logs/r3b_spec_290k_g3_{r1,r2}_{ab,srv,mon}.log`、`logs/r3b_spec_290k_g3_determinism.log`、`logs/r3b_spec_290k_g3_stress{,_srv,_mon}.log`。

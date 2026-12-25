@@ -303,6 +303,16 @@ bool apply_config_kv(const std::string& raw_key,
             return set_err(err_out, "Invalid XCAL_MTP_MIN_P [0..1]: " + val);
         }
         cfg->mtp.draft_min_p_threshold = f32;
+    } else if (key == "XCAL_MTP_EXT_PREV_MIN_P") {
+        if (!parse_f32_str(val, &f32) || f32 < 0.0f || f32 > 1.0f) {
+            return set_err(err_out, "Invalid XCAL_MTP_EXT_PREV_MIN_P [0..1]: " + val);
+        }
+        cfg->mtp.draft_ext_prev_min_p = f32;
+    } else if (key == "XCAL_MTP_EXT_MIN_P") {
+        if (!parse_f32_str(val, &f32) || f32 < 0.0f || f32 > 1.0f) {
+            return set_err(err_out, "Invalid XCAL_MTP_EXT_MIN_P [0..1]: " + val);
+        }
+        cfg->mtp.draft_ext_min_p = f32;
     } else if (key == "XCAL_MTP_GPU_EXPERT_SLOTS") {
         if (!parse_u32_str(val, &u32) || u32 > kNumExperts) {
             return set_err(err_out, "Invalid XCAL_MTP_GPU_EXPERT_SLOTS (0..256): " + val);
@@ -638,11 +648,21 @@ bool parse_server_cli_args(int argc,
                 return set_err(err_out, "Invalid --draft-steps (0..3)");
             }
             cfg->mtp.max_draft_steps = u32;
-        } else if (arg == "--draft-min-p") {
+            } else if (arg == "--draft-min-p") {
             if (!require_next(i, arg, &val) || !parse_f32_str(val, &f32) || f32 < 0.0f || f32 > 1.0f) {
                 return set_err(err_out, "Invalid --draft-min-p [0..1]");
             }
             cfg->mtp.draft_min_p_threshold = f32;
+        } else if (arg == "--draft-ext-prev-min-p") {
+            if (!require_next(i, arg, &val) || !parse_f32_str(val, &f32) || f32 < 0.0f || f32 > 1.0f) {
+                return set_err(err_out, "Invalid --draft-ext-prev-min-p [0..1]");
+            }
+            cfg->mtp.draft_ext_prev_min_p = f32;
+        } else if (arg == "--draft-ext-min-p") {
+            if (!require_next(i, arg, &val) || !parse_f32_str(val, &f32) || f32 < 0.0f || f32 > 1.0f) {
+                return set_err(err_out, "Invalid --draft-ext-min-p [0..1]");
+            }
+            cfg->mtp.draft_ext_min_p = f32;
         } else if (arg == "--mtp-gpu-slots") {
             if (!require_next(i, arg, &val) || !parse_u32_str(val, &u32) || u32 > kNumExperts) {
                 return set_err(err_out, "Invalid --mtp-gpu-slots (0..256)");

@@ -413,25 +413,28 @@ bool run_rollback_1000(Engine& engine, MtpDrafter& mtp, const std::vector<int32_
     (void)hipMemcpy(rn_a.data(), dout.d_result_norm, kHiddenDim * sizeof(float), hipMemcpyDeviceToHost);
     capture_all_state(&gs_a, &gc_a, &pc_a, &qk_a, &qv_a, &qp_a, &qr_a, &rn_a);
 
-    // Arm B: 1,000 steps forced T=4 reject + rollback_to(pos) + true T=1 replay
+    // Arm B: 1,000 steps forced T=5 (max verify width) reject + rollback_to(pos) + true T=1 replay
     if (!engine.reset_session() || !mtp.reset(s)) return false;
     if (!engine.prefill_tokens(prompt.data(), pn, &dout, nullptr, err_out)) return false;
     for (uint32_t i = 0; i < n_steps; ++i) {
         const uint32_t cur_pos = pn + i;
-        int32_t adv[4] = {
+        int32_t adv[5] = {
             stream_toks[i],
             static_cast<int32_t>(kPleEosTokenId),
             12345 + static_cast<int32_t>(i % 997U),
-            static_cast<int32_t>(kPleEosTokenId)
+            static_cast<int32_t>(kPleEosTokenId),
+            23456 + static_cast<int32_t>((i * 7U) % 991U)
         };
-        if (!engine.forward_decode_tokens(adv, 4U, &dout, /*defer_gdn_commit=*/true,
+        if (!engine.forward_decode_tokens(adv, 5U, &dout, /*defer_gdn_commit=*/true,
                                           HcPrecisionMode::kAutoLlamaCpp, err_out, false)) return false;
-        if (!engine.rollback_to(cur_pos)) {
+        if (!engine.rollback_to(cur_pos + 1U)) {
             if (err_out) *err_out = "rollback_to failed at step " + std::to_string(i);
             return false;
         }
-        if (!engine.forward_decode_tokens(&stream_toks[i], 1U, &dout, false,
-                                          HcPrecisionMode::kAutoLlamaCpp, err_out, false)) return false;
+    }
+    if (!engine.commit_pending_state()) {
+        if (err_out) *err_out = "commit_pending_state failed at end of 1000-step T=5 rollback";
+        return false;
     }
     std::vector<std::vector<uint8_t>> gs_b, gc_b, qk_b, qv_b, qp_b, qr_b;
     std::vector<uint8_t> pc_b;

@@ -260,7 +260,7 @@ XCAL_ALWAYS_INLINE void dot_8rows_vnni(const int8_t* const qs_ptrs[8],
                 acc[0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(comp), scale, acc[0]);
             } else {
                 __m256i bias128;
-                if constexpr (K_TOK <= 4) {
+                if constexpr (K_TOK <= 5) {
                     // DDR4-3200 is 100% bandwidth-bound on 6P+8E: compute 128*w_sum in-register once
                     // across all K_TOK tokens to save 196 KiB/expert of DRAM wsum traffic (bit-identical!).
                     (void)pre_tiled_wsum;

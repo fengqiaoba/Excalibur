@@ -3221,29 +3221,28 @@ hipError_t launch_qsa_attn_partA_graph_gpu(const float* d_res_hc_in,
     return hipSuccess;
 }
 
-struct ColdKvGatherJob {
+struct ColdKvGather14Job {
     const uint32_t* u_beg = nullptr;
     std::size_t n_blks = 0;
     std::size_t blk_bytes = 0;
-    const uint8_t* src_k = nullptr;
-    const uint8_t* src_v = nullptr;
-    uint8_t* dst_k = nullptr;
-    uint8_t* dst_v = nullptr;
+    const uint8_t* src_kv = nullptr;
+    uint8_t* dst_kv = nullptr;
     uint32_t blks_per_tile = 16U;
+    uint32_t total_tiles = 0;
+    XCAL_CACHELINE_ALIGN std::atomic<uint32_t> next_tile{0};
 };
 
-void cold_kv_gather_tile_worker(uint32_t tile_idx, uint32_t, bool, void* vctx) noexcept {
-    const auto* j = static_cast<const ColdKvGatherJob*>(vctx);
-    const std::size_t b0 = static_cast<std::size_t>(tile_idx) * j->blks_per_tile;
-    const std::size_t b1 = std::min(j->n_blks, b0 + j->blks_per_tile);
+void cold_kv_gather14_worker(uint32_t, bool, void* vctx) noexcept {
+    auto* j = static_cast<ColdKvGather14Job*>(vctx);
     const std::size_t blk_bytes = j->blk_bytes;
-    for (std::size_t bi = b0; bi < b1; ++bi) {
-        const std::size_t src_b = static_cast<std::size_t>(j->u_beg[bi]) * blk_bytes;
-        if (j->dst_k != nullptr) {
-            std::memcpy(j->dst_k + bi * blk_bytes, j->src_k + src_b, blk_bytes);
-        }
-        if (j->dst_v != nullptr) {
-            std::memcpy(j->dst_v + bi * blk_bytes, j->src_v + src_b, blk_bytes);
+    while (true) {
+        const uint32_t tile = j->next_tile.fetch_add(1U, std::memory_order_relaxed);
+        if (tile >= j->total_tiles) break;
+        const std::size_t b0 = static_cast<std::size_t>(tile) * j->blks_per_tile;
+        const std::size_t b1 = std::min(j->n_blks, b0 + j->blks_per_tile);
+        for (std::size_t bi = b0; bi < b1; ++bi) {
+            const std::size_t src_b = static_cast<std::size_t>(j->u_beg[bi]) * blk_bytes;
+            std::memcpy(j->dst_kv + bi * blk_bytes, j->src_kv + src_b, blk_bytes);
         }
     }
 }
@@ -3253,9 +3252,10 @@ hipError_t stage_qsa_cold_kv_host_fast(uint32_t n_tokens,
                                        QsaDecodeWorkspaceGpu& ws,
                                        const QsaGraphBucketSpec& bspec,
                                        uint32_t host_start_pos,
-                                       bool vis_already_in_pinned,
+                                       bool topk_already_in_pinned,
+                                       int32_t* h_topk_pinned,
                                        int32_t* h_vis_pinned,
-                                       uint32_t* h_cnt_pinned,
+                                       std::size_t safe_bounce_bytes,
                                        CpuThreadPool* pool,
                                        std::vector<uint8_t>* h_stage_scratch,
                                        const fp16_t** out_eff_host_k,
@@ -3270,96 +3270,130 @@ hipError_t stage_qsa_cold_kv_host_fast(uint32_t n_tokens,
     if (bspec.is_sparse && host_win_min > 0U && eff_host_k == nullptr &&
         kv_cache.h_k_host_kv != nullptr && kv_cache.h_v_host_kv != nullptr &&
         kv_cache.d_cold_kv_slab != nullptr && kv_cache.cold_kv_slab_bytes >= 16384U) {
+        const std::size_t topk_count = static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks;
         const std::size_t vis_count = static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells;
+        std::array<int32_t, kMaxVerifyTokens * kIndexerTopKBlocks> h_topk_stack{};
         std::array<int32_t, kMaxVerifyTokens * kQsaMaxSelectedCells> h_vis_stack{};
-        std::array<uint32_t, kMaxVerifyTokens> h_cnt_stack{};
+        int32_t* h_topk = (h_topk_pinned != nullptr) ? h_topk_pinned : h_topk_stack.data();
         int32_t* h_vis = (h_vis_pinned != nullptr) ? h_vis_pinned : h_vis_stack.data();
-        uint32_t* h_cnt = (h_cnt_pinned != nullptr) ? h_cnt_pinned : h_cnt_stack.data();
-        if (!vis_already_in_pinned) {
+
+        if (!topk_already_in_pinned) {
             XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                h_vis, ws.d_vis_cells, vis_count * sizeof(int32_t),
-                hipMemcpyDeviceToHost, stream));
-            XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                h_cnt, ws.d_vis_counts, static_cast<std::size_t>(n_tokens) * sizeof(uint32_t),
+                h_topk, ws.d_topk_pools, topk_count * sizeof(int32_t),
                 hipMemcpyDeviceToHost, stream));
             XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
         }
 
         const std::size_t kCellBytes = kv_cell_bytes(kv_cache.kv_precision);
         const std::size_t kBlkBytes = kIndexerPoolStride * kCellBytes;
-        const uint32_t max_cold_blks =
-            static_cast<uint32_t>(kv_cache.cold_kv_slab_bytes / (2ULL * kBlkBytes));
-        std::array<uint32_t, kMaxVerifyTokens * kQsaMaxSelectedCells> uniq_arr{};
+        const std::size_t half_slab_off = (kv_cache.cold_kv_slab_bytes / 2ULL) & ~127ULL;
+        const uint32_t max_cold_blks = static_cast<uint32_t>(half_slab_off / kBlkBytes);
+
+        // O(T * 512) linear K-way merge over strictly-sorted ascending topk_pools:
+        // simultaneously deduplicates cold blocks AND builds remapped h_vis with 0 sort / 0 lower_bound!
+        std::array<uint32_t, kMaxVerifyTokens * kIndexerTopKBlocks> uniq_arr{};
+        const uint32_t cold_pool_end = (host_win_min + 3U) >> 2U;
+        uint32_t ptr[kMaxVerifyTokens]{};
         uint32_t uniq_n = 0U;
-        for (uint32_t t = 0; t < n_tokens; ++t) {
-            const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
-            int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
-            uint32_t prev_b = 0xffffffffU;
-            for (uint32_t i = 0; i < n_vis; ++i) {
-                const uint32_t c = static_cast<uint32_t>(row[i]);
-                if (c < host_win_min) {
-                    const uint32_t b = c >> 2U;
-                    if (b != prev_b && uniq_n < uniq_arr.size()) {
-                        uniq_arr[uniq_n++] = b;
-                        prev_b = b;
+
+        if (n_tokens == 1U) {
+            uint32_t i = 0U;
+            for (; i < kIndexerTopKBlocks; ++i) {
+                const uint32_t p = static_cast<uint32_t>(h_topk[i]);
+                if (p >= cold_pool_end) break;
+                const uint32_t slot_blk = uniq_n;
+                uniq_arr[uniq_n++] = p;
+                const uint32_t c0 = p * 4U;
+                for (uint32_t r = 0U; r < 4U; ++r) {
+                    const uint32_t c = c0 + r;
+                    h_vis[i * 4U + r] = (c < host_win_min)
+                                            ? -static_cast<int32_t>(slot_blk * 4U + r + 1U)
+                                            : static_cast<int32_t>(c);
+                }
+            }
+            ptr[0] = i;
+        } else {
+            while (true) {
+                uint32_t min_p = cold_pool_end;
+                for (uint32_t t = 0U; t < n_tokens; ++t) {
+                    if (ptr[t] < kIndexerTopKBlocks) {
+                        const uint32_t p = static_cast<uint32_t>(h_topk[t * kIndexerTopKBlocks + ptr[t]]);
+                        if (p < min_p) min_p = p;
+                    }
+                }
+                if (min_p >= cold_pool_end) break;
+                const uint32_t slot_blk = uniq_n;
+                uniq_arr[uniq_n++] = min_p;
+                const uint32_t c0 = min_p * 4U;
+                for (uint32_t t = 0U; t < n_tokens; ++t) {
+                    if (ptr[t] < kIndexerTopKBlocks &&
+                        static_cast<uint32_t>(h_topk[t * kIndexerTopKBlocks + ptr[t]]) == min_p) {
+                        const uint32_t idx = ptr[t]++;
+                        int32_t* dst = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells + idx * 4U;
+                        for (uint32_t r = 0U; r < 4U; ++r) {
+                            const uint32_t c = c0 + r;
+                            dst[r] = (c < host_win_min)
+                                         ? -static_cast<int32_t>(slot_blk * 4U + r + 1U)
+                                         : static_cast<int32_t>(c);
+                        }
                     }
                 }
             }
         }
+
         if (uniq_n > 0U) {
-            uint32_t* u_beg = uniq_arr.data();
-            uint32_t* u_end = u_beg + uniq_n;
-            std::sort(u_beg, u_end);
-            u_end = std::unique(u_beg, u_end);
-            const std::size_t n_blks = static_cast<std::size_t>(u_end - u_beg);
-            if (n_blks > max_cold_blks) {
+            if (uniq_n > max_cold_blks) {
                 return hipErrorOutOfMemory;
             }
+            const std::size_t n_blks = uniq_n;
             const std::size_t plane_bytes = n_blks * kBlkBytes;
+            const std::size_t plane_aligned = align_up(plane_bytes, 128U);
             auto* d_slab_k = static_cast<fp16_t*>(kv_cache.d_cold_kv_slab);
             auto* d_slab_v = reinterpret_cast<fp16_t*>(
-                static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + align_up(plane_bytes, 128U));
+                static_cast<uint8_t*>(kv_cache.d_cold_kv_slab) + half_slab_off);
             auto* bounce = static_cast<uint8_t*>(kv_cache.h_bounce_pinned);
-            const std::size_t bounce_blks =
-                (bounce != nullptr) ? (kv_cache.bounce_bytes / kBlkBytes) : 0ULL;
+            const std::size_t avail_bounce =
+                (safe_bounce_bytes > 0U && safe_bounce_bytes <= kv_cache.bounce_bytes)
+                    ? safe_bounce_bytes
+                    : kv_cache.bounce_bytes;
             const auto* hk_src_b = reinterpret_cast<const uint8_t*>(kv_cache.h_k_host_kv);
             const auto* hv_src_b = reinterpret_cast<const uint8_t*>(kv_cache.h_v_host_kv);
 
-            auto run_gather = [&](uint8_t* dst_k, uint8_t* dst_v) {
-                if (pool != nullptr && n_blks >= 32U) {
-                    ColdKvGatherJob job{u_beg, n_blks, kBlkBytes,
-                                        hk_src_b, hv_src_b,
-                                        dst_k, dst_v, 16U};
-                    const uint32_t n_tiles = static_cast<uint32_t>((n_blks + 15U) / 16U);
-                    pool->run_tiles(cold_kv_gather_tile_worker, &job, n_tiles);
+            auto run_gather_plane = [&](const uint8_t* src_kv, uint8_t* dst_kv) {
+                if (pool != nullptr && pool->is_running() && n_blks >= 32U) {
+                    ColdKvGather14Job job{};
+                    job.u_beg = uniq_arr.data();
+                    job.n_blks = n_blks;
+                    job.blk_bytes = kBlkBytes;
+                    job.src_kv = src_kv;
+                    job.dst_kv = dst_kv;
+                    job.blks_per_tile = 16U;
+                    job.total_tiles = static_cast<uint32_t>((n_blks + 15U) / 16U);
+                    pool->run_custom_with_caller(&cold_kv_gather14_worker, &job);
                 } else {
                     for (std::size_t bi = 0; bi < n_blks; ++bi) {
-                        const std::size_t src_b = static_cast<std::size_t>(u_beg[bi]) * kBlkBytes;
-                        if (dst_k != nullptr) {
-                            std::memcpy(dst_k + bi * kBlkBytes, hk_src_b + src_b, kBlkBytes);
-                        }
-                        if (dst_v != nullptr) {
-                            std::memcpy(dst_v + bi * kBlkBytes, hv_src_b + src_b, kBlkBytes);
-                        }
+                        const std::size_t src_b = static_cast<std::size_t>(uniq_arr[bi]) * kBlkBytes;
+                        std::memcpy(dst_kv + bi * kBlkBytes, src_kv + src_b, kBlkBytes);
                     }
                 }
             };
 
-            if (bounce != nullptr && bounce_blks >= 2U * n_blks) {
+            // Pipeline: 14-core K gather -> H2D K -> 14-core V gather (overlaps K DMA!) -> H2D V!
+            if (bounce != nullptr && avail_bounce >= 2ULL * plane_aligned) {
                 uint8_t* bk = bounce;
-                uint8_t* bv = bounce + plane_bytes;
-                run_gather(bk, bv);
+                uint8_t* bv = bounce + plane_aligned;
+                run_gather_plane(hk_src_b, bk);
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_k, bk, plane_bytes, hipMemcpyHostToDevice, stream));
+                run_gather_plane(hv_src_b, bv);
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_v, bv, plane_bytes, hipMemcpyHostToDevice, stream));
-            } else if (bounce != nullptr && bounce_blks >= n_blks) {
-                // Full 27.6 GB/s pinned H2D per plane (2x faster than pageable staging!)
-                run_gather(bounce, nullptr);
+            } else if (bounce != nullptr && avail_bounce >= plane_aligned) {
+                run_gather_plane(hk_src_b, bounce);
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_k, bounce, plane_bytes, hipMemcpyHostToDevice, stream));
                 XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
-                run_gather(nullptr, bounce);
+                run_gather_plane(hv_src_b, bounce);
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_v, bounce, plane_bytes, hipMemcpyHostToDevice, stream));
             } else if (h_stage_scratch != nullptr) {
@@ -3368,43 +3402,17 @@ hipError_t stage_qsa_cold_kv_host_fast(uint32_t n_tokens,
                 }
                 uint8_t* sk = h_stage_scratch->data();
                 uint8_t* sv = sk + plane_bytes;
-                run_gather(sk, nullptr);
+                run_gather_plane(hk_src_b, sk);
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_k, sk, plane_bytes, hipMemcpyHostToDevice, stream));
-                run_gather(nullptr, sv);
+                run_gather_plane(hv_src_b, sv);
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
                     d_slab_v, sv, plane_bytes, hipMemcpyHostToDevice, stream));
-            } else if (bounce != nullptr && bounce_blks > 0U) {
-                auto copy_plane = [&](const uint8_t* h_src_kv, fp16_t* d_dst_slab,
-                                      bool sync_last) -> hipError_t {
-                    std::size_t off_b = 0U;
-                    while (off_b < n_blks) {
-                        const std::size_t cnt_b = std::min(bounce_blks, n_blks - off_b);
-                        for (std::size_t i = 0; i < cnt_b; ++i) {
-                            const std::size_t src_b =
-                                static_cast<std::size_t>(u_beg[off_b + i]) * kBlkBytes;
-                            std::memcpy(bounce + i * kBlkBytes, h_src_kv + src_b, kBlkBytes);
-                        }
-                        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                            reinterpret_cast<uint8_t*>(d_dst_slab) + off_b * kBlkBytes,
-                            bounce, cnt_b * kBlkBytes, hipMemcpyHostToDevice, stream));
-                        off_b += cnt_b;
-                        if (off_b < n_blks || sync_last) {
-                            XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
-                        }
-                    }
-                    return hipSuccess;
-                };
-                XCAL_HIP_RETURN_IF_ERR(copy_plane(hk_src_b, d_slab_k, /*sync_last=*/true));
-                XCAL_HIP_RETURN_IF_ERR(copy_plane(hv_src_b, d_slab_v, /*sync_last=*/false));
             } else {
                 std::vector<uint8_t> h_stage_k(plane_bytes);
                 std::vector<uint8_t> h_stage_v(plane_bytes);
-                for (std::size_t bi = 0; bi < n_blks; ++bi) {
-                    const std::size_t src_b = static_cast<std::size_t>(u_beg[bi]) * kBlkBytes;
-                    std::memcpy(h_stage_k.data() + bi * kBlkBytes, hk_src_b + src_b, kBlkBytes);
-                    std::memcpy(h_stage_v.data() + bi * kBlkBytes, hv_src_b + src_b, kBlkBytes);
-                }
+                run_gather_plane(hk_src_b, h_stage_k.data());
+                run_gather_plane(hv_src_b, h_stage_v.data());
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_slab_k, h_stage_k.data(), plane_bytes,
                                                       hipMemcpyHostToDevice, stream));
                 XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(d_slab_v, h_stage_v.data(), plane_bytes,
@@ -3412,17 +3420,21 @@ hipError_t stage_qsa_cold_kv_host_fast(uint32_t n_tokens,
                 XCAL_HIP_RETURN_IF_ERR(hipStreamSynchronize(stream));
             }
 
-            for (uint32_t t = 0; t < n_tokens; ++t) {
-                const uint32_t n_vis = std::min<uint32_t>(h_cnt[t], kQsaMaxSelectedCells);
+            // Fill remaining hot VRAM cells + tail cells while V DMA transfers over PCIe!
+            for (uint32_t t = 0U; t < n_tokens; ++t) {
                 int32_t* row = h_vis + static_cast<std::size_t>(t) * kQsaMaxSelectedCells;
-                for (uint32_t i = 0; i < n_vis; ++i) {
-                    const uint32_t c = static_cast<uint32_t>(row[i]);
-                    if (c < host_win_min) {
-                        const uint32_t b = c >> 2U;
-                        const uint32_t* it = std::lower_bound(u_beg, u_end, b);
-                        const uint32_t slot = static_cast<uint32_t>(it - u_beg) * 4U + (c & 3U);
-                        row[i] = -static_cast<int32_t>(slot + 1U);
-                    }
+                for (uint32_t i = ptr[t]; i < kIndexerTopKBlocks; ++i) {
+                    const int32_t c0 = h_topk[t * kIndexerTopKBlocks + i] * 4;
+                    row[i * 4U + 0U] = c0;
+                    row[i * 4U + 1U] = c0 + 1;
+                    row[i * 4U + 2U] = c0 + 2;
+                    row[i * 4U + 3U] = c0 + 3;
+                }
+                const uint32_t pos_t = host_start_pos + t;
+                const uint32_t tail_start = ((pos_t + 1U) >> 2U) * 4U;
+                const uint32_t tail_cnt = (pos_t + 1U) - tail_start;
+                for (uint32_t r = 0U; r < tail_cnt; ++r) {
+                    row[kIndexerTopKBlocks * 4U + r] = static_cast<int32_t>(tail_start + r);
                 }
             }
             XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
@@ -3544,7 +3556,7 @@ hipError_t launch_qsa_attn_sublayer_graph_gpu(const float* d_res_hc_in,
     if (stage_cold_host_kv) {
         XCAL_HIP_RETURN_IF_ERR(stage_qsa_cold_kv_host_fast(
             n_tokens, kv_cache, ws, bspec, host_start_pos,
-            false, nullptr, nullptr, nullptr, nullptr, &eff_k, &eff_v, stream));
+            false, nullptr, nullptr, 0U, nullptr, nullptr, &eff_k, &eff_v, stream));
     }
     return launch_qsa_attn_partB_graph_gpu(
         d_res_hc_in, n_tokens, lw, kv_cache, ws, d_ctl, bspec, eff_k, eff_v,
@@ -3556,6 +3568,21 @@ hipError_t launch_qsa_attn_sublayer_graph_gpu(const float* d_res_hc_in,
 // ============================================================================
 // 5. Engine::Impl — Static Arenas, Weight Views, State & HIP Graph Cache
 // ============================================================================
+
+struct LongCtxGraphSet {
+    bool ready = false;
+    std::array<hipGraphExec_t, kNumBackboneQsaLayers + 1U> segs{};
+
+    void destroy() noexcept {
+        for (auto& g : segs) {
+            if (g != nullptr) {
+                (void)hipGraphExecDestroy(g);
+                g = nullptr;
+            }
+        }
+        ready = false;
+    }
+};
 
 struct SegmentedGraphSet {
     bool ready = false;
@@ -3786,8 +3813,9 @@ struct Engine::Impl {
     XCAL_CACHELINE_ALIGN std::array<float, kMaxVerifyTokens * kHiddenDim> h_cpu_out_64b_{};
 
     // Cached HIP Graph executables: indexed by [qsa_bucket][T - 1] for T in {1, 2, 3, 4}
-    std::array<std::array<hipGraphExec_t, 4>, kMaxQsaBuckets> full_graphs_{};
-    std::array<std::array<SegmentedGraphSet, 4>, kMaxQsaBuckets> seg_graphs_{};
+    std::array<std::array<hipGraphExec_t, kMaxVerifyTokens>, kMaxQsaBuckets> full_graphs_{};
+    std::array<std::array<SegmentedGraphSet, kMaxVerifyTokens>, kMaxQsaBuckets> seg_graphs_{};
+    std::array<std::array<LongCtxGraphSet, kMaxVerifyTokens>, kMaxQsaBuckets> long_ctx_graphs_{};
 
     EngineTelemetry telemetry_{};
 
@@ -3812,9 +3840,18 @@ struct Engine::Impl {
         }
     }
 
+    void destroy_long_ctx_graphs() noexcept {
+        for (auto& row : long_ctx_graphs_) {
+            for (auto& lg : row) {
+                lg.destroy();
+            }
+        }
+    }
+
     void destroy_all_graphs() noexcept {
         destroy_full_graphs();
         destroy_seg_graphs();
+        destroy_long_ctx_graphs();
     }
 
     void release() noexcept {
@@ -4287,8 +4324,8 @@ struct Engine::Impl {
     }
 
     bool ensure_full_graph(uint32_t bucket_id, uint32_t n_tokens, std::string* err_out) {
-        if (n_tokens < 1U || n_tokens > 4U || bucket_id >= kMaxQsaBuckets) {
-            return set_err(err_out, "Full HIP Graph supports T in [1..4] and valid QSA bucket");
+        if (n_tokens < 1U || n_tokens > kMaxVerifyTokens || bucket_id >= kMaxQsaBuckets) {
+            return set_err(err_out, "Full HIP Graph supports T in [1..5] and valid QSA bucket");
         }
         hipGraphExec_t& exec = full_graphs_[bucket_id][n_tokens - 1U];
         if (exec != nullptr) {
@@ -4336,8 +4373,8 @@ struct Engine::Impl {
     }
 
     bool ensure_segmented_graphs(uint32_t bucket_id, uint32_t n_tokens, std::string* err_out) {
-        if (n_tokens < 1U || n_tokens > 4U || bucket_id >= kMaxQsaBuckets) {
-            return set_err(err_out, "Segmented HIP Graph supports T in [1..4]");
+        if (n_tokens < 1U || n_tokens > kMaxVerifyTokens || bucket_id >= kMaxQsaBuckets) {
+            return set_err(err_out, "Segmented HIP Graph supports T in [1..5]");
         }
         SegmentedGraphSet& sg = seg_graphs_[bucket_id][n_tokens - 1U];
         if (sg.ready) {
@@ -4396,6 +4433,115 @@ struct Engine::Impl {
 
         sg.ready = true;
         telemetry_.graph_captures += (kNumBackboneLayers + 2U);
+        return true;
+    }
+
+    bool ensure_long_ctx_graphs(uint32_t bucket_id,
+                                uint32_t n_tokens,
+                                int32_t* h_topk_pin,
+                                std::string* err_out) {
+        if (n_tokens < 1U || n_tokens > kMaxVerifyTokens || bucket_id >= kMaxQsaBuckets ||
+            d_decode_cold_kv_slab_ == nullptr || decode_cold_kv_slab_bytes_ < 16384U ||
+            h_topk_pin == nullptr) {
+            return set_err(err_out, "LongCtx HIP Graph invalid parameters");
+        }
+        LongCtxGraphSet& lg = long_ctx_graphs_[bucket_id][n_tokens - 1U];
+        if (lg.ready) {
+            return true;
+        }
+        {
+            std::size_t fv = 0, tv = 0;
+            if (hipMemGetInfo(&fv, &tv) == hipSuccess && fv < 192ULL * 1024 * 1024) {
+                if (stream_compute_ != nullptr) (void)hipStreamSynchronize(stream_compute_);
+                destroy_seg_graphs();
+            }
+        }
+        lg.destroy();
+
+        const QsaGraphBucketSpec bspec = qsa_bucket_by_id(bucket_id);
+        const std::size_t topk_bytes =
+            static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks * sizeof(int32_t);
+        const std::size_t half_slab_off = (decode_cold_kv_slab_bytes_ / 2ULL) & ~127ULL;
+        const auto* d_slab_k = static_cast<const fp16_t*>(d_decode_cold_kv_slab_);
+        const auto* d_slab_v = reinterpret_cast<const fp16_t*>(
+            static_cast<const uint8_t*>(d_decode_cold_kv_slab_) + half_slab_off);
+
+        auto cap_one = [&](hipGraphExec_t* out_exec, auto&& fn) -> bool {
+            if (hipStreamBeginCapture(stream_capture_, hipStreamCaptureModeThreadLocal) != hipSuccess) {
+                return false;
+            }
+            const hipError_t body_st = fn(stream_capture_);
+            hipGraph_t g = nullptr;
+            const hipError_t end_st = hipStreamEndCapture(stream_capture_, &g);
+            if (body_st != hipSuccess || end_st != hipSuccess || g == nullptr) {
+                if (g != nullptr) (void)hipGraphDestroy(g);
+                return false;
+            }
+            const hipError_t inst_st = hipGraphInstantiate(out_exec, g, nullptr, nullptr, 0);
+            (void)hipGraphDestroy(g);
+            return inst_st == hipSuccess && *out_exec != nullptr;
+        };
+
+        auto emit_partA_and_d2h = [&](uint32_t q_il, hipStream_t strm) -> hipError_t {
+            const uint32_t qs = static_cast<uint32_t>(qsa_slot_for_layer(q_il));
+            XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_partA_graph_gpu(
+                d_res_ping_[q_il & 1U], n_tokens, qsa_weights_[qs], qsa_kv_views_[qs],
+                qsa_ws_, d_rebar_step_ctl_, bspec, HcPrecisionMode::kAutoLlamaCpp, strm,
+                d_prefill_round_tmp_, PrefillGemmMode::kDecodeExactFp32));
+            if (bspec.is_sparse) {
+                XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                    h_topk_pin, qsa_ws_.d_topk_pools, topk_bytes,
+                    hipMemcpyDeviceToHost, strm));
+            }
+            return hipSuccess;
+        };
+
+        // Segment 0: hc_init + GDN 0..2 + QSA 3 partA + D2H topk
+        if (!cap_one(&lg.segs[0], [&](hipStream_t strm) -> hipError_t {
+                hipError_t st = hc_init_from_embd_gpu(
+                    d_rebar_tok_embd_, n_tokens, d_res_ping_[0], strm);
+                for (uint32_t il = 0; il < 3U && st == hipSuccess; ++il) {
+                    st = emit_zerosync_layer_gpu(
+                        il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
+                        HcPrecisionMode::kAutoLlamaCpp, /*use_rebar_async_ple=*/true, strm);
+                }
+                if (st == hipSuccess) st = emit_partA_and_d2h(3U, strm);
+                return st;
+            })) {
+            lg.destroy();
+            return set_err(err_out, "Failed capturing LongCtx Seg 0 graph");
+        }
+
+        // Segments 1..10: QSA qs partB+FFN + 3 GDN + (next QSA partA+D2H | LM Head epilog)
+        for (uint32_t qs = 0; qs < kNumBackboneQsaLayers; ++qs) {
+            const uint32_t q_il = qs * 4U + 3U;
+            const uint32_t seg_end = (qs + 1U < kNumBackboneQsaLayers) ? (q_il + 4U) : kNumBackboneLayers;
+            if (!cap_one(&lg.segs[qs + 1U], [&](hipStream_t strm) -> hipError_t {
+                    hipError_t st = emit_qsa_layer_partB_and_ffn_zerosync_gpu(
+                        q_il, d_res_ping_[q_il & 1U], n_tokens, bspec, d_slab_k, d_slab_v,
+                        d_res_ping_[(q_il + 1U) & 1U], HcPrecisionMode::kAutoLlamaCpp, strm);
+                    for (uint32_t il = q_il + 1U; il < seg_end && st == hipSuccess; ++il) {
+                        st = emit_zerosync_layer_gpu(
+                            il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
+                            HcPrecisionMode::kAutoLlamaCpp, /*use_rebar_async_ple=*/true, strm);
+                    }
+                    if (st == hipSuccess) {
+                        if (qs + 1U < kNumBackboneQsaLayers) {
+                            st = emit_partA_and_d2h(q_il + 4U, strm);
+                        } else {
+                            st = emit_head_epilog_gpu(
+                                d_res_ping_[0], n_tokens, /*advance_doorbell_seq=*/true, strm);
+                        }
+                    }
+                    return st;
+                })) {
+                lg.destroy();
+                return set_err(err_out, "Failed capturing LongCtx Seg graph");
+            }
+        }
+
+        lg.ready = true;
+        telemetry_.graph_captures += (kNumBackboneQsaLayers + 1U);
         return true;
     }
 
@@ -4466,7 +4612,7 @@ struct Engine::Impl {
         // ExpertCache LFU staging, PrefillPipeline IO bounce, QSA host-KV bounce, and PrefixCache
         // (PrefillMoeStreamer uses direct coalesced ROCm 10.2 Hugetlb DMA at 24-27 GB/s!).
         {
-            constexpr std::size_t kSharedBounceBytes = 4ULL * 1024 * 1024;
+            constexpr std::size_t kSharedBounceBytes = 8ULL * 1024 * 1024;
             if (!shared_dma_ring_.init(kSharedBounceBytes + 4096U, PinnedMode::kCachedDma)) {
                 release();
                 return set_err(err_out, "Failed to allocate shared bounded pinned DMA ring");
@@ -4977,7 +5123,7 @@ struct Engine::Impl {
 
         if (cfg.pre_capture_hip_graphs) {
             const bool want_seg = (active_mode_ == SchedMode::kZeroSyncSegmented);
-            for (uint32_t kt = 1U; kt <= 4U; ++kt) {
+            for (uint32_t kt = 1U; kt <= kMaxVerifyTokens; ++kt) {
                 const bool ok = want_seg ? ensure_segmented_graphs(0U, kt, err_out)
                                          : ensure_full_graph(0U, kt, err_out);
                 if (!ok) {
@@ -5563,7 +5709,7 @@ struct Engine::Impl {
             compute_lm_head && !head_last_token_only &&
             (pmode == PrefillGemmMode::kDecodeExactFp32) &&
             (hc_prec == HcPrecisionMode::kAutoLlamaCpp) &&
-            (n_tokens >= 1U && n_tokens <= 4U) &&
+            (n_tokens >= 1U && n_tokens <= kMaxVerifyTokens) &&
             (mode == SchedMode::kZeroSyncGraph || mode == SchedMode::kZeroSyncSegmented);
 
         if (can_use_graph) {
@@ -5681,122 +5827,190 @@ struct Engine::Impl {
 
         if (need_cold_kv_sync) {
             uint8_t* dma_base = static_cast<uint8_t*>(shared_dma_ring_.host_base());
+            const std::size_t topk_bytes =
+                static_cast<std::size_t>(n_tokens) * kIndexerTopKBlocks * sizeof(int32_t);
             const std::size_t vis_bytes =
                 static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells * sizeof(int32_t);
-            const std::size_t cnt_bytes = static_cast<std::size_t>(n_tokens) * sizeof(uint32_t);
             const std::size_t ring_cap = shared_dma_ring_.capacity();
-            const std::size_t vis_tail_off =
-                (ring_cap >= 2ULL * kTrunkExpertStrideBytes + 65536ULL)
-                    ? (ring_cap - 65536ULL)
-                    : align_up(kTrunkExpertStrideBytes, 256U);
-            int32_t* h_vis_pin =
-                (dma_base && vis_tail_off + align_up(vis_bytes, 256U) + cnt_bytes <= ring_cap)
-                    ? reinterpret_cast<int32_t*>(dma_base + vis_tail_off)
+            constexpr std::size_t kMetaTailBytes = 65536ULL;
+            const std::size_t meta_base_off =
+                (ring_cap >= kMetaTailBytes + 2ULL * 1024ULL * 1024ULL)
+                    ? (ring_cap - kMetaTailBytes)
+                    : 0ULL;
+            const std::size_t safe_bounce_bytes = (meta_base_off > 0ULL) ? meta_base_off : 0ULL;
+            int32_t* h_topk_pin =
+                (dma_base && meta_base_off > 0ULL &&
+                 align_up(topk_bytes, 256U) + align_up(vis_bytes, 256U) <= kMetaTailBytes)
+                    ? reinterpret_cast<int32_t*>(dma_base + meta_base_off)
                     : nullptr;
-            uint32_t* h_cnt_pin =
-                h_vis_pin ? reinterpret_cast<uint32_t*>(
-                                reinterpret_cast<uint8_t*>(h_vis_pin) + align_up(vis_bytes, 256U))
-                          : nullptr;
+            int32_t* h_vis_pin =
+                h_topk_pin ? reinterpret_cast<int32_t*>(
+                                 reinterpret_cast<uint8_t*>(h_topk_pin) + align_up(topk_bytes, 256U))
+                           : nullptr;
 
-            auto enqueue_qsa_partA_and_d2h = [&](uint32_t q_il) -> hipError_t {
-                const uint32_t qs = static_cast<uint32_t>(qsa_slot_for_layer(q_il));
-                XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_partA_graph_gpu(
-                    d_res_ping_[q_il & 1U], n_tokens, qsa_weights_[qs], qsa_kv_views_[qs],
-                    qsa_ws_, d_rebar_step_ctl_, bspec, hc_prec, stream_compute_,
-                    d_prefill_round_tmp_, pmode));
-                if (bspec.is_sparse && h_vis_pin != nullptr && h_cnt_pin != nullptr) {
-                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                        h_vis_pin, qsa_ws_.d_vis_cells, vis_bytes,
-                        hipMemcpyDeviceToHost, stream_compute_));
-                    XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
-                        h_cnt_pin, qsa_ws_.d_vis_counts, cnt_bytes,
-                        hipMemcpyDeviceToHost, stream_compute_));
-                }
-                return hipSuccess;
-            };
+            const bool can_use_long_graph =
+                compute_lm_head && !head_last_token_only &&
+                (pmode == PrefillGemmMode::kDecodeExactFp32) &&
+                (hc_prec == HcPrecisionMode::kAutoLlamaCpp) &&
+                bspec.is_sparse &&
+                (n_tokens >= 1U && n_tokens <= kMaxVerifyTokens) &&
+                (mode == SchedMode::kZeroSyncGraph || mode == SchedMode::kZeroSyncSegmented) &&
+                (d_decode_cold_kv_slab_ != nullptr) &&
+                (h_topk_pin != nullptr && h_vis_pin != nullptr);
 
-            hipError_t st = hc_init_from_embd_gpu(
-                d_rebar_tok_embd_, n_tokens, d_res_ping_[0], stream_compute_);
-            for (uint32_t il = 0; il < 3U && st == hipSuccess; ++il) {
-                st = emit_zerosync_layer_gpu(
-                    il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
-                    hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
-            }
-            if (st == hipSuccess) {
-                st = enqueue_qsa_partA_and_d2h(3U);
-            }
-            if (st != hipSuccess) {
-                return set_err(err_out, "Long-ctx ZeroSync Segment 0 launch failed");
-            }
-
-            const uint64_t ple_t0 = monotonic_raw_ns();
-            if (!host_embd_.dispatch_ple_async(
-                    tokens, n_tokens, prev_m2, prev_m1, h_pinned_ple_staging_, cpu_pool_)) {
-                return set_err(err_out, "dispatch_ple_async failed");
-            }
-            host_embd_.wait_ple_async(cpu_pool_);
-            doorbell_cpu_post_reply_auto(
-                h_rebar_ple_box_, h_pinned_ple_staging_, emb_bytes,
-                doorbell_make_seq(step_base, 0U), use_rebar_io_);
-            telemetry_.total_cpu_ple_ms += static_cast<double>(monotonic_raw_ns() - ple_t0) * 1e-6;
-
-            for (uint32_t il = 0; il < 3U; ++il) {
-                if (!service_doorbell_layer(il)) {
+            if (can_use_long_graph) {
+                if (!ensure_long_ctx_graphs(bspec.bucket_id, n_tokens, h_topk_pin, err_out)) {
                     return false;
                 }
-            }
+                const LongCtxGraphSet& lg = long_ctx_graphs_[bspec.bucket_id][n_tokens - 1U];
+                if (hipGraphLaunch(lg.segs[0], stream_compute_) != hipSuccess) {
+                    return set_err(err_out, "hipGraphLaunch failed for LongCtx Seg 0");
+                }
 
-            for (uint32_t qs = 0; qs < kNumBackboneQsaLayers; ++qs) {
-                const uint32_t q_il = qs * 4U + 3U;
-                if (hipStreamSynchronize(stream_compute_) != hipSuccess) {
-                    return set_err(err_out, "Long-ctx ZeroSync sync failed before cold KV gather");
+                const uint64_t ple_t0 = monotonic_raw_ns();
+                if (!host_embd_.dispatch_ple_async(
+                        tokens, n_tokens, prev_m2, prev_m1, h_pinned_ple_staging_, cpu_pool_)) {
+                    return set_err(err_out, "dispatch_ple_async failed");
                 }
-                const fp16_t* eff_k = nullptr;
-                const fp16_t* eff_v = nullptr;
-                st = stage_qsa_cold_kv_host_fast(
-                    n_tokens, qsa_kv_views_[qs], qsa_ws_, bspec, start_pos,
-                    /*vis_already_in_pinned=*/(h_vis_pin != nullptr && h_cnt_pin != nullptr),
-                    h_vis_pin, h_cnt_pin, &cpu_pool_, &h_cold_kv_stage_scratch_,
-                    &eff_k, &eff_v, stream_compute_);
-                if (st == hipSuccess) {
-                    st = emit_qsa_layer_partB_and_ffn_zerosync_gpu(
-                        q_il, d_res_ping_[q_il & 1U], n_tokens, bspec, eff_k, eff_v,
-                        d_res_ping_[(q_il + 1U) & 1U], hc_prec, stream_compute_, pmode);
+                host_embd_.wait_ple_async(cpu_pool_);
+                doorbell_cpu_post_reply_auto(
+                    h_rebar_ple_box_, h_pinned_ple_staging_, emb_bytes,
+                    doorbell_make_seq(step_base, 0U), use_rebar_io_);
+                telemetry_.total_cpu_ple_ms += static_cast<double>(monotonic_raw_ns() - ple_t0) * 1e-6;
+
+                for (uint32_t il = 0; il < 3U; ++il) {
+                    if (!service_doorbell_layer(il)) {
+                        return false;
+                    }
                 }
-                const uint32_t seg_end = (qs + 1U < kNumBackboneQsaLayers) ? (q_il + 4U) : kNumBackboneLayers;
-                for (uint32_t il = q_il + 1U; il < seg_end && st == hipSuccess; ++il) {
+
+                for (uint32_t qs = 0; qs < kNumBackboneQsaLayers; ++qs) {
+                    const uint32_t q_il = qs * 4U + 3U;
+                    if (hipStreamSynchronize(stream_compute_) != hipSuccess) {
+                        return set_err(err_out, "LongCtx Graph sync failed before cold KV gather");
+                    }
+                    const fp16_t* eff_k = nullptr;
+                    const fp16_t* eff_v = nullptr;
+                    const hipError_t st = stage_qsa_cold_kv_host_fast(
+                        n_tokens, qsa_kv_views_[qs], qsa_ws_, bspec, start_pos,
+                        /*topk_already_in_pinned=*/true,
+                        h_topk_pin, h_vis_pin, safe_bounce_bytes,
+                        &cpu_pool_, &h_cold_kv_stage_scratch_,
+                        &eff_k, &eff_v, stream_compute_);
+                    if (st != hipSuccess) {
+                        return set_err(err_out, "LongCtx stage_qsa_cold_kv_host_fast failed");
+                    }
+                    if (hipGraphLaunch(lg.segs[qs + 1U], stream_compute_) != hipSuccess) {
+                        return set_err(err_out, "hipGraphLaunch failed for LongCtx Seg");
+                    }
+                    const uint32_t seg_end =
+                        (qs + 1U < kNumBackboneQsaLayers) ? (q_il + 4U) : kNumBackboneLayers;
+                    for (uint32_t il = q_il; il < seg_end; ++il) {
+                        if (!service_doorbell_layer(il)) {
+                            return false;
+                        }
+                    }
+                }
+                ++telemetry_.segmented_graph_launches;
+            } else {
+                auto enqueue_qsa_partA_and_d2h = [&](uint32_t q_il) -> hipError_t {
+                    const uint32_t qs = static_cast<uint32_t>(qsa_slot_for_layer(q_il));
+                    XCAL_HIP_RETURN_IF_ERR(launch_qsa_attn_partA_graph_gpu(
+                        d_res_ping_[q_il & 1U], n_tokens, qsa_weights_[qs], qsa_kv_views_[qs],
+                        qsa_ws_, d_rebar_step_ctl_, bspec, hc_prec, stream_compute_,
+                        d_prefill_round_tmp_, pmode));
+                    if (bspec.is_sparse && h_topk_pin != nullptr) {
+                        XCAL_HIP_RETURN_IF_ERR(hipMemcpyAsync(
+                            h_topk_pin, qsa_ws_.d_topk_pools, topk_bytes,
+                            hipMemcpyDeviceToHost, stream_compute_));
+                    }
+                    return hipSuccess;
+                };
+
+                hipError_t st = hc_init_from_embd_gpu(
+                    d_rebar_tok_embd_, n_tokens, d_res_ping_[0], stream_compute_);
+                for (uint32_t il = 0; il < 3U && st == hipSuccess; ++il) {
                     st = emit_zerosync_layer_gpu(
                         il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
                         hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
                 }
                 if (st == hipSuccess) {
-                    if (qs + 1U < kNumBackboneQsaLayers) {
-                        st = enqueue_qsa_partA_and_d2h(q_il + 4U);
-                    } else if (compute_lm_head) {
-                        const uint32_t head_toks = head_last_token_only ? 1U : n_tokens;
-                        const float* d_head_in =
-                            head_last_token_only
-                                ? (d_res_ping_[0] +
-                                   static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth)
-                                : d_res_ping_[0];
-                        st = emit_head_epilog_gpu(d_head_in, head_toks, true, stream_compute_);
-                    } else {
-                        k_doorbell_advance_step<<<dim3(1), dim3(32), 0, stream_compute_>>>(
-                            doorbells_.device_step_base_seq(), kDoorbellStepStride);
-                        st = hipGetLastError();
-                    }
+                    st = enqueue_qsa_partA_and_d2h(3U);
                 }
                 if (st != hipSuccess) {
-                    return set_err(err_out, "Long-ctx ZeroSync segment launch failed");
+                    return set_err(err_out, "Long-ctx ZeroSync Segment 0 launch failed");
                 }
-                for (uint32_t il = q_il; il < seg_end; ++il) {
+
+                const uint64_t ple_t0 = monotonic_raw_ns();
+                if (!host_embd_.dispatch_ple_async(
+                        tokens, n_tokens, prev_m2, prev_m1, h_pinned_ple_staging_, cpu_pool_)) {
+                    return set_err(err_out, "dispatch_ple_async failed");
+                }
+                host_embd_.wait_ple_async(cpu_pool_);
+                doorbell_cpu_post_reply_auto(
+                    h_rebar_ple_box_, h_pinned_ple_staging_, emb_bytes,
+                    doorbell_make_seq(step_base, 0U), use_rebar_io_);
+                telemetry_.total_cpu_ple_ms += static_cast<double>(monotonic_raw_ns() - ple_t0) * 1e-6;
+
+                for (uint32_t il = 0; il < 3U; ++il) {
                     if (!service_doorbell_layer(il)) {
                         return false;
                     }
                 }
-            }
-            if (compute_lm_head && !head_last_token_only) {
-                ++telemetry_.eager_steps;
+
+                for (uint32_t qs = 0; qs < kNumBackboneQsaLayers; ++qs) {
+                    const uint32_t q_il = qs * 4U + 3U;
+                    if (hipStreamSynchronize(stream_compute_) != hipSuccess) {
+                        return set_err(err_out, "Long-ctx ZeroSync sync failed before cold KV gather");
+                    }
+                    const fp16_t* eff_k = nullptr;
+                    const fp16_t* eff_v = nullptr;
+                    st = stage_qsa_cold_kv_host_fast(
+                        n_tokens, qsa_kv_views_[qs], qsa_ws_, bspec, start_pos,
+                        /*topk_already_in_pinned=*/(h_topk_pin != nullptr),
+                        h_topk_pin, h_vis_pin, safe_bounce_bytes,
+                        &cpu_pool_, &h_cold_kv_stage_scratch_,
+                        &eff_k, &eff_v, stream_compute_);
+                    if (st == hipSuccess) {
+                        st = emit_qsa_layer_partB_and_ffn_zerosync_gpu(
+                            q_il, d_res_ping_[q_il & 1U], n_tokens, bspec, eff_k, eff_v,
+                            d_res_ping_[(q_il + 1U) & 1U], hc_prec, stream_compute_, pmode);
+                    }
+                    const uint32_t seg_end = (qs + 1U < kNumBackboneQsaLayers) ? (q_il + 4U) : kNumBackboneLayers;
+                    for (uint32_t il = q_il + 1U; il < seg_end && st == hipSuccess; ++il) {
+                        st = emit_zerosync_layer_gpu(
+                            il, d_res_ping_[il & 1U], n_tokens, bspec, d_res_ping_[(il + 1U) & 1U],
+                            hc_prec, /*use_rebar_async_ple=*/true, stream_compute_, pmode);
+                    }
+                    if (st == hipSuccess) {
+                        if (qs + 1U < kNumBackboneQsaLayers) {
+                            st = enqueue_qsa_partA_and_d2h(q_il + 4U);
+                        } else if (compute_lm_head) {
+                            const uint32_t head_toks = head_last_token_only ? 1U : n_tokens;
+                            const float* d_head_in =
+                                head_last_token_only
+                                    ? (d_res_ping_[0] +
+                                       static_cast<std::size_t>(n_tokens - 1U) * kHcTotalWidth)
+                                    : d_res_ping_[0];
+                            st = emit_head_epilog_gpu(d_head_in, head_toks, true, stream_compute_);
+                        } else {
+                            k_doorbell_advance_step<<<dim3(1), dim3(32), 0, stream_compute_>>>(
+                                doorbells_.device_step_base_seq(), kDoorbellStepStride);
+                            st = hipGetLastError();
+                        }
+                    }
+                    if (st != hipSuccess) {
+                        return set_err(err_out, "Long-ctx ZeroSync segment launch failed");
+                    }
+                    for (uint32_t il = q_il; il < seg_end; ++il) {
+                        if (!service_doorbell_layer(il)) {
+                            return false;
+                        }
+                    }
+                }
+                if (compute_lm_head && !head_last_token_only) {
+                    ++telemetry_.eager_steps;
+                }
             }
         } else {
             if (can_use_graph && mode == SchedMode::kZeroSyncGraph) {

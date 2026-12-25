@@ -1293,6 +1293,7 @@ bool MtpDrafter::init(const PackLoader& pack,
         kv_cache_.kv_precision = ext_state_mgr_->kv_precision();
         kv_cache_.h_k_host_kv = ext_state_mgr_->host_kv_k_by_slot(kNumBackboneQsaLayers, 0);
         kv_cache_.h_v_host_kv = ext_state_mgr_->host_kv_v_by_slot(kNumBackboneQsaLayers, 0);
+        kv_cache_.cpu_pool = cpu_pool_;
         if (!kv_cache_.d_k_cache || !kv_cache_.d_v_cache || !kv_cache_.d_idx_k_pool ||
             !kv_cache_.d_idx_k_raw || !kv_cache_.d_idx_pos_4d) {
             release();
@@ -2259,7 +2260,8 @@ hipError_t MtpDrafter::forward_step(const int32_t* h_tokens,
                                     float* d_out_logits,
                                     DraftHeadSummary* h_out_summary,
                                     MtpDebugTaps* dbg,
-                                    hipStream_t stream) noexcept {
+                                    hipStream_t stream,
+                                    bool mirror_host_kv) noexcept {
     if (!initialized_ || n_batch == 0U || n_batch > cfg_.max_batch_tokens ||
         h_tokens == nullptr || d_h_prev == nullptr ||
         start_pos + n_batch > kv_cache_.max_seq) {
@@ -2331,7 +2333,7 @@ hipError_t MtpDrafter::forward_step(const int32_t* h_tokens,
         XCAL_HIP_RETURN_IF_ERR(qsa_attention_decode_gpu(
             d_frontier_mixed, start_pos + n_catchup, 1U,
             qsa_w_.attn, kv_cache_, qsa_ws_, qsa_ws_.d_attn_out,
-            nullptr, kRmsNormEps, qdbg, stream));
+            nullptr, kRmsNormEps, qdbg, stream, mirror_host_kv));
         XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(
             d_frontier_res, qsa_ws_.d_attn_out, d_frontier_inj,
             1U, qsa_ws_.d_res_hc_mid, stream));
@@ -2339,7 +2341,7 @@ hipError_t MtpDrafter::forward_step(const int32_t* h_tokens,
         XCAL_HIP_RETURN_IF_ERR(qsa_attention_decode_gpu(
             qsa_ws_.d_cur_mixed, start_pos, n_batch,
             qsa_w_.attn, kv_cache_, qsa_ws_, qsa_ws_.d_attn_out,
-            nullptr, kRmsNormEps, qdbg, stream));
+            nullptr, kRmsNormEps, qdbg, stream, mirror_host_kv));
         XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(
             d_res_hc_batch_, qsa_ws_.d_attn_out, qsa_ws_.d_hc_inject,
             n_batch, qsa_ws_.d_res_hc_mid, stream));
@@ -2518,7 +2520,9 @@ uint32_t MtpDrafter::match_suffix_copy(int32_t anchor_token,
         while (mlen < max_back && token_history_[p - mlen] == token_history_[hist_len - mlen]) {
             ++mlen;
         }
-        if (mlen >= min_n &&
+        const uint32_t dist = hist_len - p;
+        const uint32_t req_n = (dist > 8192U) ? std::max<uint32_t>(min_n, 7U) : min_n;
+        if (mlen >= req_n &&
             (mlen > best_match_len || (mlen == best_match_len && p > best_end_pos))) {
             best_match_len = mlen;
             best_end_pos = p;
@@ -2530,7 +2534,9 @@ uint32_t MtpDrafter::match_suffix_copy(int32_t anchor_token,
     }
 
     const uint32_t avail = hist_len - (best_end_pos + 1U);
-    const uint32_t n_copy = std::min<uint32_t>(max_drafts, avail);
+    const uint32_t cap_by_mlen =
+        (best_match_len >= cfg_.suffix_ext_min_ngram) ? max_drafts : std::min<uint32_t>(max_drafts, 3U);
+    const uint32_t n_copy = std::min<uint32_t>(cap_by_mlen, avail);
     uint32_t emitted = 0U;
     for (uint32_t i = 0; i < n_copy; ++i) {
         const int32_t tok = token_history_[best_end_pos + 1U + i];
@@ -2673,8 +2679,15 @@ bool MtpDrafter::draft(int32_t anchor_token,
     const uint32_t vocab_len = full_vocab ? kVocabSize : kDraftVocab65KSize;
     const uint32_t* h_rmap = full_vocab ? nullptr : h_draft_vocab_65k_;
 
-    // 3. Self-Chained Loop i = 0 .. s_max - 1
+    // 3. Self-Chained Loop i = 0 .. s_max - 1 (with step >= 3 high-confidence adaptive gate)
+    float min_prior_p = 1.0f;
     for (uint32_t step = 0; step < s_max; ++step) {
+        if (step >= 3U && cfg_.draft_ext_prev_min_p > 0.0f &&
+            min_prior_p < cfg_.draft_ext_prev_min_p) {
+            out_proposal->stopped_by_min_p = true;
+            ++telemetry_.min_p_early_stops;
+            break;
+        }
         DraftHeadSummary sum{};
         float* d_h_out = d_chain_h_pingpong_[step & 1U];
 
@@ -2699,13 +2712,16 @@ bool MtpDrafter::draft(int32_t anchor_token,
             if (forward_step(&prev_draft, d_prev_h_mtp, anchor_pos + step, 1U,
                              /*crop_to_last_before_ffn=*/false,
                              full_vocab, d_h_out, d_result_norm_buf_, d_logits_buf_,
-                             &sum, nullptr, stream) != hipSuccess) {
+                             &sum, nullptr, stream, /*mirror_host_kv=*/false) != hipSuccess) {
                 return false;
             }
         }
 
-        // Draft min-p confidence early stop (before accepting low-confidence step token!)
-        if (cfg_.draft_min_p_threshold > 0.0f && sum.p_max < cfg_.draft_min_p_threshold) {
+        // Draft min-p confidence early stop (stricter threshold for extended step >= 3!)
+        const float step_min_p =
+            (step >= 3U) ? std::max(cfg_.draft_min_p_threshold, cfg_.draft_ext_min_p)
+                         : cfg_.draft_min_p_threshold;
+        if (step_min_p > 0.0f && sum.p_max < step_min_p) {
             out_proposal->stopped_by_min_p = true;
             ++telemetry_.min_p_early_stops;
             if (mtp_spec_kv_len_ > mtp_true_kv_len_) {
@@ -2734,6 +2750,9 @@ bool MtpDrafter::draft(int32_t anchor_token,
             chosen_q = draft_q_full_probs_[step][static_cast<uint32_t>(chosen_tok)];
         }
 
+        if (sum.p_max < min_prior_p) {
+            min_prior_p = sum.p_max;
+        }
         out_proposal->tokens[step] = chosen_tok;
         out_proposal->top1_probs[step] = sum.p_max;
         out_proposal->sampled_q_probs[step] = chosen_q;

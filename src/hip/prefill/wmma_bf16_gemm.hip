@@ -662,6 +662,46 @@ bool PrefillBf16Context::init(VramArena& arena, uint32_t max_tokens) {
     return true;
 }
 
+bool PrefillBf16Context::init_deferred(uint32_t max_tokens) {
+    release();
+    if (max_tokens == 0) {
+        return false;
+    }
+    hipblasLtHandle_t h = nullptr;
+    if (hipblasLtCreate(&h) != HIPBLAS_STATUS_SUCCESS || h == nullptr) {
+        return false;
+    }
+    lt_handle_ = reinterpret_cast<void*>(h);
+    max_tokens_ = max_tokens;
+    impl_ = new (std::nothrow) Impl();
+    if (impl_ == nullptr) {
+        release();
+        return false;
+    }
+    return true;
+}
+
+bool PrefillBf16Context::bind_external_vram(void* base,
+                                            std::size_t bytes,
+                                            uint32_t eff_max_tokens) noexcept {
+    if (lt_handle_ == nullptr || base == nullptr || eff_max_tokens == 0U ||
+        bytes < required_vram_bytes(eff_max_tokens)) {
+        return false;
+    }
+    auto* p = static_cast<uint8_t*>(base);
+    const std::size_t lt_b = align_up(kLtWorkspaceBytes, 256);
+    const std::size_t x_b = align_up(static_cast<std::size_t>(eff_max_tokens) * kMaxScratchK * sizeof(bf16_t), 256);
+    const std::size_t y_b = align_up(static_cast<std::size_t>(eff_max_tokens) * kMaxScratchN * sizeof(bf16_t), 256);
+    if (lt_b + x_b + y_b > bytes) {
+        return false;
+    }
+    d_lt_workspace_ = p;
+    d_tmp_x_bf16_ = reinterpret_cast<bf16_t*>(p + lt_b);
+    d_tmp_y_bf16_ = reinterpret_cast<bf16_t*>(p + lt_b + x_b);
+    max_tokens_ = eff_max_tokens;
+    return true;
+}
+
 void PrefillBf16Context::release() noexcept {
     if (impl_ != nullptr) {
         delete impl_;

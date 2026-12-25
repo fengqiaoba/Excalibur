@@ -77,8 +77,18 @@ public:
     PrefillBf16Context(const PrefillBf16Context&) = delete;
     PrefillBf16Context& operator=(const PrefillBf16Context&) = delete;
 
+    static constexpr std::size_t required_vram_bytes(uint32_t max_tokens) noexcept {
+        return align_up(kLtWorkspaceBytes, 256) +
+               align_up(static_cast<std::size_t>(max_tokens) * kMaxScratchK * sizeof(bf16_t), 256) +
+               align_up(static_cast<std::size_t>(max_tokens) * kMaxScratchN * sizeof(bf16_t), 256) +
+               512ULL;
+    }
+
     // Suballocates static 32 MiB hipBLASLt workspace + BF16 cast scratch from VramArena (zero GTT).
     bool init(VramArena& arena, uint32_t max_tokens = kPrefillChunkTokens);
+    // Initializes hipBLASLt handle without allocating VRAM; caller binds external tail VRAM before use.
+    bool init_deferred(uint32_t max_tokens = kPrefillChunkTokens);
+    bool bind_external_vram(void* base, std::size_t bytes, uint32_t eff_max_tokens) noexcept;
     void release() noexcept;
     bool is_initialized() const noexcept { return lt_handle_ != nullptr; }
 

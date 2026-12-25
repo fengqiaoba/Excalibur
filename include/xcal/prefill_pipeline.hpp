@@ -326,16 +326,36 @@ public:
     PrefillPipeline& operator=(const PrefillPipeline&) = delete;
 
     // Exact total VRAM requirement including scratch + BF16 context + 2 x 96 MiB MoE ping-pong.
+    static constexpr bool defers_bf16_vram(const PrefillPipelineConfig& cfg) noexcept {
+        return cfg.defer_scratch_vram_bind && !cfg.run_bf16_bakeoff_on_init;
+    }
+
+    static constexpr std::size_t required_external_scratch_bytes(
+        const PrefillPipelineConfig& cfg,
+        uint32_t eff_chunk,
+        uint32_t eff_ctx,
+        uint32_t eff_macro) noexcept {
+        const std::size_t sc_b =
+            align_up(PrefillScratchLayout::required_vram_bytes(eff_chunk, eff_ctx, eff_macro), 256);
+        const std::size_t bf16_b =
+            defers_bf16_vram(cfg)
+                ? align_up(PrefillBf16Context::required_vram_bytes(eff_chunk), 256)
+                : 0ULL;
+        return sc_b + bf16_b;
+    }
+
     static constexpr std::size_t total_required_vram_bytes(
         const PrefillPipelineConfig& cfg) noexcept {
         const std::size_t bf16_scratch =
-            PrefillBf16Context::kLtWorkspaceBytes +
-            align_up(static_cast<std::size_t>(cfg.max_chunk_tokens) *
-                         PrefillBf16Context::kMaxScratchK * sizeof(bf16_t),
-                     128) +
-            align_up(static_cast<std::size_t>(cfg.max_chunk_tokens) *
-                         PrefillBf16Context::kMaxScratchN * sizeof(bf16_t),
-                     128);
+            defers_bf16_vram(cfg)
+                ? 0ULL
+                : (PrefillBf16Context::kLtWorkspaceBytes +
+                   align_up(static_cast<std::size_t>(cfg.max_chunk_tokens) *
+                                PrefillBf16Context::kMaxScratchK * sizeof(bf16_t),
+                            128) +
+                   align_up(static_cast<std::size_t>(cfg.max_chunk_tokens) *
+                                PrefillBf16Context::kMaxScratchN * sizeof(bf16_t),
+                            128));
         const uint32_t n_vbufs =
             (cfg.streamer_vram_bufs >= 2U && cfg.streamer_vram_bufs <= PrefillMoeStreamer::kMaxVramBufs)
                 ? cfg.streamer_vram_bufs
@@ -357,10 +377,8 @@ public:
                 : align_up(PrefillScratchLayout::required_vram_bytes(
                                cfg.max_chunk_tokens, cfg.max_ctx, eff_macro),
                            128);
-        return scratch_b +
-               align_up(bf16_scratch, 128) +
-               align_up(moe_pingpong, 128) +
-               1024ULL * 1024ULL;  // 1 MiB alignment slack
+        const std::size_t sum = scratch_b + align_up(bf16_scratch, 128) + align_up(moe_pingpong, 128);
+        return (sum == 0ULL) ? 0ULL : (sum + 1024ULL * 1024ULL);  // 1 MiB alignment slack
     }
 
     // Initializes using caller-owned VramArena & PinnedHostArena (zero hidden hipMalloc).
@@ -405,7 +423,17 @@ public:
             (opt_eff_macro >= eff_chunk) ? opt_eff_macro : default_macro;
         const uint32_t eff_ctx = (opt_eff_ctx > 0U && opt_eff_ctx <= cfg_.max_ctx)
                                      ? opt_eff_ctx : cfg_.max_ctx;
-        return scratch_.bind_vram(base, bytes, eff_chunk, eff_ctx, eff_macro);
+        auto* p = static_cast<uint8_t*>(base);
+        std::size_t rem = bytes;
+        if (defers_bf16_vram(cfg_)) {
+            const std::size_t bf16_b = align_up(PrefillBf16Context::required_vram_bytes(eff_chunk), 256);
+            if (p == nullptr || rem < bf16_b || !bf16_ctx_.bind_external_vram(p, bf16_b, eff_chunk)) {
+                return false;
+            }
+            p += bf16_b;
+            rem -= bf16_b;
+        }
+        return scratch_.bind_vram(p, rem, eff_chunk, eff_ctx, eff_macro);
     }
     void bind_external_cold_kv_slab(void* base, std::size_t bytes, CpuThreadPool* cpu_pool) noexcept {
         cold_kv_ctx_.d_ext_cold_slab = base;

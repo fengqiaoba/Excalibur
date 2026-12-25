@@ -260,7 +260,21 @@ XCAL_ALWAYS_INLINE void dot_8rows_vnni(const int8_t* const qs_ptrs[8],
                 acc[0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(comp), scale, acc[0]);
             } else {
                 __m256i bias128;
-                if (pre_tiled_wsum != nullptr) {
+                if constexpr (K_TOK <= 4) {
+                    // DDR4-3200 is 100% bandwidth-bound on 6P+8E: compute 128*w_sum in-register once
+                    // across all K_TOK tokens to save 196 KiB/expert of DRAM wsum traffic (bit-identical!).
+                    (void)pre_tiled_wsum;
+                    (void)has_wsum;
+                    (void)wsum128_T;
+                    bias128 = hsum_8x_epi32(_mm256_dpbusd_avx_epi32(zero, u8_128, w0),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w1),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w2),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w3),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w4),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w5),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w6),
+                                            _mm256_dpbusd_avx_epi32(zero, u8_128, w7));
+                } else if (pre_tiled_wsum != nullptr) {
                     const __m128i ws16 = _mm_loadu_si128(
                         reinterpret_cast<const __m128i*>(pre_tiled_wsum + (b0 + b) * 8U));
                     bias128 = _mm256_slli_epi32(_mm256_cvtepi16_epi32(ws16), 7);
@@ -962,7 +976,9 @@ void run_vnni_q8_moe_impl(const ExpertViewPair* expert_views,
     constexpr uint32_t kP1Tpe = kExpertFfnDim / kP1Pairs;   // 128 tiles/expert
     constexpr uint32_t kP2Rows = 16U;
     constexpr uint32_t kP2Tiles = kHiddenDim / kP2Rows;     // 128 row-block tiles
-    constexpr uint32_t kETailGuard = kNumCpuPoolPWorkers;
+    // 6 P-cores (5 pool + master CPU 0) run ~2x faster than 8 E-cores; guard final 12 tiles
+    // so slow E-cores never grab a straggler tail tile at Stage 1 or Stage 2 boundary.
+    constexpr uint32_t kETailGuard = 12U;
 
     for (uint32_t m = 0; m < num_experts; ++m) {
         ExpertActiveTokens& act = active[m];
@@ -1003,12 +1019,12 @@ void run_vnni_q8_moe_impl(const ExpertViewPair* expert_views,
     job.p1_pairs_per_tile = kP1Pairs;
     job.p1_tiles_per_exp = kP1Tpe;
     job.total_p1_tiles = num_experts * kP1Tpe;
-    job.e_lim_p1 = (job.total_p1_tiles > 16U) ? (job.total_p1_tiles - kETailGuard) : job.total_p1_tiles;
+    job.e_lim_p1 = (job.total_p1_tiles > 24U) ? (job.total_p1_tiles - kETailGuard) : job.total_p1_tiles;
     job.p2_rows_per_tile = kP2Rows;
     job.total_p2_tiles = kP2Tiles;
     job.e_lim_p2 = kP2Tiles - kETailGuard;
 
-    pool.run_custom(moe_two_stage_worker, &job);
+    pool.run_custom_with_caller(moe_two_stage_worker, &job);
 }
 
 }  // namespace

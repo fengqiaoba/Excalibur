@@ -428,7 +428,11 @@ bool PrefillPipeline::init_common(VramArena& vram_arena,
         h_last_logits_ = h_last_logits_buf_.data();
     }
 
-    if (!bf16_ctx_.init(vram_arena, cfg_.max_chunk_tokens)) {
+    if (defers_bf16_vram(cfg_)) {
+        if (!bf16_ctx_.init_deferred(cfg_.max_chunk_tokens)) {
+            return set_err(err_out, "PrefillPipeline: PrefillBf16Context::init_deferred failed");
+        }
+    } else if (!bf16_ctx_.init(vram_arena, cfg_.max_chunk_tokens)) {
         return set_err(err_out, "PrefillPipeline: PrefillBf16Context::init failed");
     }
     if (cfg_.run_bf16_bakeoff_on_init && !bf16_ctx_.run_qwen4_bakeoff(vram_arena, nullptr)) {
@@ -505,7 +509,8 @@ bool PrefillPipeline::init(const PrefillPipelineConfig& cfg, std::string* err_ou
     cfg_ = cfg;
     const std::size_t vram_bytes = total_required_vram_bytes(cfg_);
 
-    if (!owned_vram_.init(vram_bytes, VramAllocMode::kDeviceFast, cfg_.vram_safety_margin_bytes)) {
+    if (vram_bytes > 0ULL &&
+        !owned_vram_.init(vram_bytes, VramAllocMode::kDeviceFast, cfg_.vram_safety_margin_bytes)) {
         return set_err(err_out, "PrefillPipeline: VramArena::init failed");
     }
     PinnedHostArena* opt_pinned = nullptr;

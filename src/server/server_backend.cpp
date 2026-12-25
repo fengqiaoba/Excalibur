@@ -410,9 +410,11 @@ ServerConfig ServerConfig::make_default() noexcept {
     cfg.engine.lfu_batch_max_swaps = 20U;
     cfg.engine.lfu_decay_num_256 = 248U;
     cfg.engine.include_mtp_kv_layer = true;
+    cfg.engine.vram_safety_margin_bytes = 192ULL * 1024ULL * 1024ULL;
     cfg.engine.extra_vram_reserve_bytes = 64ULL * 1024ULL * 1024ULL;
 
     cfg.mtp.kv_precision = KvPrecision::kInt8;
+    cfg.mtp.vram_safety_margin_bytes = 176ULL * 1024ULL * 1024ULL;
     cfg.mtp.max_draft_steps = kMaxDraftSteps;
     cfg.mtp.use_draft_vocab_65k = true;
     cfg.mtp.enable_suffix_copy = true;

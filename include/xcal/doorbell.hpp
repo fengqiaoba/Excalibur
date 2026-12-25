@@ -129,7 +129,7 @@ inline bool doorbell_cpu_wait_layer(LayerDoorbell* h_bell,
                 return true;
             }
             // Control bit 0 == 0 -> C0.1 rapid-wakeup light power/clock throttle
-            _umwait(0, rdtsc_now() + umwait_cycles);
+            _umwait(1, rdtsc_now() + umwait_cycles);
         } else {
             _mm_pause();
         }
@@ -297,8 +297,11 @@ __global__ __launch_bounds__(256, 4) void k_doorbell_signal_from_partition(
     if (n_miss > 0U && d_act_box != nullptr) {
         const uint32_t total_elems = n_tok * kHiddenDim;
         if (d_act_f32 != nullptr) {
-            for (uint32_t i = tid; i < total_elems; i += 256U) {
-                d_act_box->x_f32[i] = d_act_f32[i];
+            const uint32_t vec4_cnt = total_elems >> 2U;
+            const auto* src4 = reinterpret_cast<const float4*>(d_act_f32);
+            auto* dst4 = reinterpret_cast<float4*>(d_act_box->x_f32);
+            for (uint32_t i = tid; i < vec4_cnt; i += 256U) {
+                dst4[i] = src4[i];
             }
         }
         if (d_act_q8 != nullptr) {

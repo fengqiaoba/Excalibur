@@ -200,10 +200,22 @@ void launch_bf16_ntok(const bf16_t* d_w_bf16,
                       float* d_out_f32,
                       const uint32_t* d_row_map,
                       hipStream_t stream) noexcept {
-    if ((cols & 255U) == 0U && cols >= 512U) {
-        constexpr uint32_t kRowsPerWg = 256U / 32U;
-        const uint32_t grid_x = (out_rows + kRowsPerWg - 1U) / kRowsPerWg;
-        k_gemv_bf16_nol_k4_w32<256, NTok>
+    if ((cols & 2047U) == 0U && cols >= 4096U) {
+        k_gemv_bf16_sk_w32<8, NTok>
+            <<<dim3(out_rows), dim3(256), 0, stream>>>(
+                d_w_bf16, cols, out_rows, d_x_f32, d_out_f32, d_row_map);
+        return;
+    }
+    if ((cols & 1023U) == 0U && cols >= 2048U) {
+        const uint32_t grid_x = (out_rows + 1U) / 2U;
+        k_gemv_bf16_sk_w32<4, NTok>
+            <<<dim3(grid_x), dim3(256), 0, stream>>>(
+                d_w_bf16, cols, out_rows, d_x_f32, d_out_f32, d_row_map);
+        return;
+    }
+    if ((cols & 511U) == 0U && cols >= 512U) {
+        const uint32_t grid_x = (out_rows + 3U) / 4U;
+        k_gemv_bf16_sk_w32<2, NTok>
             <<<dim3(grid_x), dim3(256), 0, stream>>>(
                 d_w_bf16, cols, out_rows, d_x_f32, d_out_f32, d_row_map);
         return;

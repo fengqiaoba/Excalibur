@@ -127,7 +127,8 @@ void ExpertCache::lfu_worker_loop() noexcept {
     if (ncpu > 1) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
-        CPU_SET(static_cast<int>(ncpu - 1), &cpuset);  // Pin background SDMA helper to last E-core
+        const int lfu_cpu = (ncpu > kCpuPSmtSiblingCores.back()) ? kCpuPSmtSiblingCores.back() : static_cast<int>(ncpu - 1);
+        CPU_SET(lfu_cpu, &cpuset);  // Pin background SDMA helper off active 6P+8E MoE worker cores
         (void)pthread_setaffinity_np(pthread_self(), sizeof(cpuset), &cpuset);
     }
 #endif

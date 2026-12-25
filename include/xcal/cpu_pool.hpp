@@ -90,6 +90,17 @@ public:
         wait();
     }
 
+    // Dispatches to all 13 pool workers AND immediately executes on calling P-core 0
+    // (0 ns wakeup latency for the 6th 5.3 GHz P-core -> full 6P+8E = 14 physical cores).
+    void run_custom_with_caller(CustomWorkerFn fn, void* ctx) noexcept {
+        wait();
+        dispatch_custom_async(fn, ctx);
+        if (fn != nullptr) {
+            fn(kNumCpuPoolWorkers, /*is_p_core=*/true, ctx);
+        }
+        wait();
+    }
+
     void reset_telemetry() noexcept;
     Telemetry telemetry_snapshot() const noexcept;
     void record_worker_tiles(uint32_t worker_idx, uint64_t count) noexcept {

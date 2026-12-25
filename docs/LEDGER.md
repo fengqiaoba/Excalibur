@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`Stage 3 + Stage 3.5 盲审清零 DONE（4 P1 + 7 P2 + 历史单测 test_runtime_foundations 全清零；16 GiB ReBAR 已开启，MOVDIR64B 40-hop 门铃实测 0.224 ms / 5.61 us/layer；0 编译警告、0 ROCm 7.1 串库、304/304 xcal-server 内核 ScratchSize=0、6/6 定向回归 RC=0、峰值 GTT 41.33 MiB < 64 MiB、VmSwap=0 kB、16500/16500 巨页空闲）`**（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **当前活跃里程碑**：**`Stage 4 · R3-a（ReBAR 16 GiB + 满血 Decode 工程底座）DONE`（无桌面热态 SrvDec 89.54 → 96.20 tok/s [+7.44%]，冷态 SrvDec 78.94 → 87.98 tok/s [+11.45%]，3/5 场景破 101+ tok/s，4K/12K Prefill 同步提速 +9.7%/+8.2%；热专家槽 3,182 → 3,274 [+92]；0 警告、0 ROCm 7.1 串库、320/320 xcal-server 内核 ScratchSize=0、Gate 2 四项回归 RC=0、qwen4_ab_r2 ×2 独立重启 20/20 PASS + 10/10 逐比特确定性 SHA 一致、峰值 GTT 41.33 MiB < 64 MiB、VmSwap=0 kB、16500/16500 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
 - **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=1`, 16 GiB ReBAR)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
@@ -243,3 +243,46 @@
   - **`test_vision_parity`（baseline + dynamic）**：`RC=0`（`[P2-6]` 极端长宽比 `smart_resize <= 4096 & <= 128` PASS；ReBAR 下 `--vision dynamic` vs `--vision off` **`3,321 == 3,321` 零槽损失**；Avalon CPU 对拍 `cos=0.99993136 / 0.99997255`；`GTT=41.33 MiB`, `VmSwap=0 kB`）。
   - **`test_e2e_mtp --kv int8`**：`RC=0`（`rebar=ON`；Gate 2 `1280/1280` ×2 100% 精确；Gate 3 `1,000` 步全拒回滚 `0` 脏位 `rn_rel_L2=0.000e+00`；峰值 `GTT=41.33 MiB`, `VmSwap=0 kB`, 释放后 `HugePages_Free=16500/16500`）。
 - **落盘证据路径**：`logs/stage3_5_fix_{build,ldd,kernels,runtime_foundations,cpu_vnni,hyd_int8,hyd_fp16,vision_baseline,vision_parity,mtp_int8}.log`。
+
+---
+
+### Stage 4 · R3-a — ReBAR 16 GiB + 满血 Decode 高可信工程底座冲刺（`HEAD` 基于 `0846043`，DONE）
+
+- **目标与约束**：保持 `MTP=3` 不改投机算法（自适应 MTP=4~5 与 290K 冷 KV 预取留归 `R3-b`）、不降精度、不改官方脚本，基于 `rocprofv3` 热点剖析逐项独立试错、净收益 `>= +2%` 且全红线 PASS 准入，将无桌面暖态 Decode 由 `0846043` 锁定基线（`89.54 tok/s`，历史桌面态 `88.58 tok/s`）冲入 `95–105+ tok/s`。
+- **关键 Profiling 发现（`0846043` `rocprofv3` Full-40L T=4 图 `34.85 ms`）**：
+  1. `k_doorbell_wait_cpu_reply` `11.85 ms` (34.0%，受 CPU 14600KF T=4 冷专家 VNNI 尾延迟与热专家命中率共同决定)；
+  2. `k_gemv_bf16_nol_k4_w32<256,4>` `6.60 ms` (18.9%，`w_ssm_out/w_out [2048,4096]` 仅跑出 `257–305 GB/s`，`w_qkv_gate` `445 GB/s`)；
+  3. `k_indirect_hot_down_accum_q8s<4>` `2.32 ms` (`257 GB/s`)、`k_hc_mix_fused_mt<4>` `1.41 ms` (`227 GB/s`)、`k_eng_qsa_multi_gemv_bf16_w32<4>` `0.92 ms` (`384 GB/s`)、`k_moe_route_part` + `k_doorbell_signal_from_partition` `1.06 ms`（含 40 次分离启动与标量 4B PCIe 写入）。
+- **逐项保留 / 放弃清单（严格净收益准入）**：
+  - **[保留 · W1] VRAM 头部吃透 + `PrefillBf16Context` 尾部借槽（`+92` 常驻热专家槽：`3,182 → 3,274`）**：
+    - `include/xcal/prefill_ops.hpp`, `src/hip/prefill/wmma_bf16_gemm.hip`, `include/xcal/prefill_pipeline.hpp`, `src/runtime/prefill_pipeline.cpp`, `src/runtime/engine.cpp`：当 `defer_scratch_vram_bind && !run_bf16_bakeoff_on_init` 时，将 `PrefillBf16Context`（`128 MiB` = 32M `lt_workspace` + 32M `tmp_x_bf16` + 64M `tmp_y_bf16`）延迟复用 `ExpertCache` 尾部瞬态借槽，使 `PrefillPipeline::owned_vram_` 归零（`129 MiB → 0 B`），不改动独立单测 `EngineConfig::vram_safety_margin_bytes = 320 MiB`（保证 `test_e2e_mtp` `min_HIP_free = 400 MiB >= 256 MiB` 与 `test_vision_parity` 零槽损失 `3,367 == 3,367`）。
+    - `src/server/server_backend.cpp`, `src/server/main_server.cpp`：仅在 `ServerConfig::make_default()` 收紧 `engine.vram_safety_margin_bytes = 192 MiB`、`mtp.vram_safety_margin_bytes = 176 MiB` 及 `mtp_reserve = 28 MiB + slots * 6 MiB`，服务态热专家槽 `3,182 → 3,274`（单独收益：热态 `89.54 → 92.64 tok/s [+3.46%]`，4K/12K Prefill `+9.5%/+8.3%`）。
+  - **[保留 · W2+W2b] `14600KF` `6P+8E` 全核主线程协同 VNNI/MTP + 无 `wsum` 访存优化 + C0.1 `_umwait` + LFU 核隔离**：
+    - `include/xcal/cpu_pool.hpp`, `src/cpu/vnni_q8_moe.cpp`, `src/runtime/mtp_drafter.cpp`：新增 `CpuThreadPool::run_custom_with_caller` 使 P-Core 0 主线程直接并入 `5P+8E` 共 14 物理核零唤醒延迟并行计算冷专家 VNNI 与 MTP BF16 MoE；P:E 尾延迟守卫调至 `12` tiles；`K_TOK <= 4` 改为寄存器内算 `bias128` 省去每专家 `196 KiB` DDR4 `wsum` 读取。
+    - `include/xcal/doorbell.hpp`, `src/runtime/expert_cache.cpp`：`_umwait(0)` (C0.2) 切 `_umwait(1)` (C0.1) 降唤醒尾延迟；后台 `lfu_worker_loop` 从 MoE 活跃 E 核 `19` 迁至空闲 P 核 SMT 线程 `11`。
+    - 单独实测：`test_cpu_vnni` T=4 co-routed MTP Verify `91.07 → 83.28 us/exp`（`38.86 → 42.49 GB/s`, **`+9.35%`**），983.8 万浮点 0 bit 误码；同 3,274 槽下冷态 `+3.0%`、热态 `92.64 → 94.07 tok/s`（与 W1 10/10 逐比特同 SHA）。
+  - **[保留 · W3bcd+W5+W6] `gfx1101` Decode 核全栈提速（Zero-Loop `SplitK=2/4/8` BF16 GEMV + QSA Multi-GEMV `SplitK=4` + Route+Doorbell 融合与 `float4` PCIe 直写 + 4-Way HotMoE Down + 4-Wave Zero-LDS `HC_UP`）**：
+    - `src/hip/gemv_kernels.cuh`, `src/hip/gemv_decode.hip`, `src/runtime/engine.cpp`：新增 `k_gemv_bf16_sk_w32<SplitK, NTok>`（`cols>=4096` 用 `SplitK=8`、`>=2048` 用 `SplitK=4`、`>=512` 用 `SplitK=2`，每 wave 固定 2×`uint4` 零循环、94–95 VGPR / 16 waves/SIMD 满占用、`T=1..5` 同归约树逐比特一致），实测 `qkv[12288,2048]` `547.6 GB/s`、`out[2048,4096]` `485.0 GB/s`、`qgate[8192,2048]` `560.9 GB/s`；融合 `k_eng_moe_route_part_and_doorbell` 省 40 次启动气泡并改用 `float4` 合并 PCIe 写入；`k_indirect_hot_down_accum_q8s` 升级 128T（512 WG）+ 4 专家流水预取（40 VGPR / 16 waves/SIMD，位精确 `m` 序）；`k_eng_qsa_multi_gemv_bf16_w32` 与 `src/hip/qsa_decode.hip` `k_qsa_multi_gemv_bf16_w32` 升级 `SplitK=4`；`src/hip/hc_kernels.hip` 新增 `k_hc_mix_fused_bf16_4w_mt`（4 waves/coord 零 LDS，微基准 `+20.8%`）。
+  - **[放弃并回滚]**：`3A`（`unpack_bf16x8` 外提致 VGPR 107 降占用 16→12，热态 `94.07→93.68` 回滚）；`W4`（带循环 `SplitK=2` GEMV 致 `db +0.8 ms` 回滚，改由零循环 `SplitK=2/4/8` 取代）；W1 `240 MiB` 余量（`3,259` 槽触发单场景 `DIFF`，回退至 `192 MiB` / `3,274` 槽 `10/10 CONTENT_MATCH`）。
+- **`0846043` 无桌面基线 vs `R3-a` 实测对照表（`qwen4_ab_r2` + `--config deploy/excalibur.conf`）**：
+
+| 指标 | `0846043` 无桌面基线 | `R3-a` Run 1 | `R3-a` Run 2 | 净变化 |
+|---|---:|---:|---:|---:|
+| 常驻热专家槽 (`hot_experts`) | `3,182` | **`3,274`** | **`3,274`** | **`+92` 槽** |
+| **PASS2_HOT `SrvDec` (暖态均值)** | `89.54 tok/s` | **`96.19 tok/s`** | **`96.20 tok/s`** | **`+7.44%`**（较历史 `88.58` **`+8.60%`**） |
+| ├ `short_code` / `json_4k` / `tech_12k` | `94.79` / `90.24` / `100.11` | `84.03` / **`101.14`** / **`102.35`** | `84.04` / **`101.26`** / **`102.41`** | 3/5 场景破 `101+ tok/s` |
+| └ `long_32k` / `turn2_reuse` | `84.53` / `78.02` | **`92.36`** / **`101.06`** | **`92.30`** / **`101.00`** | `+9.2%` / `+29.5%` |
+| **PASS1_COLD `SrvDec` (冷态均值)** | `78.94 tok/s` | **`87.98 tok/s`** | **`87.94 tok/s`** | **`+11.45%`** |
+| **Prefill 4K / 12K / 32K (`PASS1`)** | `3054.1` / `3333.1` / `3532.0` | **`3352.0` / `3606.4` / `3545.6`** | **`3350.8` / `3606.3` / `3543.9`** | **`+9.7%` / `+8.2%` / `+0.4%`** |
+| **`CachedTTFT4` (`PASS2_HOT`)** | `0.165 s` | **`0.161 s`** | **`0.161 s`** | **`-2.4%`** |
+| `mtp-prof` `db` / `eng` / `dr` (`PASS2`) | `13.7–15.9` / `25.1–32.7` / `1.6–3.2 ms` | **`11.5–14.2` / `23.1–25.7` / `2.5–2.7 ms`** | 同左 | GPU/门铃 `-1.5~-2.2 ms/step` |
+| `test_cpu_vnni` T=4 MTP Verify | `91.07 us/exp` (`38.86 GB/s`) | **`83.28 us/exp` (`42.49 GB/s`)** | — | **`+9.35%`**（983.8 万浮点 0 bit 误码） |
+| 峰值 `GTT` / `VmSwap` / 退出巨页 | `41.3 MiB` / `0 kB` / `16500` | **`41.33 MiB` / `0 kB` / `16500`** | **`41.33 MiB` / `0 kB` / `16500`** | 全红线 PASS |
+| 服务态正确性与跨重启确定性 | `10/10 CONTENT_MATCH` | **`10/10 CONTENT_MATCH`** | **`10/10 CONTENT_MATCH`** | **20/20 PASS + 10/10 逐比特同 SHA** |
+
+- **定向门禁验收（100% PASS）**：
+  - **Gate 1（构建与硬件红线）**：0 编译警告/错误；`ldd build/xcal-server` 100% `/opt/rocm/core-10.2/`（`ROCM71_LEAKS=0`）；全部 14 个内嵌 AMDGPU ELF 共 **`320/320` `gfx1101` 内核 `ScratchSize == 0`**；二进制 SHA-256 `b7607702b7fdf51caa401ca63cf00a625b0b764ab5cc7af44ac8b03a8d8acc11`。
+  - **Gate 2（精度/回滚/门铃/动态视觉）**：`test_cpu_vnni` `RC=0`（9,838,592 浮点 0 bit 误码）；`test_runtime_foundations` `RC=0`（ReBAR 40-hop 门铃 median `0.225 ms`）；`test_e2e_mtp --kv int8` `RC=0`（`1280/1280` ×2 + `1,000` 步全拒回滚 0 脏位 `rn_rel_L2=0.000e+00`，`min_HIP_free=400.00 MiB >= 256 MiB`，`peak_GTT=41.33 MiB`）；`test_vision_parity` `RC=0`（`3,367 == 3,367` 零槽损失，`cos=0.99993136 / 0.99997255`，`GTT=41.33 MiB`）。
+  - **Gate 3（服务态确定性 ×2 独立重启）**：`qwen4_ab_r2` 连续 2 遍独立重启 `xcal-server --config deploy/excalibur.conf` 均 `RC=0`，**20/20 PASS + 10/10 跨重启逐比特 SHA 完全一致**；停服后 `HugePages_Free = 16500/16500`、`VmSwap = 0 kB`。
+- **落盘证据路径**：`logs/r3a_rebar_decode_{base_*,gate1_build,gate1_ldd,gate1_kernels,gate2_cpu_vnni,gate2_runtime_foundations,gate2_e2e_mtp,gate2_vision_base,gate2_vision_parity,gate3_r1_*,gate3_r2_*,gate3_determinism}.log`。
+

@@ -733,9 +733,9 @@ void run_cpu_bf16_moe_pool(const Bf16ExpertPtrPair* experts,
     job.p1_pairs_per_tile = (num_experts <= 4U) ? 16U : 32U;
     job.p1_tiles_per_exp = kExpertFfnDim / job.p1_pairs_per_tile;
     job.total_p1_tiles = num_experts * job.p1_tiles_per_exp;
-    job.e_lim_p1 = (job.total_p1_tiles > 12U) ? (job.total_p1_tiles - 8U) : job.total_p1_tiles;
+    job.e_lim_p1 = (job.total_p1_tiles > 20U) ? (job.total_p1_tiles - 12U) : job.total_p1_tiles;
     job.total_p2_tiles = kHiddenDim / 16U;
-    job.e_lim_p2 = 120U;
+    job.e_lim_p2 = 116U;
 
     for (uint32_t m = 0; m < num_experts; ++m) {
         ws.exp_sync[m].p1_rem.store(job.p1_tiles_per_exp, std::memory_order_relaxed);
@@ -743,7 +743,7 @@ void run_cpu_bf16_moe_pool(const Bf16ExpertPtrPair* experts,
     }
 
     if (pool != nullptr && pool->is_running()) {
-        pool->run_custom(&bf16_moe_two_stage_worker, &job);
+        pool->run_custom_with_caller(&bf16_moe_two_stage_worker, &job);
     } else {
         for (uint32_t m = 0; m < num_experts; ++m) {
             float* h_exp = ws.h_fp32.data() + static_cast<std::size_t>(m) * kMaxVerifyTokens * kExpertFfnDim;

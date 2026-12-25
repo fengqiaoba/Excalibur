@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
     // 1. Initialize 40-layer Trunk Engine with headroom for MtpDrafter + blk.40 GPU BF16 slots
     if (cfg.enable_mtp && cfg.mtp.max_draft_steps > 0U) {
         const std::size_t mtp_reserve =
-            64ULL * 1024ULL * 1024ULL +
+            28ULL * 1024ULL * 1024ULL +
             static_cast<std::size_t>(cfg.mtp.num_gpu_expert_slots) * xcal::kMtpExpertBf16StrideBytes;
         if (cfg.engine.extra_vram_reserve_bytes < mtp_reserve) {
             cfg.engine.extra_vram_reserve_bytes = mtp_reserve;

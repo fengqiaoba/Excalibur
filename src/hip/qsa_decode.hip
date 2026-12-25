@@ -395,18 +395,19 @@ __global__ __launch_bounds__(256, 4) void k_qsa_multi_gemv_bf16_w32(
 #if defined(__HIP_DEVICE_COMPILE__)
     static_assert(NTok >= 1 && NTok <= 5);
     constexpr uint32_t kCols = kHiddenDim;  // 2048
-    constexpr uint32_t kLdsTileK = (NTok <= 2) ? 2048U : 1024U;
     constexpr uint32_t kTotalRows = StoreOnly
                                         ? (kAttnKVWidth * 2U + kIndexerDim)  // 1152
                                         : (kAttnQGateWidth + kAttnKVWidth * 2U + kIndexerDim +
                                            (NeedIdxQ ? (kIndexerHeadsQ * kIndexerDim) : 0U));
 
-    __shared__ XCAL_SECTOR_ALIGN float s_x[NTok][kLdsTileK];
+    __shared__ float s_part[2][4][NTok];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
-    const uint32_t vr = blockIdx.x * 8U + wave_id;
+    const uint32_t row_in_wg = wave_id >> 2U;  // 0..1 (2 rows/WG)
+    const uint32_t sk = wave_id & 3U;          // 0..3 (4 waves/row = 512 cols/wave)
+    const uint32_t vr = blockIdx.x * 2U + row_in_wg;
 
     const bf16_t* wr = nullptr;
     float* dst_base = nullptr;
@@ -467,48 +468,43 @@ __global__ __launch_bounds__(256, 4) void k_qsa_multi_gemv_bf16_w32(
         acc[t] = 0.0f;
     }
 
-    for (uint32_t k_base = 0; k_base < kCols; k_base += kLdsTileK) {
-        const uint32_t vec4_cnt = kLdsTileK >> 2U;
+    auto dot8_exact = [](uint4 w, const float* xt, uint32_t c) noexcept -> float {
+        const float4 x0 = *reinterpret_cast<const float4*>(xt + c);
+        const float4 x1 = *reinterpret_cast<const float4*>(xt + c + 4U);
+        float wf[8];
+        unpack_bf16x8(w, wf);
+        float p = 0.0f;
+        p += wf[0] * x0.x; p += wf[1] * x0.y; p += wf[2] * x0.z; p += wf[3] * x0.w;
+        p += wf[4] * x1.x; p += wf[5] * x1.y; p += wf[6] * x1.z; p += wf[7] * x1.w;
+        return p;
+    };
+
+    if (wr != nullptr) {
+        const uint32_t c0 = sk * 512U + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
-            const auto* src_v4 = reinterpret_cast<const float4*>(
-                x_f32 + static_cast<std::size_t>(t) * kCols + k_base);
-            auto* dst_v4 = reinterpret_cast<float4*>(&s_x[t][0]);
-            for (uint32_t i = tid; i < vec4_cnt; i += 256U) {
-                dst_v4[i] = src_v4[i];
-            }
-        }
-        __syncthreads();
-
-        if (wr != nullptr) {
-            #pragma nounroll
-            for (uint32_t k0 = 0; k0 < kLdsTileK; k0 += 256U) {
-                const uint32_t lds_col = k0 + lane * 8U;
-                const uint4 wv = *reinterpret_cast<const uint4*>(wr + k_base + lds_col);
-                float wf[8];
-                unpack_bf16x8(wv, wf);
-
-                #pragma unroll
-                for (int t = 0; t < NTok; ++t) {
-                    const float4 x0 = *reinterpret_cast<const float4*>(&s_x[t][lds_col]);
-                    const float4 x1 = *reinterpret_cast<const float4*>(&s_x[t][lds_col + 4U]);
-                    acc[t] += wf[0] * x0.x + wf[1] * x0.y + wf[2] * x0.z + wf[3] * x0.w +
-                              wf[4] * x1.x + wf[5] * x1.y + wf[6] * x1.z + wf[7] * x1.w;
-                }
-            }
-        }
-        if constexpr (kLdsTileK < kCols) {
-            __syncthreads();
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * kCols;
+            acc[t] += dot8_exact(w0, xt, c0);
+            acc[t] += dot8_exact(w1, xt, c0 + 256U);
         }
     }
 
-    if (wr != nullptr) {
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        const float s = wave32_sum_f32(acc[t]);
+        if (lane == 0U) {
+            s_part[row_in_wg][sk][t] = s;
+        }
+    }
+    __syncthreads();
+    if (wr != nullptr && sk == 0U && lane == 0U) {
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
-            const float sum = wave32_sum_f32(acc[t]);
-            if (lane == 0U) {
-                dst_base[static_cast<std::size_t>(t) * dst_stride + dst_row] = sum;
-            }
+            dst_base[static_cast<std::size_t>(t) * dst_stride + dst_row] =
+                (s_part[row_in_wg][0][t] + s_part[row_in_wg][1][t]) +
+                (s_part[row_in_wg][2][t] + s_part[row_in_wg][3][t]);
         }
     }
 #else
@@ -1405,7 +1401,7 @@ hipError_t launch_qsa_multi_gemv(const QsaAttnWeightsGpu& w,
                                         ? (kAttnKVWidth * 2U + kIndexerDim)
                                         : (kAttnQGateWidth + kAttnKVWidth * 2U + kIndexerDim +
                                            (NeedIdxQ ? (kIndexerHeadsQ * kIndexerDim) : 0U));
-    const uint32_t grid_x = (kTotalRows + 7U) / 8U;
+    const uint32_t grid_x = (kTotalRows + 1U) / 2U;
 
     for (uint32_t t0 = 0; t0 < n_tokens; t0 += 5U) {
         const uint32_t kt = std::min<uint32_t>(5U, n_tokens - t0);

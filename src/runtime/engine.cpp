@@ -262,7 +262,7 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_swiglu_q8(
 }
 
 template <int NTok>
-__global__ __launch_bounds__(256, 4) void k_indirect_hot_down_accum_q8s(
+__global__ __launch_bounds__(128, 4) void k_indirect_hot_down_accum_q8s(
     const uint8_t* __restrict__ d_slots_base,
     const MoeRoutePartition* __restrict__ d_part,
     const int8_t* __restrict__ d_hot_h_qs,
@@ -279,7 +279,7 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_down_accum_q8s(
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
-    const uint32_t row = blockIdx.x * 8U + wave_id;
+    const uint32_t row = blockIdx.x * 4U + wave_id;
     if (row >= kOutRows) {
         return;
     }
@@ -326,30 +326,44 @@ __global__ __launch_bounds__(256, 4) void k_indirect_hot_down_accum_q8s(
         }
     };
 
-    // Zero-LDS, zero-barrier 2-expert pipelined DRAM prefetch (2x MLP, bit-exact sequential m order!)
+    // Zero-LDS, zero-barrier 4-expert pipelined DRAM prefetch (4x MLP, bit-exact sequential m order!)
     uint32_t m = 0U;
-    for (; m + 1U < n_gpu; m += 2U) {
-        const int32_t slot0 = d_part->gpu_vram_slots[m];
-        const int32_t slot1 = d_part->gpu_vram_slots[m + 1U];
-        uint4 wq0{}, wq1{};
-        uint16_t wd0 = 0U, wd1 = 0U;
-        if (slot0 >= 0) {
-            const uint8_t* sb0 = d_slots_base + static_cast<std::size_t>(slot0) * kTrunkExpertStrideBytes;
-            wq0 = *reinterpret_cast<const uint4*>(sb0 + kDownQsOff + row_qs_off);
-            wd0 = reinterpret_cast<const fp16_t*>(sb0 + kDownDOff)[row_d_off].bits;
+    for (; m + 3U < n_gpu; m += 4U) {
+        const int32_t s0 = d_part->gpu_vram_slots[m];
+        const int32_t s1 = d_part->gpu_vram_slots[m + 1U];
+        const int32_t s2 = d_part->gpu_vram_slots[m + 2U];
+        const int32_t s3 = d_part->gpu_vram_slots[m + 3U];
+        uint4 wq0{}, wq1{}, wq2{}, wq3{};
+        uint16_t wd0 = 0U, wd1 = 0U, wd2 = 0U, wd3 = 0U;
+        if (s0 >= 0) {
+            const uint8_t* sb = d_slots_base + static_cast<std::size_t>(s0) * kTrunkExpertStrideBytes;
+            wq0 = *reinterpret_cast<const uint4*>(sb + kDownQsOff + row_qs_off);
+            wd0 = reinterpret_cast<const fp16_t*>(sb + kDownDOff)[row_d_off].bits;
         }
-        if (slot1 >= 0) {
-            const uint8_t* sb1 = d_slots_base + static_cast<std::size_t>(slot1) * kTrunkExpertStrideBytes;
-            wq1 = *reinterpret_cast<const uint4*>(sb1 + kDownQsOff + row_qs_off);
-            wd1 = reinterpret_cast<const fp16_t*>(sb1 + kDownDOff)[row_d_off].bits;
+        if (s1 >= 0) {
+            const uint8_t* sb = d_slots_base + static_cast<std::size_t>(s1) * kTrunkExpertStrideBytes;
+            wq1 = *reinterpret_cast<const uint4*>(sb + kDownQsOff + row_qs_off);
+            wd1 = reinterpret_cast<const fp16_t*>(sb + kDownDOff)[row_d_off].bits;
         }
-        if (slot0 >= 0) accum_one(m, wq0, wd0);
-        if (slot1 >= 0) accum_one(m + 1U, wq1, wd1);
+        if (s2 >= 0) {
+            const uint8_t* sb = d_slots_base + static_cast<std::size_t>(s2) * kTrunkExpertStrideBytes;
+            wq2 = *reinterpret_cast<const uint4*>(sb + kDownQsOff + row_qs_off);
+            wd2 = reinterpret_cast<const fp16_t*>(sb + kDownDOff)[row_d_off].bits;
+        }
+        if (s3 >= 0) {
+            const uint8_t* sb = d_slots_base + static_cast<std::size_t>(s3) * kTrunkExpertStrideBytes;
+            wq3 = *reinterpret_cast<const uint4*>(sb + kDownQsOff + row_qs_off);
+            wd3 = reinterpret_cast<const fp16_t*>(sb + kDownDOff)[row_d_off].bits;
+        }
+        if (s0 >= 0) accum_one(m, wq0, wd0);
+        if (s1 >= 0) accum_one(m + 1U, wq1, wd1);
+        if (s2 >= 0) accum_one(m + 2U, wq2, wd2);
+        if (s3 >= 0) accum_one(m + 3U, wq3, wd3);
     }
-    if (m < n_gpu) {
-        const int32_t slot0 = d_part->gpu_vram_slots[m];
-        if (slot0 >= 0) {
-            const uint8_t* sb0 = d_slots_base + static_cast<std::size_t>(slot0) * kTrunkExpertStrideBytes;
+    for (; m < n_gpu; ++m) {
+        const int32_t s0 = d_part->gpu_vram_slots[m];
+        if (s0 >= 0) {
+            const uint8_t* sb0 = d_slots_base + static_cast<std::size_t>(s0) * kTrunkExpertStrideBytes;
             const uint4 wq0 = *reinterpret_cast<const uint4*>(sb0 + kDownQsOff + row_qs_off);
             const uint16_t wd0 = reinterpret_cast<const fp16_t*>(sb0 + kDownDOff)[row_d_off].bits;
             accum_one(m, wq0, wd0);
@@ -393,7 +407,7 @@ hipError_t launch_indirect_hot_moe_gpu(const uint8_t* d_slots_base,
     const uint32_t max_m = kNumExpertsUsed * n_tokens;
     const dim3 gu_grid(128U, max_m);
     const dim3 sw_grid(2U * n_tokens, max_m);
-    const dim3 dn_grid(256U);
+    const dim3 dn_grid(512U);
 
     auto launch_nt = [&]<int NT>() {
         k_indirect_hot_gate_up_q8s<NT><<<gu_grid, dim3(256), 0, stream>>>(
@@ -405,7 +419,7 @@ hipError_t launch_indirect_hot_moe_gpu(const uint8_t* d_slots_base,
             k_indirect_hot_swiglu_q8<NT, true><<<sw_grid, dim3(256), 0, stream>>>(
                 d_part, d_hot_gu, d_hot_h_qs, d_hot_h_d);
         }
-        k_indirect_hot_down_accum_q8s<NT><<<dn_grid, dim3(256), 0, stream>>>(
+        k_indirect_hot_down_accum_q8s<NT><<<dn_grid, dim3(128), 0, stream>>>(
             d_slots_base, d_part, d_hot_h_qs, d_hot_h_d, d_out_gpu_moe);
     };
 
@@ -1167,6 +1181,217 @@ __global__ __launch_bounds__(256, 4) void k_eng_moe_route_part_bitonic(
 #endif
 }
 
+__global__ __launch_bounds__(256, 4) void k_eng_moe_route_part_and_doorbell(
+    const float* __restrict__ logits_f32,
+    uint32_t n_tokens,
+    const int16_t* __restrict__ vram_slot_map,
+    int32_t* __restrict__ out_topk_ids,
+    float* __restrict__ out_topk_weights,
+    MoeRoutePartition* __restrict__ out_part,
+    const uint64_t* __restrict__ d_step_base_seq,
+    uint32_t layer_id,
+    const float* __restrict__ d_act_f32,
+    LayerDoorbell* __restrict__ d_bell,
+    LayerActBox* __restrict__ d_act_box) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    constexpr float kFp16MinNorm = 6.103515625e-5f;
+    constexpr uint32_t kMaxU = MoeRoutePartition::kMaxUnique;
+    __shared__ int32_t s_topk_ids[kMaxVerifyTokens][kNumExpertsUsed];
+    __shared__ float s_topk_w[kMaxVerifyTokens][kNumExpertsUsed];
+    __shared__ uint16_t s_gpu_wave_cnt[8];
+    __shared__ uint16_t s_cpu_wave_cnt[8];
+    __shared__ uint32_t s_tc_total;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t lane_mask = (1U << lane) - 1U;
+
+    // 1. Parallel Wave32 256-way Softmax + Top-8 (bit-exact with k_moe_route_part)
+    if (wave_id < n_tokens) {
+        const float* tok_logits = logits_f32 + static_cast<std::size_t>(wave_id) * kNumExperts;
+        float vals[8];
+        float vmax = -INFINITY;
+        #pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            const float lv = tok_logits[k * 32U + lane];
+            vals[k] = lv;
+            vmax = fmaxf(vmax, lv);
+        }
+        const float max_logit = wave32_max_f32(vmax);
+
+        float ex_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            const float ex = expf(vals[k] - max_logit);
+            vals[k] = ex;
+            ex_sum += ex;
+        }
+        const float inv_sum = 1.0f / wave32_sum_f32(ex_sum);
+        #pragma unroll
+        for (uint32_t k = 0; k < 8U; ++k) {
+            vals[k] *= inv_sum;
+        }
+
+        int32_t top_ids[kNumExpertsUsed];
+        float top_w[kNumExpertsUsed];
+        #pragma unroll
+        for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
+            float bv = -1.0f;
+            int32_t bi = 0x7fffffff;
+            #pragma unroll
+            for (uint32_t k = 0; k < 8U; ++k) {
+                const float v = vals[k];
+                const int32_t eid = static_cast<int32_t>(k * 32U + lane);
+                if (v > bv || (v == bv && eid < bi)) {
+                    bv = v;
+                    bi = eid;
+                }
+            }
+            wave32_argmax_f32(bv, bi);
+            if (bi < 0) {
+                bi = static_cast<int32_t>(r);
+                bv = 0.0f;
+            }
+            top_ids[r] = bi;
+            top_w[r] = bv;
+            #pragma unroll
+            for (uint32_t k = 0; k < 8U; ++k) {
+                if (static_cast<int32_t>(k * 32U + lane) == bi) {
+                    vals[k] = -1.0f;
+                }
+            }
+        }
+
+        float top_sum = 0.0f;
+        #pragma unroll
+        for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
+            top_sum += top_w[r];
+        }
+        const float inv_denom = 1.0f / fmaxf(top_sum, kFp16MinNorm);
+        if (lane < kNumExpertsUsed) {
+            const int32_t eid = top_ids[lane];
+            const float wn = top_w[lane] * inv_denom;
+            s_topk_ids[wave_id][lane] = eid;
+            s_topk_w[wave_id][lane] = wn;
+            if (out_topk_ids != nullptr) {
+                out_topk_ids[wave_id * kNumExpertsUsed + lane] = eid;
+            }
+            if (out_topk_weights != nullptr) {
+                out_topk_weights[wave_id * kNumExpertsUsed + lane] = wn;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. 256-thread ascending GPU/CPU partition + direct doorbell publication
+    float my_w[kMaxVerifyTokens];
+    #pragma unroll
+    for (uint32_t t = 0; t < kMaxVerifyTokens; ++t) {
+        my_w[t] = 0.0f;
+    }
+    bool active = false;
+    for (uint32_t t = 0; t < n_tokens; ++t) {
+        #pragma unroll
+        for (uint32_t r = 0; r < kNumExpertsUsed; ++r) {
+            if (s_topk_ids[t][r] == static_cast<int32_t>(tid)) {
+                my_w[t] += s_topk_w[t][r];
+                active = true;
+            }
+        }
+    }
+    const int16_t slot = (vram_slot_map != nullptr) ? vram_slot_map[tid] : int16_t{-1};
+    const bool is_gpu = active && (slot >= 0);
+    const bool is_cpu = active && (slot < 0);
+
+    const uint32_t gpu_ballot = static_cast<uint32_t>(__ballot(is_gpu));
+    const uint32_t cpu_ballot = static_cast<uint32_t>(__ballot(is_cpu));
+    if (lane == 0U) {
+        s_gpu_wave_cnt[wave_id] = static_cast<uint16_t>(__popc(gpu_ballot));
+        s_cpu_wave_cnt[wave_id] = static_cast<uint16_t>(__popc(cpu_ballot));
+    }
+    __syncthreads();
+
+    uint32_t gpu_pref = 0U, cpu_pref = 0U;
+    #pragma unroll
+    for (uint32_t w = 0; w < 8U; ++w) {
+        if (w < wave_id) {
+            gpu_pref += s_gpu_wave_cnt[w];
+            cpu_pref += s_cpu_wave_cnt[w];
+        }
+    }
+    if (tid == 0U) {
+        uint32_t tg = 0U, tc = 0U;
+        #pragma unroll
+        for (uint32_t w = 0; w < 8U; ++w) {
+            tg += s_gpu_wave_cnt[w];
+            tc += s_cpu_wave_cnt[w];
+        }
+        out_part->n_tokens = n_tokens;
+        out_part->num_gpu_experts = tg;
+        out_part->num_cpu_experts = tc;
+        out_part->reserved0 = 0U;
+        s_tc_total = tc;
+        d_bell->n_tokens = static_cast<uint16_t>(n_tokens);
+        d_bell->n_miss_unique = static_cast<uint16_t>(tc);
+        d_bell->layer_id = static_cast<uint16_t>(layer_id);
+        d_bell->flags = 0U;
+    }
+
+    if (is_gpu) {
+        const uint32_t m = gpu_pref + __popc(gpu_ballot & lane_mask);
+        if (m < kMaxU) {
+            out_part->gpu_expert_ids[m] = tid;
+            out_part->gpu_vram_slots[m] = static_cast<int32_t>(slot);
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                out_part->gpu_weights[m * n_tokens + t] = my_w[t];
+            }
+        }
+    }
+    if (is_cpu) {
+        const uint32_t m = cpu_pref + __popc(cpu_ballot & lane_mask);
+        if (m < kMaxU) {
+            out_part->cpu_expert_ids[m] = tid;
+            d_bell->miss_expert_ids[m] = static_cast<uint16_t>(tid);
+            for (uint32_t t = 0; t < n_tokens; ++t) {
+                out_part->cpu_weights[m * n_tokens + t] = my_w[t];
+                d_bell->miss_weights[m * n_tokens + t] = my_w[t];
+            }
+        }
+    }
+    out_part->cpu_missed_mask[tid] = is_cpu ? 1U : 0U;
+    if (tid < n_tokens * kNumExpertsUsed) {
+        const uint32_t t = tid / kNumExpertsUsed;
+        const uint32_t r = tid % kNumExpertsUsed;
+        out_part->topk_ids[tid] = s_topk_ids[t][r];
+        out_part->topk_weights[tid] = s_topk_w[t][r];
+    }
+    __syncthreads();
+
+    // 3. Coalesced float4 PCIe burst copy of activations ONLY when n_miss > 0, then ring doorbell!
+    const uint32_t tc = s_tc_total;
+    if (tc > 0U && d_act_box != nullptr && d_act_f32 != nullptr) {
+        const uint32_t vec4_cnt = (n_tokens * kHiddenDim) >> 2U;
+        const auto* src4 = reinterpret_cast<const float4*>(d_act_f32);
+        auto* dst4 = reinterpret_cast<float4*>(d_act_box->x_f32);
+        for (uint32_t i = tid; i < vec4_cnt; i += 256U) {
+            dst4[i] = src4[i];
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    if (tid == 0U) {
+        const uint64_t seq = doorbell_make_seq(*d_step_base_seq, layer_id);
+        doorbell_gpu_store_release(&d_bell->gpu_ready_seq, seq);
+    }
+#else
+    (void)logits_f32; (void)n_tokens; (void)vram_slot_map;
+    (void)out_topk_ids; (void)out_topk_weights; (void)out_part;
+    (void)d_step_base_seq; (void)layer_id; (void)d_act_f32;
+    (void)d_bell; (void)d_act_box;
+#endif
+}
+
 inline hipError_t eng_moe_route_part_gpu(const float* d_logits,
                                          uint32_t n_tokens,
                                          const int16_t* d_vram_slot_map,
@@ -1182,6 +1407,33 @@ inline hipError_t eng_moe_route_part_gpu(const float* d_logits,
     }
     return moe_route_part_gpu(
         d_logits, n_tokens, d_vram_slot_map, d_topk_ids, d_topk_w, d_part, nullptr, 0, stream);
+}
+
+inline hipError_t eng_moe_route_part_and_doorbell_gpu(
+    const float* d_logits,
+    uint32_t n_tokens,
+    const int16_t* d_vram_slot_map,
+    int32_t* d_topk_ids,
+    float* d_topk_w,
+    MoeRoutePartition* d_part,
+    const uint64_t* d_step_base_seq,
+    uint32_t layer_id,
+    const float* d_act_f32,
+    LayerDoorbell* d_bell,
+    LayerActBox* d_act_box,
+    PrefillGemmMode pmode,
+    hipStream_t stream) noexcept {
+    if (pmode == PrefillGemmMode::kDecodeExactFp32) {
+        k_eng_moe_route_part_and_doorbell<<<dim3(1), dim3(256), 0, stream>>>(
+            d_logits, n_tokens, d_vram_slot_map, d_topk_ids, d_topk_w, d_part,
+            d_step_base_seq, layer_id, d_act_f32, d_bell, d_act_box);
+        return hipGetLastError();
+    }
+    XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_gpu(
+        d_logits, n_tokens, d_vram_slot_map, d_topk_ids, d_topk_w, d_part, pmode, stream));
+    k_doorbell_signal_from_partition<<<dim3(1), dim3(256), 0, stream>>>(
+        d_step_base_seq, layer_id, d_part, d_act_f32, nullptr, nullptr, d_bell, d_act_box);
+    return hipGetLastError();
 }
 
 inline hipError_t eng_bf16_proj_gpu(const bf16_t* w_bf16,
@@ -1680,10 +1932,13 @@ __global__ __launch_bounds__(256, 4) void k_eng_qsa_multi_gemv_bf16_w32(
         kAttnQGateWidth + kAttnKVWidth * 2U + kIndexerDim +
         (NeedIdxQ ? (kIndexerHeadsQ * kIndexerDim) : 0U);
 
+    __shared__ float s_part[2][4][NTok];
     const uint32_t tid = threadIdx.x;
     const uint32_t wave_id = tid >> 5U;
     const uint32_t lane = tid & 31U;
-    const uint32_t vr = blockIdx.x * 8U + wave_id;
+    const uint32_t row_in_wg = wave_id >> 2U;  // 0..1 (2 rows/WG)
+    const uint32_t sk = wave_id & 3U;          // 0..3 (4 waves/row = 512 cols/wave!)
+    const uint32_t vr = blockIdx.x * 2U + row_in_wg;
     if (vr >= kTotalRows) {
         return;
     }
@@ -1737,29 +1992,30 @@ __global__ __launch_bounds__(256, 4) void k_eng_qsa_multi_gemv_bf16_w32(
         return p;
     };
 
-    for (uint32_t k0 = 0U; k0 < kCols; k0 += 1024U) {
-        const uint32_t c0 = k0 + lane * 8U;
-        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
-        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
-        const uint4 w2 = *reinterpret_cast<const uint4*>(wr + c0 + 512U);
-        const uint4 w3 = *reinterpret_cast<const uint4*>(wr + c0 + 768U);
-        #pragma unroll
-        for (int t = 0; t < NTok; ++t) {
-            const float* xt = x_f32 + static_cast<std::size_t>(t) * kCols;
-            acc[t] += dot8_exact(w0, xt, c0);
-            acc[t] += dot8_exact(w1, xt, c0 + 256U);
-            acc[t] += dot8_exact(w2, xt, c0 + 512U);
-            acc[t] += dot8_exact(w3, xt, c0 + 768U);
-        }
+    const uint32_t c0 = sk * 512U + lane * 8U;
+    const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+    const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        const float* xt = x_f32 + static_cast<std::size_t>(t) * kCols;
+        acc[t] += dot8_exact(w0, xt, c0);
+        acc[t] += dot8_exact(w1, xt, c0 + 256U);
     }
 
-    if (wr != nullptr) {
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        const float s = wave32_sum_f32(acc[t]);
+        if (lane == 0U) {
+            s_part[row_in_wg][sk][t] = s;
+        }
+    }
+    __syncthreads();
+    if (wr != nullptr && sk == 0U && lane == 0U) {
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
-            const float sum = wave32_sum_f32(acc[t]);
-            if (lane == 0U) {
-                dst_base[static_cast<std::size_t>(t) * dst_stride + dst_row] = sum;
-            }
+            dst_base[static_cast<std::size_t>(t) * dst_stride + dst_row] =
+                (s_part[row_in_wg][0][t] + s_part[row_in_wg][1][t]) +
+                (s_part[row_in_wg][2][t] + s_part[row_in_wg][3][t]);
         }
     }
 #else
@@ -2869,7 +3125,7 @@ hipError_t launch_qsa_attn_partA_graph_gpu(const float* d_res_hc_in,
     } else if (bspec.is_sparse) {
         constexpr uint32_t kRows = kAttnQGateWidth + kAttnKVWidth * 2U + kIndexerDim +
                                    kIndexerHeadsQ * kIndexerDim;  // 9856
-        const dim3 mg_grid((kRows + 7U) / 8U);
+        const dim3 mg_grid((kRows + 1U) / 2U);
         switch (n_tokens) {
             case 1: k_eng_qsa_multi_gemv_bf16_w32<1, true><<<mg_grid, dim3(256), 0, stream>>>(
                 aw.w_q_gate_bf16, aw.w_k_bf16, aw.w_v_bf16, aw.w_idx_k_bf16, aw.w_idx_q_bf16,
@@ -2890,7 +3146,7 @@ hipError_t launch_qsa_attn_partA_graph_gpu(const float* d_res_hc_in,
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     } else {
         constexpr uint32_t kRows = kAttnQGateWidth + kAttnKVWidth * 2U + kIndexerDim;  // 9344
-        const dim3 mg_grid((kRows + 7U) / 8U);
+        const dim3 mg_grid((kRows + 1U) / 2U);
         switch (n_tokens) {
             case 1: k_eng_qsa_multi_gemv_bf16_w32<1, false><<<mg_grid, dim3(256), 0, stream>>>(
                 aw.w_q_gate_bf16, aw.w_k_bf16, aw.w_v_bf16, aw.w_idx_k_bf16, nullptr,
@@ -3867,16 +4123,12 @@ struct Engine::Impl {
                 ffn.w_gate_inp_bf16, kNumExperts, kHiddenDim,
                 gdn_ws_.d_mixed, n_tokens, d_prefill_round_tmp_, gdn_ws_.d_logits, pmode, stream));
 
-            XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_gpu(
+            // Fused Route + Partition + Coalesced float4 PCIe Act Copy + System Doorbell!
+            XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_and_doorbell_gpu(
                 gdn_ws_.d_logits, n_tokens, expert_cache_.device_layer_slot_map(il),
-                d_tk_out, gdn_ws_.d_topk_w, d_part, pmode, stream));
-
-            // Ring CPU 0 _umwait doorbell FIRST so 13-core AVX-VNNI runs concurrently with GPU!
-            k_doorbell_signal_from_partition<<<dim3(1), dim3(256), 0, stream>>>(
-                doorbells_.device_step_base_seq(), il, d_part,
-                gdn_ws_.d_mixed, nullptr, nullptr,
-                doorbells_.device_bell(il), doorbells_.device_act(il));
-            XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+                d_tk_out, gdn_ws_.d_topk_w, d_part,
+                doorbells_.device_step_base_seq(), il, gdn_ws_.d_mixed,
+                doorbells_.device_bell(il), doorbells_.device_act(il), pmode, stream));
 
             // Concurrent GPU work: BF16 Shared Expert + All VRAM Hot Experts!
             XCAL_HIP_RETURN_IF_ERR(eng_shexp_bf16_gpu(
@@ -3920,15 +4172,11 @@ struct Engine::Impl {
             qw.w_ffn_gate_inp_bf16, kNumExperts, kHiddenDim,
             qsa_ws_.d_cur_mixed, n_tokens, d_prefill_round_tmp_, qsa_ws_.d_moe_logits, pmode, stream));
 
-        XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_gpu(
+        XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_and_doorbell_gpu(
             qsa_ws_.d_moe_logits, n_tokens, expert_cache_.device_layer_slot_map(il),
-            d_tk_out, qsa_ws_.d_topk_weights, d_part, pmode, stream));
-
-        k_doorbell_signal_from_partition<<<dim3(1), dim3(256), 0, stream>>>(
-            doorbells_.device_step_base_seq(), il, d_part,
-            qsa_ws_.d_cur_mixed, nullptr, nullptr,
-            doorbells_.device_bell(il), doorbells_.device_act(il));
-        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            d_tk_out, qsa_ws_.d_topk_weights, d_part,
+            doorbells_.device_step_base_seq(), il, qsa_ws_.d_cur_mixed,
+            doorbells_.device_bell(il), doorbells_.device_act(il), pmode, stream));
 
         XCAL_HIP_RETURN_IF_ERR(eng_shexp_bf16_gpu(
             qw.w_shexp_gate_up_bf16, qw.w_shexp_down_bf16, qw.w_shexp_gate_inp_f32,
@@ -3985,15 +4233,11 @@ struct Engine::Impl {
             qw.w_ffn_gate_inp_bf16, kNumExperts, kHiddenDim,
             qsa_ws_.d_cur_mixed, n_tokens, d_prefill_round_tmp_, qsa_ws_.d_moe_logits, pmode, stream));
 
-        XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_gpu(
+        XCAL_HIP_RETURN_IF_ERR(eng_moe_route_part_and_doorbell_gpu(
             qsa_ws_.d_moe_logits, n_tokens, expert_cache_.device_layer_slot_map(il),
-            d_tk_out, qsa_ws_.d_topk_weights, d_part, pmode, stream));
-
-        k_doorbell_signal_from_partition<<<dim3(1), dim3(256), 0, stream>>>(
-            doorbells_.device_step_base_seq(), il, d_part,
-            qsa_ws_.d_cur_mixed, nullptr, nullptr,
-            doorbells_.device_bell(il), doorbells_.device_act(il));
-        XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+            d_tk_out, qsa_ws_.d_topk_weights, d_part,
+            doorbells_.device_step_base_seq(), il, qsa_ws_.d_cur_mixed,
+            doorbells_.device_bell(il), doorbells_.device_act(il), pmode, stream));
 
         XCAL_HIP_RETURN_IF_ERR(eng_shexp_bf16_gpu(
             qw.w_shexp_gate_up_bf16, qw.w_shexp_down_bf16, qw.w_shexp_gate_inp_f32,
@@ -4665,7 +4909,8 @@ struct Engine::Impl {
                 const uint32_t eff_m = (pfc.max_macro_tokens > pfc.max_chunk_tokens)
                                            ? pfc.max_macro_tokens : pfc.max_chunk_tokens;
                 const std::size_t sc_need_b =
-                    PrefillScratchLayout::required_vram_bytes(pfc.max_chunk_tokens, pfc.max_ctx, eff_m);
+                    PrefillPipeline::required_external_scratch_bytes(
+                        pfc, pfc.max_chunk_tokens, pfc.max_ctx, eff_m);
                 const uint32_t need_sc = static_cast<uint32_t>(
                     (sc_need_b + kTrunkExpertStrideBytes - 1ULL) / kTrunkExpertStrideBytes);
                 if (cursor_slot <= need_sc + 64U) {
@@ -5846,7 +6091,7 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
         const uint32_t n_vbufs = impl_->prefill_pipeline_.moe_streamer().num_vram_bufs();
         const uint32_t need_st = use_cpu_cold_small ? 0U : (n_vbufs * epv);
         const std::size_t sc_need_b =
-            PrefillScratchLayout::required_vram_bytes(eff_chunk, eff_ctx, eff_macro);
+            PrefillPipeline::required_external_scratch_bytes(pfc, eff_chunk, eff_ctx, eff_macro);
         const uint32_t need_sc = static_cast<uint32_t>(
             (sc_need_b + kTrunkExpertStrideBytes - 1ULL) / kTrunkExpertStrideBytes);
         uint32_t cursor = total_ec;

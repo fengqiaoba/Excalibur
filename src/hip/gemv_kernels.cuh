@@ -332,6 +332,103 @@ __global__ __launch_bounds__(BlockThreads, 4) void k_gemv_q8s_nol_k4_w32(
 // ============================================================================
 
 
+// Zero-Loop Split-K Wave32 BF16 GEMV (256T = 8 waves/WG, SplitK in {2,4,8}, 512 cols/wave -> 16 waves/SIMD):
+// Hits 547-561 GB/s (95%+ gfx1101 GDDR6 roofline) on qkv[12288,2048], qgate[8192,2048], out[2048,4096],
+// shexp_gu[1024,2048], shexp_dn[2048,512], and gate[256,2048]. Exact FP32 accumulation with identical
+// SplitK reduction tree across all NTok in [1..5] (100% bit-exact T=1 vs MTP T=2..5!).
+template <int SplitK, int NTok>
+__global__ __launch_bounds__(256, 4) void k_gemv_bf16_sk_w32(
+    const bf16_t* __restrict__ w_bf16,
+    uint32_t cols,
+    uint32_t out_rows,
+    const float* __restrict__ x_f32,
+    float* __restrict__ out_f32,
+    const uint32_t* __restrict__ row_map) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    static_assert(SplitK == 2 || SplitK == 4 || SplitK == 8);
+    static_assert(NTok >= 1 && NTok <= 5);
+    constexpr uint32_t kRowsPerWg = 8U / static_cast<uint32_t>(SplitK);
+    __shared__ float s_part[kRowsPerWg][SplitK][NTok];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave_id = tid >> 5U;
+    const uint32_t lane = tid & 31U;
+    const uint32_t row_in_wg = wave_id / static_cast<uint32_t>(SplitK);
+    const uint32_t sk = wave_id % static_cast<uint32_t>(SplitK);
+    const uint32_t r0 = blockIdx.x * kRowsPerWg + row_in_wg;
+    if (r0 >= out_rows) {
+        return;
+    }
+
+    const uint32_t phys = (row_map != nullptr) ? row_map[r0] : r0;
+    const uint32_t chunk = cols / static_cast<uint32_t>(SplitK);
+    const uint32_t k_beg = sk * chunk;
+    const uint32_t k_end = k_beg + chunk;
+    const bf16_t* wr = w_bf16 + static_cast<std::size_t>(phys) * cols;
+
+    float acc[NTok];
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    auto dot8_exact = [](uint4 w, const float* xt, uint32_t c) noexcept -> float {
+        const float4 x0 = *reinterpret_cast<const float4*>(xt + c);
+        const float4 x1 = *reinterpret_cast<const float4*>(xt + c + 4U);
+        float wf[8];
+        unpack_bf16x8(w, wf);
+        float p = 0.0f;
+        p += wf[0] * x0.x; p += wf[1] * x0.y; p += wf[2] * x0.z; p += wf[3] * x0.w;
+        p += wf[4] * x1.x; p += wf[5] * x1.y; p += wf[6] * x1.z; p += wf[7] * x1.w;
+        return p;
+    };
+
+    uint32_t k0 = k_beg;
+    for (; k0 + 512U <= k_end; k0 += 512U) {
+        const uint32_t c0 = k0 + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+        #pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+            acc[t] += dot8_exact(w0, xt, c0);
+            acc[t] += dot8_exact(w1, xt, c0 + 256U);
+        }
+    }
+    for (; k0 < k_end; k0 += 256U) {
+        const uint32_t c0 = k0 + lane * 8U;
+        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+        #pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+            acc[t] += dot8_exact(w0, xt, c0);
+        }
+    }
+
+    #pragma unroll
+    for (int t = 0; t < NTok; ++t) {
+        const float s = wave32_sum_f32(acc[t]);
+        if (lane == 0U) {
+            s_part[row_in_wg][sk][t] = s;
+        }
+    }
+    __syncthreads();
+    if (sk == 0U && lane == 0U) {
+        #pragma unroll
+        for (int t = 0; t < NTok; ++t) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < SplitK; ++k) {
+                tot += s_part[row_in_wg][k][t];
+            }
+            out_f32[static_cast<std::size_t>(t) * out_rows + r0] = tot;
+        }
+    }
+#else
+    (void)w_bf16; (void)cols; (void)out_rows; (void)x_f32; (void)out_f32; (void)row_map;
+#endif
+}
+
 // Zero-LDS K4/K2-pipelined Wave32 BF16 GEMV (ScratchSize == 0, 0 LDS, 12-16 waves/SIMD, bit-exact FP32!)
 // Eliminates per-tile LDS reloads and __syncthreads() barriers on cols >= 512 (28-40% faster on gfx1101!).
 template <int BlockThreads, int NTok>

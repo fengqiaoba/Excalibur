@@ -2590,7 +2590,8 @@ hipError_t qsa_layer_decode_forward(const float* d_res_hc_in,
                                     float eps,
                                     HcPrecisionMode hc_prec,
                                     QsaDebugOutputs* dbg,
-                                    hipStream_t stream) noexcept {
+                                    hipStream_t stream,
+                                    bool mirror_host_kv) noexcept {
     if (n_tokens == 0) {
         return hipSuccess;
     }
@@ -2614,9 +2615,14 @@ hipError_t qsa_layer_decode_forward(const float* d_res_hc_in,
     }
 
     // 2. QSA Sparse/Dense GQA Attention Sublayer
+    // Mirror host KV only when explicitly requested or crossing the VRAM ring window (avoids
+    // unintended <32K unconditional D2H mirroring in standalone single-layer wrappers).
+    const bool eff_mirror_host_kv =
+        mirror_host_kv ||
+        (kv_cache.vram_kv_cap > 0U && (start_pos + n_tokens) > kv_cache.vram_kv_cap);
     XCAL_HIP_RETURN_IF_ERR(qsa_attention_decode_gpu(
         ws.d_cur_mixed, start_pos, n_tokens, weights.attn,
-        kv_cache, ws, ws.d_attn_out, d_mrope_pos_4d, eps, dbg, stream));
+        kv_cache, ws, ws.d_attn_out, d_mrope_pos_4d, eps, dbg, stream, eff_mirror_host_kv));
 
     // 3. Post-Attention Hyper-Connection Residual Writeback
     XCAL_HIP_RETURN_IF_ERR(hc_combine_gpu(

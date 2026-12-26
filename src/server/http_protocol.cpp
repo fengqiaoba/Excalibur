@@ -2366,11 +2366,11 @@ void HttpServer::handle_connection(int client_fd) {
             }
             auto constant_time_eq = [](std::string_view a, std::string_view b) noexcept -> bool {
                 const std::size_t max_len = std::max(a.size(), b.size());
-                unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+                volatile std::size_t diff = a.size() ^ b.size();
                 for (std::size_t i = 0; i < max_len; ++i) {
                     const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0U;
                     const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0U;
-                    diff |= static_cast<unsigned char>(ca ^ cb);
+                    diff = static_cast<std::size_t>(diff) | static_cast<std::size_t>(ca ^ cb);
                 }
                 return diff == 0U;
             };
@@ -3031,11 +3031,19 @@ void HttpServer::handle_connection(int client_fd) {
                         }
                         const std::size_t hold = (max_stop_len > 1U) ? (max_stop_len - 1U) : 0U;
                         if (acc_text.size() > hold) {
-                            const std::size_t emit_n = acc_text.size() - hold;
-                            if (!send_comp_sse(std::string_view(acc_text).substr(0, emit_n), "", nullptr)) {
-                                return false;
+                            std::size_t emit_n = acc_text.size() - hold;
+                            // Back up to a complete UTF-8 codepoint boundary so multi-byte characters
+                            // (e.g. CJK / emoji) are never split mid-codepoint across SSE deltas.
+                            while (emit_n > 0U &&
+                                   (static_cast<unsigned char>(acc_text[emit_n]) & 0xC0U) == 0x80U) {
+                                --emit_n;
                             }
-                            acc_text.erase(0, emit_n);
+                            if (emit_n > 0U) {
+                                if (!send_comp_sse(std::string_view(acc_text).substr(0, emit_n), "", nullptr)) {
+                                    return false;
+                                }
+                                acc_text.erase(0, emit_n);
+                            }
                         }
                     }
                     return true;

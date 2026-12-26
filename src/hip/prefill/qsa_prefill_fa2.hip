@@ -3847,6 +3847,8 @@ hipError_t qsa_prefill_cold_stage_and_fa2_gpu(uint32_t pos_start,
     if (new_cnt > max_new_cap) {
         cold_ctx.gpu_p2s_ready = false;
         cold_ctx.n_staged = 0U;
+        cold_ctx.p2s_synced_staged = 0U;
+        std::fill(cold_ctx.pool_to_slot.begin(), cold_ctx.pool_to_slot.end(), -1);
         return hipErrorOutOfMemory;
     }
 

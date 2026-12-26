@@ -303,6 +303,7 @@ hipError_t qsa_layer_decode_forward(const float* d_res_hc_in,
                                     float eps = kRmsNormEps,
                                     HcPrecisionMode hc_prec = HcPrecisionMode::kAutoLlamaCpp,
                                     QsaDebugOutputs* dbg = nullptr,
-                                    hipStream_t stream = nullptr) noexcept;
+                                    hipStream_t stream = nullptr,
+                                    bool mirror_host_kv = false) noexcept;
 
 }  // namespace xcal

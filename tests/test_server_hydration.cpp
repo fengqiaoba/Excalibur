@@ -2065,6 +2065,159 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
         std::printf("  [PASS] [Stage 8A 4K] /v1/completions empty effort (no </think>), stop_token_ids & n_ctx pre-SSE check verified!\n");
     }
 
+    // [Stage 9.5 4L / 9-2-P1-1] Streaming /v1/completions with multi-byte UTF-8 CJK + multi-char stop
+    // must NEVER split a UTF-8 codepoint across SSE JSON deltas and must stop cleanly before `stop`.
+    {
+        PackLoader tok_pack;
+        Tokenizer tok;
+        TEST_ASSERT(tok_pack.open("/data/Excalibur/packs/qwen4-35b-a3b-q8", false, nullptr) &&
+                        tok.init(tok_pack, nullptr),
+                    "Stage 9.5 4L: failed to open Qwen4 tokenizer for UTF-8 SSE regression");
+
+        auto is_valid_utf8 = [](std::string_view s) noexcept -> bool {
+            std::size_t i = 0U;
+            while (i < s.size()) {
+                const unsigned char b0 = static_cast<unsigned char>(s[i]);
+                std::size_t n = 0U;
+                if (b0 < 0x80U) {
+                    n = 1U;
+                } else if ((b0 & 0xE0U) == 0xC0U && b0 >= 0xC2U) {
+                    n = 2U;
+                } else if ((b0 & 0xF0U) == 0xE0U) {
+                    n = 3U;
+                } else if ((b0 & 0xF8U) == 0xF0U && b0 <= 0xF4U) {
+                    n = 4U;
+                } else {
+                    return false;
+                }
+                if (i + n > s.size()) return false;
+                for (std::size_t k = 1U; k < n; ++k) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0U) != 0x80U) return false;
+                }
+                i += n;
+            }
+            return true;
+        };
+
+        // Emit one token per Chinese char + multi-char stop "END" + trailing text that must not emit
+        const char* pieces_stop[] = {"\xE4\xBD\xA0", "\xE5\xA5\xBD", "\xE4\xB8\x96",
+                                     "\xE7\x95\x8C", "\xE6\xB5\x8B", "\xE8\xAF\x95",
+                                     "E", "N", "D", "\xE5\xB0\xBE", "\xE5\xB7\xB4"};
+        std::vector<int32_t> stream_toks_stop;
+        for (const char* p : pieces_stop) {
+            const auto enc = tok.encode(p, /*add_special=*/false);
+            TEST_ASSERT(!enc.empty(), "Stage 9.5 4L: tokenizer encode returned empty");
+            stream_toks_stop.insert(stream_toks_stop.end(), enc.begin(), enc.end());
+        }
+        const std::vector<int32_t> stream_toks_nostop =
+            tok.encode("\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C!", /*add_special=*/false);
+        TEST_ASSERT(!stream_toks_nostop.empty(), "Stage 9.5 4L: nostop encode empty");
+
+        class Utf8CompBackend final : public InferenceBackend {
+        public:
+            std::vector<int32_t> next_tokens;
+            bool generate(const ChatGenerationRequest& req,
+                          const StreamEmitSink& sink,
+                          GenerationTimings* timings_out,
+                          std::string* err_out) override {
+                (void)err_out;
+                uint32_t n_emit = 0U;
+                for (int32_t t : next_tokens) {
+                    if (!sink.on_token_id(t)) break;
+                    ++n_emit;
+                }
+                timings_out->prompt_n = static_cast<uint32_t>(req.prompt_tokens.size());
+                timings_out->prompt_tokens_total = timings_out->prompt_n;
+                timings_out->predicted_n = n_emit;
+                return true;
+            }
+        } utf8_be;
+
+        HttpServerConfig hcfg{};
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.n_ctx = 4096;
+        hcfg.log_requests_stderr = false;
+        HttpServer srv;
+        std::string herr;
+        TEST_ASSERT(srv.start(hcfg, &utf8_be, &tok, /*initial_ready=*/true, &herr),
+                    "Stage 9.5 4L: HttpServer::start failed");
+        const uint16_t port = srv.bound_port();
+
+        auto run_sse_check = [&](const std::vector<int32_t>& emit_toks,
+                                 const std::string& req_json,
+                                 const std::string& expected_text) -> bool {
+            utf8_be.next_tokens = emit_toks;
+            HttpRawResp r{};
+            TEST_ASSERT(loopback_http_call(port, "POST", "/v1/completions", req_json, false, &r) &&
+                            r.status == 200,
+                        "Stage 9.5 4L: streaming /v1/completions returned non-200");
+            std::string combined;
+            std::string finish_reason;
+            bool saw_done = false;
+            uint32_t non_empty_chunks = 0U;
+            std::size_t cur = 0U;
+            while (cur < r.body.size()) {
+                const std::size_t nl = r.body.find('\n', cur);
+                std::string line = (nl == std::string::npos) ? r.body.substr(cur)
+                                                             : r.body.substr(cur, nl - cur);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                cur = (nl == std::string::npos) ? r.body.size() : (nl + 1U);
+                if (line.rfind("data: ", 0) != 0) continue;
+                const std::string_view payload = std::string_view(line).substr(6U);
+                if (payload == "[DONE]") {
+                    saw_done = true;
+                    break;
+                }
+                JsonValue ev;
+                std::string jerr;
+                TEST_ASSERT(parse_json(payload, &ev, &jerr), jerr.c_str());
+                const JsonValue* ch = ev.find("choices");
+                TEST_ASSERT(ch != nullptr && ch->is_array() && !ch->arr_val.empty(),
+                            "Stage 9.5 4L: missing choices in SSE chunk");
+                const JsonValue& c0 = ch->arr_val[0];
+                const std::string delta = c0.get_string("text");
+                if (!delta.empty()) {
+                    ++non_empty_chunks;
+                    TEST_ASSERT(is_valid_utf8(delta),
+                                "Stage 9.5 4L: SSE delta split a multi-byte UTF-8 codepoint!");
+                    TEST_ASSERT(delta.find("\xEF\xBF\xBD") == std::string::npos,
+                                "Stage 9.5 4L: SSE delta contains UTF-8 replacement char U+FFFD!");
+                    combined.append(delta);
+                }
+                if (const JsonValue* fr = c0.find("finish_reason");
+                    fr != nullptr && fr->is_string() && !fr->str_val.empty()) {
+                    finish_reason = fr->str_val;
+                }
+            }
+            TEST_ASSERT(saw_done && finish_reason == "stop",
+                        "Stage 9.5 4L: expected finish_reason=stop and [DONE]");
+            TEST_ASSERT(non_empty_chunks >= 2U,
+                        "Stage 9.5 4L: expected multi-chunk streaming deltas");
+            TEST_ASSERT(combined == expected_text,
+                        "Stage 9.5 4L: reassembled UTF-8 text mismatch!");
+            return true;
+        };
+
+        if (!run_sse_check(
+                stream_toks_stop,
+                "{\"prompt\":[1,2,3],\"max_tokens\":32,\"stop\":[\"END\"],\"stream\":true}",
+                "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C\xE6\xB5\x8B\xE8\xAF\x95")) {
+            srv.stop();
+            return false;
+        }
+        if (!run_sse_check(
+                stream_toks_nostop,
+                "{\"prompt\":[1,2,3],\"max_tokens\":32,\"stop\":[\"END\"],\"stream\":true}",
+                "\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C!")) {
+            srv.stop();
+            return false;
+        }
+
+        srv.stop();
+        std::printf("  [PASS] [Stage 9.5 4L] Streaming /v1/completions CJK UTF-8 codepoint boundary + multi-char stop verified!\n");
+    }
+
     std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A regressions passed!\n");
     return true;
 }

@@ -3613,6 +3613,61 @@ struct SegmentedGraphSet {
     }
 };
 
+// Strictly disjoint 4-slice layout within the single bounded 8 MiB+4 KiB pinned DMA ring
+// (`shared_dma_ring_`, zero extra GTT):
+//   Slice 0 [lfu_off, cold_kv_off)     : Online LFU SDMA swap (3,342,336 B = kTrunkExpertStrideBytes)
+//   Slice 1 [cold_kv_off, d2h_off)     : Decode cold-KV host gather bounce (~3.75 MiB, zero-sync 2-plane)
+//   Slice 2 [d2h_off, meta_off)        : d2h_bounced (logits/nextn/result_norm) & batched decode KV mirror (1 MiB)
+//   Slice 3 [meta_off, ring_cap)       : 64 KiB meta tail (h_topk_pin / h_vis_pin)
+// Exclusive whole-ring phases (dense upload, PrefillPipeline, mirror_host_kv_up_to, encode_image_rgb,
+// PrefixCache hydration/capture) MUST flush async LFU replacement and synchronize streams before reuse.
+inline constexpr std::size_t kSharedDmaRingMinBytes = 8ULL * 1024ULL * 1024ULL;
+inline constexpr std::size_t kSharedDmaMetaTailBytes = 65536ULL;
+inline constexpr std::size_t kSharedDmaD2hSliceBytes = 1024ULL * 1024ULL;
+
+struct SharedDmaRingLayout {
+    std::size_t lfu_off = 0;
+    std::size_t lfu_bytes = 0;
+    std::size_t cold_kv_off = 0;
+    std::size_t cold_kv_bytes = 0;
+    std::size_t d2h_off = 0;
+    std::size_t d2h_bytes = 0;
+    std::size_t meta_off = 0;
+    std::size_t meta_bytes = 0;
+    bool valid = false;
+};
+
+constexpr SharedDmaRingLayout compute_shared_dma_ring_layout(std::size_t ring_cap) noexcept {
+    SharedDmaRingLayout l{};
+    constexpr std::size_t kMinColdKvBounceBytes = 2ULL * 1024ULL * 1024ULL;
+    if (ring_cap < kTrunkExpertStrideBytes + kMinColdKvBounceBytes +
+                       kSharedDmaD2hSliceBytes + kSharedDmaMetaTailBytes) {
+        return l;
+    }
+    l.lfu_off = 0ULL;
+    l.lfu_bytes = kTrunkExpertStrideBytes;
+    l.meta_bytes = kSharedDmaMetaTailBytes;
+    l.meta_off = ring_cap - l.meta_bytes;
+    l.d2h_bytes = kSharedDmaD2hSliceBytes;
+    l.d2h_off = l.meta_off - l.d2h_bytes;
+    l.cold_kv_off = l.lfu_off + l.lfu_bytes;
+    l.cold_kv_bytes = l.d2h_off - l.cold_kv_off;
+    l.valid = (l.lfu_off + l.lfu_bytes <= l.cold_kv_off) &&
+              (l.cold_kv_off + l.cold_kv_bytes <= l.d2h_off) &&
+              (l.d2h_off + l.d2h_bytes <= l.meta_off) &&
+              (l.meta_off + l.meta_bytes <= ring_cap);
+    return l;
+}
+
+static_assert(compute_shared_dma_ring_layout(kSharedDmaRingMinBytes + 4096ULL).valid,
+              "shared_dma_ring_ must fit 4 strictly disjoint slices");
+static_assert(compute_shared_dma_ring_layout(kSharedDmaRingMinBytes + 4096ULL).cold_kv_bytes >=
+                  3800000ULL,
+              "Decode cold-KV bounce slice must retain >= 3.6 MiB for zero-sync 2-plane gather");
+static_assert(compute_shared_dma_ring_layout(kSharedDmaRingMinBytes + 4096ULL).d2h_bytes >=
+                  static_cast<std::size_t>(kVocabSize) * sizeof(float),
+              "D2H slice must hold >= 1 full token of FP32 logits without splitting");
+
 struct Engine::Impl {
     EngineConfig cfg_{};
     SchedMode active_mode_ = SchedMode::kZeroSyncGraph;
@@ -3695,6 +3750,9 @@ struct Engine::Impl {
             state_mgr_.mark_host_kv_synced(host_kv_synced_len_, mtp_host_kv_synced_len_);
             return true;
         }
+
+        // Exclusive whole-ring barrier: flush any in-flight LFU SDMA using Slice 0 before borrowing shared_dma_ring_.
+        (void)expert_cache_.flush_async_replacement();
 
         struct MirrorEvents {
             hipEvent_t events[2]{};
@@ -4632,8 +4690,9 @@ struct Engine::Impl {
         // ExpertCache LFU staging, PrefillPipeline IO bounce, QSA host-KV bounce, and PrefixCache
         // (PrefillMoeStreamer uses direct coalesced ROCm 10.2 Hugetlb DMA at 24-27 GB/s!).
         {
-            constexpr std::size_t kSharedBounceBytes = 8ULL * 1024 * 1024;
-            if (!shared_dma_ring_.init(kSharedBounceBytes + 4096U, PinnedMode::kCachedDma)) {
+            constexpr std::size_t kSharedBounceBytes = kSharedDmaRingMinBytes;
+            if (!shared_dma_ring_.init(kSharedBounceBytes + 4096U, PinnedMode::kCachedDma) ||
+                !compute_shared_dma_ring_layout(shared_dma_ring_.capacity()).valid) {
                 release();
                 return set_err(err_out, "Failed to allocate shared bounded pinned DMA ring");
             }
@@ -4981,16 +5040,15 @@ struct Engine::Impl {
         {
             void* d_slab = d_decode_cold_kv_slab_;
             const std::size_t slab_b = decode_cold_kv_slab_bytes_;
-            // Use slots 1+2 (minus 64 KiB tail for vis_pin) when available so decode cold KV gather
-            // gets up to 6.31 MiB pinned (zero-sync K+V) while remaining 100% disjoint from LFU slot 0!
+            // Strictly disjoint Slice 1 [kTrunkExpertStrideBytes, d2h_off): ~3.75 MiB pinned
+            // decode cold-KV bounce, zero overlap with LFU Slice 0, D2H Slice 2, or meta tail Slice 3.
             uint8_t* dma_base = static_cast<uint8_t*>(shared_dma_ring_.host_base());
             const std::size_t ring_cap = shared_dma_ring_.capacity();
-            void* dec_bounce = dma_base;
-            std::size_t dec_bounce_b = dma_base ? kTrunkExpertStrideBytes : 0ULL;
-            if (dma_base != nullptr && ring_cap >= 2ULL * kTrunkExpertStrideBytes + 65536ULL) {
-                dec_bounce = dma_base + kTrunkExpertStrideBytes;
-                dec_bounce_b = ring_cap - kTrunkExpertStrideBytes - 65536ULL;
-            }
+            const SharedDmaRingLayout ring_layout = compute_shared_dma_ring_layout(ring_cap);
+            void* dec_bounce = (dma_base != nullptr && ring_layout.valid)
+                                   ? (dma_base + ring_layout.cold_kv_off)
+                                   : nullptr;
+            std::size_t dec_bounce_b = (dec_bounce != nullptr) ? ring_layout.cold_kv_bytes : 0ULL;
             for (uint32_t q = 0; q < num_qsa_all; ++q) {
                 auto& ekv = qsa_kv_views_[q];
                 ekv.h_k_host_kv = state_mgr_.host_kv_k_by_slot(q);
@@ -5867,16 +5925,12 @@ struct Engine::Impl {
             const std::size_t vis_bytes =
                 static_cast<std::size_t>(n_tokens) * kQsaMaxSelectedCells * sizeof(int32_t);
             const std::size_t ring_cap = shared_dma_ring_.capacity();
-            constexpr std::size_t kMetaTailBytes = 65536ULL;
-            const std::size_t meta_base_off =
-                (ring_cap >= kMetaTailBytes + 2ULL * 1024ULL * 1024ULL)
-                    ? (ring_cap - kMetaTailBytes)
-                    : 0ULL;
-            const std::size_t safe_bounce_bytes = (meta_base_off > 0ULL) ? meta_base_off : 0ULL;
+            const SharedDmaRingLayout ring_layout = compute_shared_dma_ring_layout(ring_cap);
+            const std::size_t safe_bounce_bytes = ring_layout.valid ? ring_layout.cold_kv_bytes : 0ULL;
             int32_t* h_topk_pin =
-                (dma_base && meta_base_off > 0ULL &&
-                 align_up(topk_bytes, 256U) + align_up(vis_bytes, 256U) <= kMetaTailBytes)
-                    ? reinterpret_cast<int32_t*>(dma_base + meta_base_off)
+                (dma_base && ring_layout.valid &&
+                 align_up(topk_bytes, 256U) + align_up(vis_bytes, 256U) <= ring_layout.meta_bytes)
+                    ? reinterpret_cast<int32_t*>(dma_base + ring_layout.meta_off)
                     : nullptr;
             int32_t* h_vis_pin =
                 h_topk_pin ? reinterpret_cast<int32_t*>(
@@ -6193,12 +6247,14 @@ struct Engine::Impl {
             }
             uint8_t* dma_base = static_cast<uint8_t*>(shared_dma_ring_.host_base());
             const std::size_t ring_cap = shared_dma_ring_.capacity();
+            const SharedDmaRingLayout ring_layout = compute_shared_dma_ring_layout(ring_cap);
             uint8_t* bounce = dma_base;
-            std::size_t bcap = kTrunkExpertStrideBytes;
-            if (ring_cap >= kTrunkExpertStrideBytes + 65536ULL) {
-                // Disjoint upper slice [3.25 MiB .. ring_cap): zero overlap with ExpertCache LFU slot 0
-                bounce = dma_base + kTrunkExpertStrideBytes;
-                bcap = std::min<std::size_t>(kTrunkExpertStrideBytes, ring_cap - kTrunkExpertStrideBytes);
+            std::size_t bcap = std::min<std::size_t>(kTrunkExpertStrideBytes, ring_cap);
+            if (ring_layout.valid) {
+                // Strictly disjoint Slice 2 [d2h_off, meta_off): zero overlap with LFU Slice 0,
+                // decode cold-KV bounce Slice 1, or meta tail Slice 3.
+                bounce = dma_base + ring_layout.d2h_off;
+                bcap = ring_layout.d2h_bytes;
             } else {
                 (void)expert_cache_.flush_async_replacement();
             }
@@ -6323,6 +6379,23 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
     impl_->active_evict_start_slot_ = 0xffffffffU;
     (void)impl_->expert_cache_.flush_async_replacement();
     impl_->prefill_pipeline_.bind_external_cold_kv_slab(nullptr, 0U, nullptr);
+    auto bind_static_cold_slab = [&]() noexcept -> bool {
+        if (!need_cold_kv || impl_->state_mgr_.host_kv_k_by_slot(0) == nullptr) {
+            return false;
+        }
+        if (impl_->prefill_cold_alias_start_slot_ < impl_->prefill_alias_start_slot_) {
+            const uint32_t cold_slots =
+                impl_->prefill_alias_start_slot_ - impl_->prefill_cold_alias_start_slot_;
+            auto* cold_base = static_cast<uint8_t*>(
+                impl_->expert_cache_.slot_raw_device_ptr(
+                    static_cast<int32_t>(impl_->prefill_cold_alias_start_slot_)));
+            impl_->prefill_pipeline_.bind_external_cold_kv_slab(
+                cold_base, static_cast<std::size_t>(cold_slots) * kTrunkExpertStrideBytes,
+                &impl_->cpu_pool_);
+            return true;
+        }
+        return false;
+    };
     if (impl_->streamer_alias_slots_ > 0U &&
         impl_->prefill_pipeline_.config().defer_streamer_vram_bind &&
         impl_->prefill_pipeline_.config().defer_scratch_vram_bind) {
@@ -6380,6 +6453,7 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
             }
         }
         if (dyn_ok) {
+            bool cold_bound = false;
             if (need_cold_kv && impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr && cursor > 512U) {
                 const uint32_t want_cold = (eff_span <= 256U) ? 16U : ((eff_span <= pfc.max_chunk_tokens) ? 24U : 168U);
                 const uint32_t cold_slots = std::min<uint32_t>(want_cold, cursor - 512U);
@@ -6390,23 +6464,36 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
                     impl_->prefill_pipeline_.bind_external_cold_kv_slab(
                         cold_base, static_cast<std::size_t>(cold_slots) * kTrunkExpertStrideBytes,
                         &impl_->cpu_pool_);
+                    cold_bound = true;
                 }
             }
+            if (need_cold_kv && !cold_bound && cursor >= impl_->prefill_alias_start_slot_ &&
+                bind_static_cold_slab()) {
+                cursor = impl_->prefill_cold_alias_start_slot_;
+                cold_bound = true;
+            }
+            impl_->prefill_session_need_cold_kv_ = cold_bound;
             (void)impl_->expert_cache_.evict_slots_at_or_above(cursor);
             impl_->active_evict_start_slot_ = cursor;
         } else {
-            const uint32_t target = need_cold_kv
+            const bool cold_bound = bind_static_cold_slab();
+            impl_->prefill_session_need_cold_kv_ = cold_bound;
+            const uint32_t target = cold_bound
                                         ? impl_->prefill_cold_alias_start_slot_
                                         : impl_->prefill_alias_start_slot_;
             (void)impl_->expert_cache_.evict_slots_at_or_above(target);
             impl_->active_evict_start_slot_ = target;
         }
     } else if (impl_->streamer_alias_slots_ > 0U) {
-        const uint32_t target = need_cold_kv
+        const bool cold_bound = bind_static_cold_slab();
+        impl_->prefill_session_need_cold_kv_ = cold_bound;
+        const uint32_t target = cold_bound
                                     ? impl_->prefill_cold_alias_start_slot_
                                     : impl_->prefill_alias_start_slot_;
         (void)impl_->expert_cache_.evict_slots_at_or_above(target);
         impl_->active_evict_start_slot_ = target;
+    } else {
+        impl_->prefill_session_need_cold_kv_ = false;
     }
 }
 
@@ -6498,7 +6585,8 @@ bool Engine::encode_image_rgb(const VisionRgbImage& rgb,
     const std::size_t d_borrow_bytes =
         static_cast<std::size_t>(need_slots) * kTrunkExpertStrideBytes;
 
-    // Share Engine bounded pinned DMA ring for zero-GTT H2D/D2H weight/activation streaming
+    // Exclusive whole-ring phase: stream_compute_, LFU async replacement, and sdma_stream are all
+    // synchronized above (and synced again before return), so borrowing the full DMA ring is safe.
     void* h_bounce = impl_->shared_dma_ring_.host_base();
     const std::size_t h_bounce_bytes = impl_->shared_dma_ring_.capacity();
 
@@ -7083,12 +7171,14 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
         const std::size_t cell_bytes = impl_->state_mgr_.kv_cell_bytes();
         uint8_t* dma_base = static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
         const std::size_t ring_cap = impl_->shared_dma_ring_.capacity();
+        const SharedDmaRingLayout ring_layout = compute_shared_dma_ring_layout(ring_cap);
         uint8_t* bounce = nullptr;
         std::size_t bounce_cap = 0U;
-        if (dma_base != nullptr && ring_cap >= kTrunkExpertStrideBytes + 65536ULL) {
-            // Disjoint upper slice [3.25 MiB .. ring_cap): zero overlap with ExpertCache LFU slot 0
-            bounce = dma_base + kTrunkExpertStrideBytes;
-            bounce_cap = ring_cap - kTrunkExpertStrideBytes;
+        if (dma_base != nullptr && ring_layout.valid) {
+            // Strictly disjoint Slice 2 [d2h_off, meta_off): zero overlap with LFU Slice 0,
+            // decode cold-KV bounce Slice 1, or meta tail Slice 3.
+            bounce = dma_base + ring_layout.d2h_off;
+            bounce_cap = ring_layout.d2h_bytes;
         }
         const std::size_t stride_bytes = static_cast<std::size_t>(n_tokens) * cell_bytes;
         // Batch all 10 QSA layers (K+V = <=100 KiB << 4 MiB) with ONE single stream sync!

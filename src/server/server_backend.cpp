@@ -1106,15 +1106,17 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
     pending_phase2_swaps_ = 0U;
     struct PrefillOverlapCleanup {
         Engine* eng = nullptr;
+        PrefixCache* pcache = nullptr;
         uint32_t* pending_p2 = nullptr;
         bool armed = true;
         ~PrefillOverlapCleanup() noexcept {
             if (armed) {
                 if (pending_p2 != nullptr) *pending_p2 = 0U;
                 if (eng != nullptr) (void)eng->finish_overlapped_expert_adapt();
+                if (pcache != nullptr) pcache->release_deferred_bg_copy();
             }
         }
-    } pf_ovl_cleanup{engine_, &pending_phase2_swaps_, true};
+    } pf_ovl_cleanup{engine_, prefix_cache_, &pending_phase2_swaps_, true};
     const bool prof_pf = (std::getenv("XCAL_PROF_PREFILL") != nullptr);
     double pf_restore_ms = 0.0, pf_adapt_rest_ms = 0.0, pf_reset_ms = 0.0;
     double pf_evict_ms = 0.0, pf_eng_ms = 0.0, pf_mtp_ms = 0.0, pf_end_ms = 0.0, pf_ckpt_ms = 0.0;

@@ -290,10 +290,35 @@ public:
     fp16_t* qsa_indexer_tail(uint32_t layer_idx, uint32_t tail_idx = 0) noexcept;
 
     // Optional Tier-512K host backing pointers
+    bool has_host_kv_backing() const noexcept { return h_kv_k_ != nullptr && h_kv_v_ != nullptr; }
     void* host_kv_k_raw_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
     void* host_kv_v_raw_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
     fp16_t* host_kv_k_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
     fp16_t* host_kv_v_by_slot(uint32_t qsa_slot, uint32_t pos = 0) noexcept;
+
+    // Host KV ownership/sync watermark & optional deferred async backfill barrier
+    using HostKvFlushFn = void (*)(void*) noexcept;
+    uint32_t host_kv_synced_len() const noexcept { return host_kv_synced_len_; }
+    uint32_t host_kv_mtp_synced_len() const noexcept { return host_kv_mtp_synced_len_; }
+    void mark_host_kv_synced(uint32_t bb_len, uint32_t mtp_len) noexcept {
+        host_kv_synced_len_ = bb_len;
+        host_kv_mtp_synced_len_ = mtp_len;
+    }
+    void set_host_kv_backfill_barrier(HostKvFlushFn fn, void* ctx) noexcept {
+        host_kv_flush_fn_ = fn;
+        host_kv_flush_ctx_ = ctx;
+    }
+    void clear_host_kv_backfill_barrier() noexcept {
+        host_kv_flush_fn_ = nullptr;
+        host_kv_flush_ctx_ = nullptr;
+    }
+    void flush_host_kv_backfill() const noexcept {
+        HostKvFlushFn fn = host_kv_flush_fn_;
+        void* ctx = host_kv_flush_ctx_;
+        if (fn != nullptr) {
+            fn(ctx);
+        }
+    }
 
 private:
     StateManagerConfig cfg_{};
@@ -330,6 +355,10 @@ private:
 
     uint8_t* h_kv_k_ = nullptr;
     uint8_t* h_kv_v_ = nullptr;
+    uint32_t host_kv_synced_len_ = 0;
+    uint32_t host_kv_mtp_synced_len_ = 0;
+    mutable HostKvFlushFn host_kv_flush_fn_ = nullptr;
+    mutable void* host_kv_flush_ctx_ = nullptr;
 
     std::vector<int32_t> token_history_;
     std::vector<MtpPendingRefresh> mtp_pending_;

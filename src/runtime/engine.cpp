@@ -3659,10 +3659,10 @@ struct Engine::Impl {
     uint32_t mtp_host_kv_synced_len_ = 0;
 
     bool mirror_host_kv_up_to(uint32_t target_pos, bool include_mtp) noexcept {
-        if (state_mgr_.host_kv_k_by_slot(0) == nullptr ||
-            state_mgr_.host_kv_v_by_slot(0) == nullptr) {
+        if (!state_mgr_.has_host_kv_backing()) {
             return true;
         }
+        state_mgr_.flush_host_kv_backfill();
         const uint32_t total_qsa = state_mgr_.num_qsa_layers();
         const uint32_t backbone_qsa = std::min<uint32_t>(kNumBackboneQsaLayers, total_qsa);
         const uint32_t win = state_mgr_.vram_kv_window();
@@ -3686,6 +3686,7 @@ struct Engine::Impl {
         }
 
         if (!bb_copy && !mtp_copy) {
+            state_mgr_.mark_host_kv_synced(host_kv_synced_len_, mtp_host_kv_synced_len_);
             return true;
         }
 
@@ -3735,6 +3736,7 @@ struct Engine::Impl {
             }
             mtp_host_kv_synced_len_ = mtp_target;
         }
+        state_mgr_.mark_host_kv_synced(host_kv_synced_len_, mtp_host_kv_synced_len_);
         return true;
     }
     uint32_t streamer_alias_slots_ = 0;
@@ -6615,13 +6617,14 @@ bool Engine::prefill_tokens(const int32_t* tokens,
             req.h_pos_4d = shifted_pos_4d.data();
         }
 
-        const bool has_host_kv_pf =
-            (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
-             impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
+        const bool has_host_kv_pf = impl_->state_mgr_.has_host_kv_backing();
         const uint32_t win_pf = impl_->state_mgr_.vram_kv_window();
         const bool need_cold_slab = has_host_kv_pf && ((pos_start + n_tokens) > win_pf);
         req.force_host_kv_mirror =
             has_host_kv_pf && (need_cold_slab || (impl_->in_prefill_session_ && impl_->prefill_session_need_cold_kv_));
+        if (need_cold_slab || req.force_host_kv_mirror) {
+            impl_->state_mgr_.flush_host_kv_backfill();
+        }
         if (need_cold_slab && impl_->host_kv_synced_len_ < pos_start) {
             if (!impl_->mirror_host_kv_up_to(pos_start, /*include_mtp=*/false)) {
                 return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
@@ -6659,6 +6662,10 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         impl_->last_prefill_timing_ = pf_res.timings;
         if (!has_host_kv_pf || (pos_start + n_tokens) > win_pf || req.force_host_kv_mirror) {
             impl_->host_kv_synced_len_ = pos_start + n_tokens;
+            if (has_host_kv_pf) {
+                impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
+                                                      impl_->mtp_host_kv_synced_len_);
+            }
         }
         {
             const auto& sc = impl_->prefill_pipeline_.scratch();
@@ -6799,7 +6806,10 @@ bool Engine::prefill_tokens(const int32_t* tokens,
     const uint32_t kv_cap = impl_->state_mgr_.vram_kv_window();
     uint32_t t0 = 0U;
     while (t0 < n_tokens) {
-        const uint32_t max_kt = (use_zs && n_tokens <= 8U) ? 4U : kMaxVerifyTokens;
+        const uint32_t max_kt =
+            (use_zs && n_tokens <= 8U)
+                ? ((n_tokens == kMaxVerifyTokens) ? kMaxVerifyTokens : 4U)
+                : kMaxVerifyTokens;
         uint32_t kt = std::min<uint32_t>(max_kt, n_tokens - t0);
         const uint32_t cur_pos = impl_->state_mgr_.seq_len();
         if (cur_pos < kQsaShortDenseMaxTokens && (cur_pos + kt) > kQsaShortDenseMaxTokens) {
@@ -6821,7 +6831,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         if (use_zs) {
             const bool need_cold_kv = need_cold_kv_short;
             const bool hit_full_graph =
-                !need_cold_kv && (kt <= 4U) &&
+                !need_cold_kv && (kt <= kMaxVerifyTokens) &&
                 (pmode == PrefillGemmMode::kDecodeExactFp32) &&
                 (trunk_prec == HcPrecisionMode::kAutoLlamaCpp);
             if (hit_full_graph) {
@@ -7305,6 +7315,22 @@ uint32_t Engine::adapt_experts_from_counts(const uint32_t* counts_40x256,
         counts_40x256, &impl_->pack_,
         impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
         max_swaps, min_delta);
+}
+
+bool Engine::start_overlapped_expert_adapt(const uint32_t* counts_40x256,
+                                           uint32_t max_swaps,
+                                           uint32_t min_delta,
+                                           bool skip_ema_blend) noexcept {
+    if (impl_ == nullptr || !impl_->initialized_ || (!skip_ema_blend && counts_40x256 == nullptr)) return false;
+    return impl_->expert_cache_.start_overlapped_adapt_from_counts(
+        counts_40x256, &impl_->pack_,
+        impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
+        max_swaps, min_delta, skip_ema_blend);
+}
+
+bool Engine::finish_overlapped_expert_adapt() noexcept {
+    if (impl_ == nullptr || !impl_->initialized_) return false;
+    return impl_->expert_cache_.finish_overlapped_adapt();
 }
 
 TrunkExpertArena& Engine::trunk_arena() noexcept { return impl_->trunk_arena_; }

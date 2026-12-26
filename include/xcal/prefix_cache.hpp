@@ -71,7 +71,12 @@ struct PrefixCacheConfig {
     bool auto_persist_long_checkpoints = false;
     uint32_t auto_persist_min_tokens = 32768;
     uint32_t max_nvme_sessions = 16;
-    std::size_t max_nvme_bytes = 64ULL * 1024 * 1024 * 1024;
+    std::size_t max_nvme_bytes = 30ULL * 1024 * 1024 * 1024;  // 30 GiB NVMe .xhyd quota (0 = unlimited)
+
+    // Short side-request anti-eviction guard: non-prefix requests < short_side_request_max_tokens
+    // never evict resident long sessions >= protected_long_session_min_tokens.
+    uint32_t short_side_request_max_tokens = 512;
+    uint32_t protected_long_session_min_tokens = 4096;
 
     uint32_t io_threads = 12;          // Parallel pread64/pwrite64 + L3 CRC64 workers
     std::size_t dma_ring_slot_bytes = 4ULL * 1024 * 1024;  // 2 x 4 MiB = 8 MiB pinned (GTT safe!)
@@ -110,6 +115,7 @@ struct PrefixCacheStats {
     uint64_t misses = 0;
     uint64_t ram_captures = 0;
     uint64_t ram_evictions = 0;
+    uint64_t short_side_skips = 0;
     uint64_t nvme_persists = 0;
     uint64_t nvme_evictions = 0;
     std::size_t resident_ram_slots = 0;
@@ -188,6 +194,8 @@ public:
     void update_ram_expert_counts(std::span<const int32_t> prefix_tokens,
                                   const uint32_t* counts_40x256,
                                   const uint32_t* mtp_counts_256 = nullptr) noexcept;
+    bool peek_ram_expert_counts(int32_t ram_slot_index,
+                                std::vector<uint32_t>* out_counts) const;
 
     // Inserts an already-built `PrefixCheckpoint` (or `StateSnapshot`) into the 8-slot RAM LRU.
     bool insert_checkpoint(PrefixCheckpoint ckpt, std::string* err_out = nullptr);
@@ -206,14 +214,16 @@ public:
                                 uint32_t min_tail_tokens_to_eval = 0,
                                 hipStream_t stream = nullptr,
                                 HydrationStats* stats_out = nullptr,
-                                std::string* err_out = nullptr);
+                                std::string* err_out = nullptr,
+                                bool defer_host_kv_backfill = false);
 
     // Restores a specific RAM checkpoint into `sm`.
     bool restore_ram_checkpoint(std::size_t slot_idx,
                                 StateManager* sm,
                                 hipStream_t stream = nullptr,
                                 HydrationStats* stats_out = nullptr,
-                                std::string* err_out = nullptr);
+                                std::string* err_out = nullptr,
+                                bool defer_host_kv_backfill = false);
 
     // Direct streaming atomic NVMe persistence (`tmp` + parallel pwrite64/CRC64 + fsync + rename).
     // When `drop_os_page_cache` is true, calls `posix_fadvise(POSIX_FADV_DONTNEED)` after `fsync`
@@ -261,16 +271,21 @@ private:
                                            hipStream_t stream);
     void enforce_ram_budget_locked(std::size_t incoming_bytes,
                                    const Sha256Digest* opt_protected_sha = nullptr,
-                                   uint32_t opt_protected_seq_len = 0);
+                                   uint32_t opt_protected_seq_len = 0,
+                                   bool protect_long_sessions = false);
+    bool should_skip_short_side_locked(std::span<const int32_t> tokens,
+                                       std::size_t incoming_bytes,
+                                       bool* out_protect_long) const noexcept;
     bool insert_checkpoint_locked(PrefixCheckpoint ckpt,
                                   std::size_t deferred_extra_bytes,
                                   const Sha256Digest* opt_protected_sha,
                                   uint32_t opt_protected_seq_len,
                                   PrefixCheckpoint** out_slot_ptr,
                                   std::string* err_out);
-    void enforce_nvme_budget_locked();
+    void enforce_nvme_budget_locked(const std::string& protect_path = "");
     uint64_t resolve_fingerprint_locked(const StateManagerConfig& sm_cfg) const noexcept;
     void wait_bg_kv_locked() const noexcept;
+    static void flush_host_kv_barrier_cb(void* ctx) noexcept;
 
     mutable std::mutex mu_;
     PrefixCacheConfig cfg_{};
@@ -286,6 +301,7 @@ private:
     std::array<void*, 2> dma_host_slots_{nullptr, nullptr};
     std::array<hipEvent_t, 2> dma_events_{nullptr, nullptr};
     std::size_t dma_slot_bytes_ = 0;
+    uint64_t dma_ring_cursor_ = 0;
     bool dma_external_ = false;
     bool dma_ready_ = false;
 
@@ -293,6 +309,7 @@ private:
     mutable std::condition_variable bg_kv_cv_;
     mutable bool bg_kv_go_ = true;
     mutable std::thread bg_kv_thread_;
+    mutable StateManager* bg_kv_target_sm_ = nullptr;
     mutable PrefixCacheStats stats_{};
 };
 

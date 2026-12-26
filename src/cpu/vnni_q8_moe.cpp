@@ -1096,13 +1096,15 @@ struct PrefillColdExpertEntry {
 
 struct PrefillColdVnniState {
     static constexpr uint32_t kMaxTokens = 256U;
+    static constexpr uint32_t kTotalWorkers = kNumCpuPoolWorkers + 1U;  // 13 pool + caller P-core 0 = 6P+8E
     std::vector<uint8_t> x_u8;
     std::vector<float> x_d;
-    std::array<std::vector<int32_t>, kNumCpuPoolWorkers> worker_acc;
-    std::array<std::vector<float>, kNumCpuPoolWorkers> worker_h_fp32;
-    std::array<std::vector<uint8_t>, kNumCpuPoolWorkers> worker_h_u8;
-    std::array<std::vector<float>, kNumCpuPoolWorkers> worker_h_d;
-    std::array<uint8_t, kNumCpuPoolWorkers> worker_dirty{};
+    std::array<std::vector<int32_t>, kTotalWorkers> worker_acc;
+    std::array<std::vector<float>, kTotalWorkers> worker_h_fp32;
+    std::array<std::vector<uint8_t>, kTotalWorkers> worker_h_u8;
+    std::array<std::vector<float>, kTotalWorkers> worker_h_d;
+    std::array<uint8_t, kTotalWorkers> worker_dirty{};
+    std::array<std::array<uint8_t, kMaxTokens>, kTotalWorkers> worker_tok_dirty{};
 
     void ensure_capacity(uint32_t n_tokens) {
         const std::size_t need_x = static_cast<std::size_t>(n_tokens) * kHiddenDim;
@@ -1111,12 +1113,13 @@ struct PrefillColdVnniState {
         const std::size_t need_hd = static_cast<std::size_t>(n_tokens) * (kExpertFfnDim / kQ8BlockSize);
         if (x_u8.size() < need_x) x_u8.resize(need_x);
         if (x_d.size() < need_d) x_d.resize(need_d);
-        for (uint32_t w = 0; w < kNumCpuPoolWorkers; ++w) {
+        for (uint32_t w = 0; w < kTotalWorkers; ++w) {
             if (worker_acc[w].size() < need_x) worker_acc[w].resize(need_x);
             if (worker_h_fp32[w].size() < need_h) worker_h_fp32[w].resize(need_h);
             if (worker_h_u8[w].size() < need_h) worker_h_u8[w].resize(need_h);
             if (worker_h_d[w].size() < need_hd) worker_h_d[w].resize(need_hd);
             worker_dirty[w] = 0U;
+            std::memset(worker_tok_dirty[w].data(), 0, n_tokens);
         }
     }
 };
@@ -1127,6 +1130,7 @@ struct PrefillColdMoEJob {
     uint32_t n_tokens = 0;
     const PrefillColdExpertEntry* experts = nullptr;
     uint32_t num_experts = 0;
+    uint32_t e_core_exp_limit = 0;
     const uint32_t* pair_tok = nullptr;
     const float* pair_w = nullptr;
     PrefillColdVnniState* st = nullptr;
@@ -1134,13 +1138,12 @@ struct PrefillColdMoEJob {
     XCAL_CACHELINE_ALIGN std::atomic<uint32_t> next_exp{0};
 };
 
-void prefill_cold_moe_worker(uint32_t worker_idx, bool /*is_p_core*/, void* raw_ctx) noexcept {
+void prefill_cold_moe_worker(uint32_t worker_idx, bool is_p_core, void* raw_ctx) noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
     auto& job = *static_cast<PrefillColdMoEJob*>(raw_ctx);
     PrefillColdVnniState& st = *job.st;
-    const std::size_t out_elems = static_cast<std::size_t>(job.n_tokens) * kHiddenDim;
     int32_t* w_acc = st.worker_acc[worker_idx].data();
-    bool zeroed = false;
+    uint8_t* w_tok_dirty = st.worker_tok_dirty[worker_idx].data();
     uint64_t local_exps = 0;
 
     float* h_fp32 = st.worker_h_fp32[worker_idx].data();
@@ -1152,18 +1155,25 @@ void prefill_cold_moe_worker(uint32_t worker_idx, bool /*is_p_core*/, void* raw_
     const __m256 v_q22 = _mm256_set1_ps(4194304.0f);
 
     while (true) {
+        if (!is_p_core && job.next_exp.load(std::memory_order_relaxed) >= job.e_core_exp_limit) {
+            break;
+        }
         const uint32_t idx = job.next_exp.fetch_add(1U, std::memory_order_relaxed);
         if (idx >= job.num_experts) {
             break;
         }
-        if (!zeroed) {
-            std::memset(w_acc, 0, out_elems * sizeof(int32_t));
-            st.worker_dirty[worker_idx] = 1U;
-            zeroed = true;
-        }
+        st.worker_dirty[worker_idx] = 1U;
         ++local_exps;
 
         const PrefillColdExpertEntry& ent = job.experts[idx];
+        for (uint32_t k = 0; k < ent.count; ++k) {
+            const uint32_t tok = job.pair_tok[ent.offset + k];
+            if (w_tok_dirty[tok] == 0U) {
+                std::memset(w_acc + static_cast<std::size_t>(tok) * kHiddenDim,
+                            0, kHiddenDim * sizeof(int32_t));
+                w_tok_dirty[tok] = 1U;
+            }
+        }
         const Q8_0SView gu = job.arena->gate_up_view(job.layer, ent.expert_id);
         const Q8_0SView dn = job.arena->down_view(job.layer, ent.expert_id);
         const int16_t* gu_tiled_base = job.arena->gate_up_tiled_wsum(job.layer, ent.expert_id);
@@ -1363,38 +1373,28 @@ void run_vnni_q8_moe_prefill_cold_i32(const TrunkExpertArena& arena,
             n_tiles);
     }
 
-    std::sort(entries.data(), entries.data() + num_cold,
-              [](const PrefillColdExpertEntry& a, const PrefillColdExpertEntry& b) {
-                  if (a.count != b.count) return a.count > b.count;
-                  return a.expert_id < b.expert_id;
-              });
-
     PrefillColdMoEJob job{};
     job.arena = &arena;
     job.layer = layer;
     job.n_tokens = n_tokens;
     job.experts = entries.data();
     job.num_experts = num_cold;
+    job.e_core_exp_limit = (num_cold > 6U) ? (num_cold - 2U) : num_cold;
     job.pair_tok = pair_tok.data();
     job.pair_w = pair_w.data();
     job.st = &st;
     job.pool = &pool;
-    pool.run_custom(prefill_cold_moe_worker, &job);
+    pool.run_custom_with_caller(prefill_cold_moe_worker, &job);
 
-    uint32_t dirty_ids[kNumCpuPoolWorkers];
+    uint32_t dirty_ids[PrefillColdVnniState::kTotalWorkers];
     uint32_t n_dirty = 0U;
-    for (uint32_t w = 0; w < kNumCpuPoolWorkers; ++w) {
+    for (uint32_t w = 0; w < PrefillColdVnniState::kTotalWorkers; ++w) {
         if (st.worker_dirty[w] != 0U) {
             dirty_ids[n_dirty++] = w;
         }
     }
     if (n_dirty == 0U) {
         std::memset(out_i32_q22, 0, static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int32_t));
-        return;
-    }
-    if (n_dirty == 1U) {
-        std::memcpy(out_i32_q22, st.worker_acc[dirty_ids[0]].data(),
-                    static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(int32_t));
         return;
     }
 
@@ -1405,35 +1405,52 @@ void run_vnni_q8_moe_prefill_cold_i32(const TrunkExpertArena& arena,
         uint32_t n_tokens;
         int32_t* out;
     } rctx{&st, dirty_ids, n_dirty, n_tokens, out_i32_q22};
-    static constexpr uint32_t kRedTokTile = 4U;
+    static constexpr uint32_t kRedTokTile = 2U;
     const uint32_t r_tiles = (n_tokens + kRedTokTile - 1U) / kRedTokTile;
     pool.run_tiles(
         [](uint32_t tile, uint32_t, bool, void* p) {
             const auto& c = *static_cast<const RedCtx*>(p);
             const uint32_t t_beg = tile * kRedTokTile;
             const uint32_t t_end = std::min<uint32_t>(c.n_tokens, t_beg + kRedTokTile);
-            const std::size_t off0 = static_cast<std::size_t>(t_beg) * kHiddenDim;
-            const std::size_t cnt = static_cast<std::size_t>(t_end - t_beg) * kHiddenDim;
-            const int32_t* src0 = c.st->worker_acc[c.dirty_ids[0]].data() + off0;
-            int32_t* dst = c.out + off0;
+            for (uint32_t t = t_beg; t < t_end; ++t) {
+                uint32_t active_w[PrefillColdVnniState::kTotalWorkers];
+                uint32_t n_act = 0U;
+                for (uint32_t d = 0U; d < c.n_dirty; ++d) {
+                    const uint32_t wid = c.dirty_ids[d];
+                    if (c.st->worker_tok_dirty[wid][t] != 0U) {
+                        active_w[n_act++] = wid;
+                    }
+                }
+                const std::size_t off0 = static_cast<std::size_t>(t) * kHiddenDim;
+                int32_t* dst = c.out + off0;
+                if (n_act == 0U) {
+                    std::memset(dst, 0, kHiddenDim * sizeof(int32_t));
+                    continue;
+                }
+                const int32_t* src0 = c.st->worker_acc[active_w[0]].data() + off0;
+                if (n_act == 1U) {
+                    std::memcpy(dst, src0, kHiddenDim * sizeof(int32_t));
+                    continue;
+                }
 #if defined(__x86_64__) || defined(_M_X64)
-            for (std::size_t i = 0; i < cnt; i += 8U) {
-                __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src0 + i));
-                for (uint32_t d = 1U; d < c.n_dirty; ++d) {
-                    const int32_t* sd = c.st->worker_acc[c.dirty_ids[d]].data() + off0 + i;
-                    acc = _mm256_add_epi32(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sd)));
+                for (std::size_t i = 0; i < kHiddenDim; i += 8U) {
+                    __m256i acc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src0 + i));
+                    for (uint32_t d = 1U; d < n_act; ++d) {
+                        const int32_t* sd = c.st->worker_acc[active_w[d]].data() + off0 + i;
+                        acc = _mm256_add_epi32(acc, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sd)));
+                    }
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), acc);
                 }
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), acc);
-            }
 #else
-            for (std::size_t i = 0; i < cnt; ++i) {
-                int32_t sum = src0[i];
-                for (uint32_t d = 1U; d < c.n_dirty; ++d) {
-                    sum += c.st->worker_acc[c.dirty_ids[d]][off0 + i];
+                for (std::size_t i = 0; i < kHiddenDim; ++i) {
+                    int32_t sum = src0[i];
+                    for (uint32_t d = 1U; d < n_act; ++d) {
+                        sum += c.st->worker_acc[active_w[d]][off0 + i];
+                    }
+                    dst[i] = sum;
                 }
-                dst[i] = sum;
-            }
 #endif
+            }
         },
         &rctx,
         r_tiles);

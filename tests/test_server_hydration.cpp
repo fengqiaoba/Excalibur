@@ -1678,7 +1678,275 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
         std::printf("  [PASS] [Stage 3.5 P1-3] Dual-precision RAM & NVMe coexistence filtering verified!\n");
     }
 
-    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 blind-review regressions passed!\n");
+    // ------------------------------------------------------------------------
+    // 4G. [R5-a] Short side-request (<512 tok) anti-eviction protection for >=4096 long sessions
+    // ------------------------------------------------------------------------
+    {
+        StateManagerConfig sm_cfg{};
+        sm_cfg.tier = ContextTier::kCustom;
+        sm_cfg.kv_precision = kv_prec;
+        sm_cfg.max_seq_len = 8192U;
+        sm_cfg.vram_kv_window = 8192U;
+        sm_cfg.allocate_gdn_s_checkpoint = false;
+        sm_cfg.allocate_gdn_replay_stash = false;
+        StateManager sm;
+        std::string err;
+        TEST_ASSERT(sm.init(sm_cfg, &err), err.c_str());
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.max_ram_slots = 3U;
+        pc_cfg.max_ram_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        pc_cfg.store_host_kv_in_ram = false;
+        pc_cfg.model_fingerprint = compute_state_fingerprint(sm_cfg);
+        PrefixCache pc;
+        TEST_ASSERT(pc.init(pc_cfg, &err), err.c_str());
+
+        auto make_tokens = [](uint32_t len, int32_t base) {
+            std::vector<int32_t> t(len);
+            for (uint32_t i = 0; i < len; ++i) t[i] = base + static_cast<int32_t>(i % 1000U);
+            return t;
+        };
+        auto capture_seq = [&](const std::vector<int32_t>& toks) -> bool {
+            if (!sm.reset(nullptr)) return false;
+            if (!sm.advance(static_cast<uint32_t>(toks.size()), toks.data(), 0U)) return false;
+            sm.set_mtp_kv_len(static_cast<uint32_t>(toks.size()));
+            return pc.capture_checkpoint(sm, false, nullptr, nullptr, &err);
+        };
+
+        // Case 1: 2 long sessions (>=4096) + 1 short (354 tok, like short_code): ample room -> all 3 cached!
+        const auto long1 = make_tokens(4096U, 10000);
+        const auto long2 = make_tokens(4608U, 20000);
+        const auto short_code_354 = make_tokens(354U, 30000);
+        TEST_ASSERT(capture_seq(long1), "R5-a 4G: capture long1 failed");
+        TEST_ASSERT(capture_seq(long2), "R5-a 4G: capture long2 failed");
+        TEST_ASSERT(capture_seq(short_code_354), "R5-a 4G: capture short_code_354 failed");
+        TEST_ASSERT(pc.resident_ram_count() == 3U, "R5-a 4G: expected 3 resident slots");
+        {
+            auto q = short_code_354;
+            q.push_back(999);
+            const auto m = pc.match_longest_prefix(q, 1U, pc_cfg.model_fingerprint, kv_prec);
+            TEST_ASSERT(m.hit && m.matched_tokens == 354U,
+                        "R5-a 4G: 354-tok short_code must cache & hit when budget has room!");
+        }
+
+        // Case 2: Another short side-request (200 tok title gen) arrives when cache is full (2 long + 1 short):
+        //         MUST evict the older short session, NEVER long1 or long2!
+        const auto title_200 = make_tokens(200U, 40000);
+        TEST_ASSERT(capture_seq(title_200), "R5-a 4G: capture title_200 failed");
+        TEST_ASSERT(pc.resident_ram_count() == 3U, "R5-a 4G: expected 3 resident slots after short eviction");
+        {
+            auto q1 = long1; q1.push_back(1);
+            auto q2 = long2; q2.push_back(2);
+            auto qt = title_200; qt.push_back(3);
+            TEST_ASSERT(pc.match_longest_prefix(q1, 1U, pc_cfg.model_fingerprint, kv_prec).matched_tokens == 4096U,
+                        "R5-a 4G: long1 was evicted by short side-request!");
+            TEST_ASSERT(pc.match_longest_prefix(q2, 1U, pc_cfg.model_fingerprint, kv_prec).matched_tokens == 4608U,
+                        "R5-a 4G: long2 was evicted by short side-request!");
+            TEST_ASSERT(pc.match_longest_prefix(qt, 1U, pc_cfg.model_fingerprint, kv_prec).matched_tokens == 200U,
+                        "R5-a 4G: title_200 should replace older short slot!");
+        }
+
+        // Case 3: Fill all 3 slots with >=4096 long sessions; then send a 180-tok short side-request:
+        //         MUST skip capture and preserve ALL 3 long sessions with 0 long evictions!
+        const auto long3 = make_tokens(5120U, 50000);
+        const auto long4 = make_tokens(5632U, 55000);
+        TEST_ASSERT(capture_seq(long3), "R5-a 4G: capture long3 failed");
+        TEST_ASSERT(capture_seq(long4), "R5-a 4G: capture long4 failed");
+        // Ensure all 3 slots are >=4096 (long1/long2/title_200 -> after long3+long4, 3 slots are long3, long4, and either long2 or title_200; capture long5 if needed)
+        const auto long5 = make_tokens(6144U, 58000);
+        TEST_ASSERT(capture_seq(long5), "R5-a 4G: capture long5 failed");
+        const uint64_t ev_before = pc.stats().ram_evictions;
+        const auto title_180 = make_tokens(180U, 60000);
+        TEST_ASSERT(capture_seq(title_180), "R5-a 4G: skip of title_180 should return true cleanly");
+        TEST_ASSERT(pc.stats().ram_evictions == ev_before && pc.stats().short_side_skips >= 1U,
+                    "R5-a 4G: short side-request must be skipped when only >=4096 long sessions remain!");
+        {
+            auto q3 = long3; q3.push_back(1);
+            auto q4 = long4; q4.push_back(2);
+            auto q5 = long5; q5.push_back(3);
+            TEST_ASSERT(pc.match_longest_prefix(q3, 1U, pc_cfg.model_fingerprint, kv_prec).matched_tokens == 5120U &&
+                            pc.match_longest_prefix(q4, 1U, pc_cfg.model_fingerprint, kv_prec).matched_tokens == 5632U &&
+                            pc.match_longest_prefix(q5, 1U, pc_cfg.model_fingerprint, kv_prec).matched_tokens == 6144U,
+                        "R5-a 4G: all 3 >=4096 long sessions must survive short side-request!");
+        }
+        std::printf("  [PASS] [R5-a 4G] Short side-request (<512 tok) anti-eviction guard verified!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 4H. [R5-a] NVMe .xhyd Disk Cache Quota Automatic LRU Eviction & Symlink Safety
+    // ------------------------------------------------------------------------
+    {
+        const std::string lru_dir =
+            "/tmp/xcal_r5a_nvme_lru_" + std::to_string(::getpid()) + "_" + kv_precision_name(kv_prec);
+        (void)::mkdir(lru_dir.c_str(), 0700);
+        std::vector<std::string> lru_cleanup;
+
+        StateManagerConfig sm_cfg{};
+        sm_cfg.tier = ContextTier::kCustom;
+        sm_cfg.kv_precision = kv_prec;
+        sm_cfg.max_seq_len = 512U;
+        sm_cfg.vram_kv_window = 512U;
+        sm_cfg.allocate_gdn_s_checkpoint = false;
+        sm_cfg.allocate_gdn_replay_stash = false;
+        StateManager sm;
+        std::string err;
+        TEST_ASSERT(sm.init(sm_cfg, &err), err.c_str());
+
+        // Each 256-tok .xhyd is ~75 MiB -> set quota to 165 MiB (fits 2 files, NOT 3!)
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.max_ram_slots = 4U;
+        pc_cfg.nvme_hydration_dir = lru_dir;
+        pc_cfg.auto_discover_nvme_on_init = false;
+        pc_cfg.max_nvme_sessions = 16U;
+        pc_cfg.max_nvme_bytes = 165ULL * 1024ULL * 1024ULL;
+        pc_cfg.model_fingerprint = compute_state_fingerprint(sm_cfg);
+        PrefixCache pc;
+        TEST_ASSERT(pc.init(pc_cfg, &err), err.c_str());
+
+        // Create a decoy symlink ending in .xhyd -> must NEVER be followed or deleted!
+        const std::string outside_target = lru_dir + "_outside_target.txt";
+        {
+            FILE* tf = std::fopen(outside_target.c_str(), "wb");
+            TEST_ASSERT(tf != nullptr, "R5-a 4H: create outside target failed");
+            (void)std::fwrite("DO_NOT_DELETE", 1, 13, tf);
+            std::fclose(tf);
+        }
+        const std::string sym_xhyd = lru_dir + "/evil_link.xhyd";
+        (void)::unlink(sym_xhyd.c_str());
+        TEST_ASSERT(::symlink(outside_target.c_str(), sym_xhyd.c_str()) == 0, "R5-a 4H: symlink failed");
+        lru_cleanup.push_back(sym_xhyd);
+
+        auto persist_tag = [&](int32_t base, std::string* path_out) -> bool {
+            if (!sm.reset(nullptr)) return false;
+            std::vector<int32_t> toks(256U);
+            for (uint32_t i = 0; i < 256U; ++i) toks[i] = base + static_cast<int32_t>(i);
+            if (!sm.advance(256U, toks.data(), 0U)) return false;
+            sm.set_mtp_kv_len(256U);
+            return pc.persist_session_to_nvme(sm, path_out, false, nullptr, nullptr, &err);
+        };
+
+        std::string p1, p2, p3;
+        TEST_ASSERT(persist_tag(1000, &p1), err.c_str());
+        lru_cleanup.push_back(p1);
+        TEST_ASSERT(persist_tag(2000, &p2), err.c_str());
+        lru_cleanup.push_back(p2);
+        // Touch p1 via hydrate so p2 becomes the LRU victim!
+        TEST_ASSERT(pc.hydrate_session_from_nvme(p1, &sm, nullptr, nullptr, &err), err.c_str());
+
+        // Persist p3 -> exceeds 165 MiB cap -> MUST evict p2 (LRU), keeping p1 (touched) and p3 (newest)!
+        TEST_ASSERT(persist_tag(3000, &p3), err.c_str());
+        lru_cleanup.push_back(p3);
+
+        struct stat st1{}, st2{}, st3{}, st_out{};
+        TEST_ASSERT(::stat(p1.c_str(), &st1) == 0, "R5-a 4H: touched p1 should survive LRU cleanup!");
+        TEST_ASSERT(::stat(p2.c_str(), &st2) != 0, "R5-a 4H: untouched LRU p2 must be evicted!");
+        TEST_ASSERT(::stat(p3.c_str(), &st3) == 0, "R5-a 4H: newly persisted p3 must NEVER be evicted!");
+        TEST_ASSERT(::stat(outside_target.c_str(), &st_out) == 0,
+                    "R5-a 4H: symlink target outside cache dir must remain untouched!");
+        TEST_ASSERT(pc.stats().indexed_nvme_sessions == 2U && pc.stats().nvme_evictions >= 1U,
+                    "R5-a 4H: nvme_index_ not synchronized after LRU eviction!");
+
+        // Even with a tiny 1 MiB quota (< single .xhyd), newly persisted p4 MUST NOT delete itself!
+        PrefixCacheConfig tiny_nvme = pc_cfg;
+        tiny_nvme.max_nvme_bytes = 1ULL * 1024ULL * 1024ULL;
+        PrefixCache pc_tiny;
+        TEST_ASSERT(pc_tiny.init(tiny_nvme, &err), err.c_str());
+        std::string p4;
+        {
+            TEST_ASSERT(sm.reset(nullptr), "R5-a 4H: reset for p4");
+            std::vector<int32_t> toks(256U, 4444);
+            TEST_ASSERT(sm.advance(256U, toks.data(), 0U), "R5-a 4H: advance p4");
+            sm.set_mtp_kv_len(256U);
+            TEST_ASSERT(pc_tiny.persist_session_to_nvme(sm, &p4, false, nullptr, nullptr, &err), err.c_str());
+            lru_cleanup.push_back(p4);
+        }
+        struct stat st4{};
+        TEST_ASSERT(::stat(p4.c_str(), &st4) == 0, "R5-a 4H: newly persisted p4 was self-deleted under tiny quota!");
+        TEST_ASSERT(::stat(p1.c_str(), &st1) != 0 && ::stat(p3.c_str(), &st3) != 0,
+                    "R5-a 4H: older p1 & p3 should be evicted under tiny quota!");
+
+        (void)::unlink(outside_target.c_str());
+        cleanup_dir_files(lru_dir, lru_cleanup);
+        std::printf("  [PASS] [R5-a 4H] NVMe .xhyd disk quota LRU cleanup & symlink safety verified!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 4I. [R5-a] Deferred Async Host KV Backfill (A -> B -> async restore A -> flush) Zero Pollution
+    // ------------------------------------------------------------------------
+    {
+        StateManagerConfig sm_cfg =
+            StateManagerConfig::preset_tier_512k(/*with_host_kv=*/true, /*with_s_checkpoint=*/false, kv_prec);
+        sm_cfg.allocate_gdn_replay_stash = false;
+        StateManager sm;
+        std::string err;
+        TEST_ASSERT(sm.init(sm_cfg, &err), err.c_str());
+
+        PrefixCacheConfig pc_cfg{};
+        pc_cfg.max_ram_slots = 4U;
+        pc_cfg.max_ram_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+        pc_cfg.store_host_kv_in_ram = false;
+        pc_cfg.model_fingerprint = compute_state_fingerprint(sm_cfg);
+        PrefixCache pc;
+        TEST_ASSERT(pc.init(pc_cfg, &err), err.c_str());
+
+        const uint32_t len_a = 1024U, len_b = 1536U;
+        const std::size_t cell_b = sm.kv_cell_bytes();
+        const uint32_t nq = sm.num_qsa_layers();
+        std::vector<int32_t> tok_a(len_a), tok_b(len_b);
+        for (uint32_t i = 0; i < len_a; ++i) tok_a[i] = static_cast<int32_t>(500 + (i % 400));
+        for (uint32_t i = 0; i < len_b; ++i) tok_b[i] = static_cast<int32_t>(8500 + (i % 400));
+
+        std::vector<uint8_t> pat_a_k(len_a * cell_b, 0x6AU), pat_a_v(len_a * cell_b, 0x95U);
+        for (uint32_t q = 0; q < nq; ++q) {
+            TEST_ASSERT(hipMemcpy(sm.qsa_vram_k_raw_by_slot(q, 0), pat_a_k.data(), pat_a_k.size(),
+                                  hipMemcpyHostToDevice) == hipSuccess &&
+                            hipMemcpy(sm.qsa_vram_v_raw_by_slot(q, 0), pat_a_v.data(), pat_a_v.size(),
+                                      hipMemcpyHostToDevice) == hipSuccess,
+                        "R5-a 4I: upload A failed");
+            std::memcpy(sm.host_kv_k_raw_by_slot(q, 0), pat_a_k.data(), pat_a_k.size());
+            std::memcpy(sm.host_kv_v_raw_by_slot(q, 0), pat_a_v.data(), pat_a_v.size());
+        }
+        TEST_ASSERT(sm.advance(len_a, tok_a.data(), 0U), "R5-a 4I: advance A");
+        sm.set_mtp_kv_len(len_a);
+        sm.mark_host_kv_synced(len_a, len_a);
+        TEST_ASSERT(pc.capture_checkpoint(sm, false, nullptr, nullptr, &err, nullptr, nullptr, true), err.c_str());
+        pc.flush_deferred_bg_copy();
+
+        // Overwrite with Session B
+        TEST_ASSERT(sm.reset(nullptr), "R5-a 4I: reset B");
+        std::vector<uint8_t> pat_b_k(len_b * cell_b, 0xD3U), pat_b_v(len_b * cell_b, 0x2CU);
+        for (uint32_t q = 0; q < nq; ++q) {
+            std::memcpy(sm.host_kv_k_raw_by_slot(q, 0), pat_b_k.data(), pat_b_k.size());
+            std::memcpy(sm.host_kv_v_raw_by_slot(q, 0), pat_b_v.data(), pat_b_v.size());
+        }
+        TEST_ASSERT(sm.advance(len_b, tok_b.data(), 0U), "R5-a 4I: advance B");
+        sm.set_mtp_kv_len(len_b);
+
+        // Async deferred RAM restore of Session A, then flush via StateManager barrier!
+        std::vector<int32_t> qa = tok_a;
+        qa.push_back(77);
+        HydrationStats hyd{};
+        TEST_ASSERT(pc.restore_longest_prefix(qa, &sm, 1U, nullptr, &hyd, &err,
+                                              /*defer_host_kv_backfill=*/true) &&
+                        hyd.matched_tokens == len_a,
+                    "R5-a 4I: deferred restore A failed");
+        sm.flush_host_kv_backfill();
+        for (uint32_t q = 0; q < nq; ++q) {
+            const uint8_t* hk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, 0));
+            const uint8_t* hv = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, 0));
+            TEST_ASSERT(std::memcmp(hk, pat_a_k.data(), pat_a_k.size()) == 0 &&
+                            std::memcmp(hv, pat_a_v.data(), pat_a_v.size()) == 0,
+                        "R5-a 4I: Host KV polluted after deferred async backfill!");
+            const uint8_t* tk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, len_a));
+            const uint8_t* tv = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, len_a));
+            for (std::size_t i = 0; i < (len_b - len_a) * cell_b; ++i) {
+                TEST_ASSERT(tk[i] == 0U && tv[i] == 0U, "R5-a 4I: Stale B tail not zeroed!");
+            }
+        }
+        std::printf("  [PASS] [R5-a 4I] Deferred async Host KV backfill + StateManager barrier verified!\n");
+    }
+
+    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a regressions passed!\n");
     return true;
 }
 

@@ -618,6 +618,7 @@ void PrefixCache::release() noexcept {
         dma_arena_.release();
     }
     dma_slot_bytes_ = 0;
+    dma_ring_cursor_ = 0;
     dma_external_ = false;
     dma_ready_ = false;
 
@@ -728,10 +729,9 @@ bool PrefixCache::upload_vram_via_dma_ring_locked(void* d_dst,
     const auto* src = static_cast<const uint8_t*>(h_src);
 
     std::size_t off = 0;
-    std::size_t chunk_idx = 0;
     while (off < bytes) {
         const std::size_t chunk = std::min<std::size_t>(bytes - off, slot_sz);
-        const std::size_t slot = chunk_idx & 1U;
+        const std::size_t slot = static_cast<std::size_t>(dma_ring_cursor_ & 1ULL);
         if (hipEventSynchronize(dma_events_[slot]) != hipSuccess) {
             return false;
         }
@@ -747,7 +747,7 @@ bool PrefixCache::upload_vram_via_dma_ring_locked(void* d_dst,
             return false;
         }
         off += chunk;
-        ++chunk_idx;
+        ++dma_ring_cursor_;
     }
     return true;
 }
@@ -806,6 +806,13 @@ bool PrefixCache::download_vram_via_dma_ring_locked(void* h_dst,
     return true;
 }
 
+void PrefixCache::flush_host_kv_barrier_cb(void* ctx) noexcept {
+    auto* self = static_cast<PrefixCache*>(ctx);
+    if (self != nullptr) {
+        self->flush_deferred_bg_copy();
+    }
+}
+
 void PrefixCache::wait_bg_kv_locked() const noexcept {
     if (bg_kv_thread_.joinable()) {
         {
@@ -814,6 +821,10 @@ void PrefixCache::wait_bg_kv_locked() const noexcept {
         }
         bg_kv_cv_.notify_all();
         bg_kv_thread_.join();
+    }
+    if (bg_kv_target_sm_ != nullptr) {
+        bg_kv_target_sm_->clear_host_kv_backfill_barrier();
+        bg_kv_target_sm_ = nullptr;
     }
 }
 
@@ -830,9 +841,50 @@ void PrefixCache::flush_deferred_bg_copy() noexcept {
     wait_bg_kv_locked();
 }
 
+bool PrefixCache::should_skip_short_side_locked(std::span<const int32_t> tokens,
+                                                std::size_t incoming_bytes,
+                                                bool* out_protect_long) const noexcept {
+    if (out_protect_long != nullptr) {
+        *out_protect_long = false;
+    }
+    if (cfg_.short_side_request_max_tokens == 0U ||
+        cfg_.protected_long_session_min_tokens == 0U ||
+        tokens.size() >= cfg_.short_side_request_max_tokens) {
+        return false;
+    }
+    std::size_t long_slots = 0;
+    std::size_t long_bytes = 0;
+    bool shares_long_prefix = false;
+    for (const auto& s : ram_slots_) {
+        if (s.seq_len >= cfg_.protected_long_session_min_tokens) {
+            ++long_slots;
+            long_bytes += s.memory_bytes();
+            if (!tokens.empty() && s.tokens.size() >= tokens.size() &&
+                std::memcmp(s.tokens.data(), tokens.data(), tokens.size() * sizeof(int32_t)) == 0) {
+                shares_long_prefix = true;
+            }
+        }
+    }
+    if (long_slots == 0 || shares_long_prefix) {
+        return false;
+    }
+    if (out_protect_long != nullptr) {
+        *out_protect_long = true;
+    }
+    if (long_slots + 1U > cfg_.max_ram_slots) {
+        return true;
+    }
+    if (cfg_.max_ram_bytes > 0U &&
+        (incoming_bytes > cfg_.max_ram_bytes || long_bytes > cfg_.max_ram_bytes - incoming_bytes)) {
+        return true;
+    }
+    return false;
+}
+
 void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes,
                                             const Sha256Digest* opt_protected_sha,
-                                            uint32_t opt_protected_seq_len) {
+                                            uint32_t opt_protected_seq_len,
+                                            bool protect_long_sessions) {
     wait_bg_kv_locked();
     if (cfg_.max_ram_slots == 0U) {
         ram_slots_.clear();
@@ -840,6 +892,11 @@ void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes,
         return;
     }
     auto is_protected = [&](const PrefixCheckpoint& s) -> bool {
+        if (protect_long_sessions &&
+            cfg_.protected_long_session_min_tokens > 0U &&
+            s.seq_len >= cfg_.protected_long_session_min_tokens) {
+            return true;
+        }
         return opt_protected_sha != nullptr &&
                s.seq_len == opt_protected_seq_len &&
                s.prefix_sha256 == *opt_protected_sha;
@@ -857,6 +914,9 @@ void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes,
             }
         }
         if (victim == ram_slots_.end()) {
+            if (protect_long_sessions) {
+                break;  // Never evict protected long sessions for a short side-request
+            }
             victim = std::min_element(ram_slots_.begin(),
                                       ram_slots_.end(),
                                       [](const PrefixCheckpoint& a, const PrefixCheckpoint& b) {
@@ -870,24 +930,107 @@ void PrefixCache::enforce_ram_budget_locked(std::size_t incoming_bytes,
     }
 }
 
-void PrefixCache::enforce_nvme_budget_locked() {
-    std::size_t total_nvme = 0;
-    for (const auto& e : nvme_index_) {
-        total_nvme += e.file_bytes;
+void PrefixCache::enforce_nvme_budget_locked(const std::string& protect_path) {
+    if (cfg_.nvme_hydration_dir.empty() ||
+        (cfg_.max_nvme_sessions == 0U && cfg_.max_nvme_bytes == 0U)) {
+        return;
     }
-    while (!nvme_index_.empty() &&
-           ((cfg_.max_nvme_sessions > 0U && nvme_index_.size() > cfg_.max_nvme_sessions) ||
-            (cfg_.max_nvme_bytes > 0U && total_nvme > cfg_.max_nvme_bytes))) {
-        auto victim = std::min_element(nvme_index_.begin(),
-                                       nvme_index_.end(),
-                                       [](const NvmeSessionEntry& a, const NvmeSessionEntry& b) {
-                                           return a.lru_tick < b.lru_tick;
-                                       });
-        (void)::unlink(victim->file_path.c_str());
-        total_nvme = (total_nvme >= victim->file_bytes) ? (total_nvme - victim->file_bytes) : 0U;
-        nvme_index_.erase(victim);
+    const int dfd = ::open(cfg_.nvme_hydration_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        return;
+    }
+    const int dup_fd = ::dup(dfd);
+    if (dup_fd < 0) {
+        ::close(dfd);
+        return;
+    }
+    DIR* dir = ::fdopendir(dup_fd);
+    if (dir == nullptr) {
+        ::close(dup_fd);
+        ::close(dfd);
+        return;
+    }
+
+    struct DiskXhyd {
+        std::string name;
+        std::string full_path;
+        std::size_t bytes = 0;
+        uint64_t lru_tick = 0;
+        int64_t mtime_ns = 0;
+    };
+    std::vector<DiskXhyd> disk_files;
+    std::size_t total_disk_bytes = 0;
+
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(dir)) != nullptr) {
+        const std::string_view name(ent->d_name);
+        if (name.size() < 6U || name.substr(name.size() - 5U) != ".xhyd") {
+            continue;
+        }
+        if (name.find('/') != std::string_view::npos || name == "." || name == "..") {
+            continue;
+        }
+        struct stat st{};
+        if (::fstatat(dfd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        DiskXhyd d{};
+        d.name = std::string(name);
+        d.full_path = cfg_.nvme_hydration_dir + "/" + d.name;
+        d.bytes = static_cast<std::size_t>(st.st_size);
+#if defined(__APPLE__)
+        d.mtime_ns = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                     static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+        d.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                     static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+        for (const auto& idx_e : nvme_index_) {
+            if (idx_e.file_path == d.full_path) {
+                d.lru_tick = idx_e.lru_tick;
+                break;
+            }
+        }
+        total_disk_bytes += d.bytes;
+        disk_files.push_back(std::move(d));
+    }
+    ::closedir(dir);
+
+    while (!disk_files.empty() &&
+           ((cfg_.max_nvme_sessions > 0U && disk_files.size() > cfg_.max_nvme_sessions) ||
+            (cfg_.max_nvme_bytes > 0U && total_disk_bytes > cfg_.max_nvme_bytes))) {
+        auto victim = disk_files.end();
+        for (auto it = disk_files.begin(); it != disk_files.end(); ++it) {
+            if (!protect_path.empty() && it->full_path == protect_path) {
+                continue;  // Never delete the just-persisted .xhyd file
+            }
+            if (victim == disk_files.end() ||
+                it->lru_tick < victim->lru_tick ||
+                (it->lru_tick == victim->lru_tick && it->mtime_ns < victim->mtime_ns)) {
+                victim = it;
+            }
+        }
+        if (victim == disk_files.end()) {
+            break;
+        }
+        struct stat vst{};
+        if (::fstatat(dfd, victim->name.c_str(), &vst, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(vst.st_mode)) {
+            (void)::unlinkat(dfd, victim->name.c_str(), 0);
+        }
+        total_disk_bytes =
+            (total_disk_bytes >= victim->bytes) ? (total_disk_bytes - victim->bytes) : 0U;
+        const std::string vpath = victim->full_path;
+        disk_files.erase(victim);
+        for (auto nit = nvme_index_.begin(); nit != nvme_index_.end(); ++nit) {
+            if (nit->file_path == vpath) {
+                nvme_index_.erase(nit);
+                break;
+            }
+        }
         ++stats_.nvme_evictions;
     }
+    ::close(dfd);
 }
 
 // ============================================================================
@@ -909,6 +1052,7 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
         return true;  // Empty / not yet populated
     }
 
+    std::vector<std::pair<int64_t, NvmeSessionEntry>> discovered;
     struct dirent* ent = nullptr;
     while ((ent = ::readdir(dir)) != nullptr) {
         const std::string_view name(ent->d_name);
@@ -955,12 +1099,28 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
         e.seq_len = hdr.seq_len;
         e.kv_precision = (hdr.kv_precision == 1U) ? KvPrecision::kInt8 : KvPrecision::kFp16;
         e.file_bytes = static_cast<std::size_t>(st.st_size);
-        e.lru_tick = ++tick_counter_;
         e.prefix_sha256 = sha;
         e.tokens = std::move(toks);
-        nvme_index_.push_back(std::move(e));
+#if defined(__APPLE__)
+        const int64_t mtime_ns = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                                 static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+        const int64_t mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                                 static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+        discovered.emplace_back(mtime_ns, std::move(e));
     }
     ::closedir(dir);
+    std::sort(discovered.begin(), discovered.end(),
+              [](const auto& a, const auto& b) {
+                  return (a.first != b.first) ? (a.first < b.first)
+                                              : (a.second.file_path < b.second.file_path);
+              });
+    for (auto& [mt, e] : discovered) {
+        (void)mt;
+        e.lru_tick = ++tick_counter_;
+        nvme_index_.push_back(std::move(e));
+    }
     return true;
 }
 
@@ -997,19 +1157,30 @@ bool PrefixCache::insert_checkpoint_locked(PrefixCheckpoint ckpt,
         return set_err(err_out, "Checkpoint exceeds PrefixCache max_ram_bytes cap");
     }
 
-    // Remove existing exact-match slot first so replacement respects max_ram_bytes cap
+    // Check exact-match slot first; if not replacing an existing slot, enforce short side-request
+    // anti-eviction protection so <512-token requests never evict >=4096-token long sessions.
+    auto exact_it = ram_slots_.end();
     for (auto it = ram_slots_.begin(); it != ram_slots_.end(); ++it) {
         if (it->seq_len == ckpt.seq_len &&
             it->model_fingerprint == ckpt.model_fingerprint &&
             it->prefix_sha256 == ckpt.prefix_sha256) {
-            const std::size_t old_b = it->memory_bytes();
-            ram_used_bytes_ = (ram_used_bytes_ >= old_b) ? (ram_used_bytes_ - old_b) : 0U;
-            ram_slots_.erase(it);
+            exact_it = it;
             break;
         }
     }
+    bool protect_long = false;
+    if (exact_it == ram_slots_.end()) {
+        if (should_skip_short_side_locked(ckpt.tokens, total_incoming, &protect_long)) {
+            ++stats_.short_side_skips;
+            return true;
+        }
+    } else {
+        const std::size_t old_b = exact_it->memory_bytes();
+        ram_used_bytes_ = (ram_used_bytes_ >= old_b) ? (ram_used_bytes_ - old_b) : 0U;
+        ram_slots_.erase(exact_it);
+    }
 
-    enforce_ram_budget_locked(total_incoming, opt_protected_sha, opt_protected_seq_len);
+    enforce_ram_budget_locked(total_incoming, opt_protected_sha, opt_protected_seq_len, protect_long);
     ram_used_bytes_ += total_incoming;
     ram_slots_.push_back(std::move(ckpt));
     if (out_slot_ptr != nullptr) {
@@ -1080,6 +1251,34 @@ bool PrefixCache::capture_checkpoint(const StateManager& sm,
         persist_to_nvme ||
         (!cfg_.nvme_hydration_dir.empty() && cfg_.auto_persist_long_checkpoints &&
          c.seq_len >= cfg_.auto_persist_min_tokens);
+    if (!want_nvme_early && cfg_.max_ram_slots > 0U &&
+        cfg_.short_side_request_max_tokens > 0U &&
+        c.seq_len < cfg_.short_side_request_max_tokens) {
+        const std::size_t est_bytes =
+            static_cast<std::size_t>(c.tokens.size()) * sizeof(int32_t) +
+            static_cast<std::size_t>(c.mtp_pending.size()) * sizeof(MtpPendingRefresh) +
+            (kNumGdnLayers * kGdnMatrixElemsPerLayer) * sizeof(float) +
+            (static_cast<std::size_t>(kNumGdnLayers) * kConvHistoryRingSlots * c.gdn_conv_channels) * sizeof(float) +
+            (static_cast<std::size_t>(kConvHistoryRingSlots) * c.ple_conv_channels) * sizeof(float) +
+            (pool_total_el + static_cast<std::size_t>(c.num_qsa_layers) * kIndexerTailSlots * kIndexerDim) * sizeof(fp16_t) +
+            2ULL * kv_total_bytes;
+        const Sha256Digest sha_early = compute_tokens_sha256(c.tokens);
+        std::lock_guard<std::mutex> lk(mu_);
+        wait_bg_kv_locked();
+        bool exact_exists = false;
+        for (const auto& s : ram_slots_) {
+            if (s.seq_len == c.seq_len && s.model_fingerprint == c.model_fingerprint &&
+                s.prefix_sha256 == sha_early) {
+                exact_exists = true;
+                break;
+            }
+        }
+        bool dummy_prot = false;
+        if (!exact_exists && should_skip_short_side_locked(c.tokens, est_bytes, &dummy_prot)) {
+            ++stats_.short_side_skips;
+            return true;
+        }
+    }
     bool defer_ram_kv = (!want_nvme_early && active_kv > 0U &&
                          ((fresh_host_kv_synced && active_kv <= c.vram_kv_window) ||
                           (active_kv == c.vram_kv_window && c.seq_len > c.vram_kv_window)) &&
@@ -1534,6 +1733,21 @@ void PrefixCache::update_ram_expert_counts(std::span<const int32_t> prefix_token
     }
 }
 
+bool PrefixCache::peek_ram_expert_counts(int32_t ram_slot_index,
+                                         std::vector<uint32_t>* out_counts) const {
+    if (out_counts == nullptr || ram_slot_index < 0) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!initialized_ || static_cast<std::size_t>(ram_slot_index) >= ram_slots_.size()) {
+        return false;
+    }
+    const auto& ec = ram_slots_[static_cast<std::size_t>(ram_slot_index)].expert_counts;
+    if (ec.size() != (kNumBackboneLayers * kNumExperts)) {
+        return false;
+    }
+    *out_counts = ec;
+    return true;
+}
+
 PrefixMatchResult PrefixCache::match_longest_prefix(
     std::span<const int32_t> query_tokens,
     uint32_t min_tail_tokens_to_eval,
@@ -1604,7 +1818,8 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
                                          StateManager* sm,
                                          hipStream_t stream,
                                          HydrationStats* stats_out,
-                                         std::string* err_out) {
+                                         std::string* err_out,
+                                         bool defer_host_kv_backfill) {
     if (sm == nullptr || !sm->is_initialized()) {
         return set_err(err_out, "Target StateManager uninitialized");
     }
@@ -1631,9 +1846,14 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
          std::memcmp(sm->token_history().data(), c.tokens.data(), c.seq_len * sizeof(int32_t)) == 0);
     const bool live_host_kv_matches =
         (!c.has_host_kv && c.seq_len > sm->vram_kv_window() &&
-         sm->host_kv_k_by_slot(0, 0) != nullptr && live_prefix_matches);
+         sm->has_host_kv_backing() && live_prefix_matches);
+    const bool live_host_kv_clean =
+        live_prefix_matches && sm->has_host_kv_backing() &&
+        sm->host_kv_synced_len() >= c.seq_len &&
+        (c.num_qsa_layers <= kNumBackboneQsaLayers ||
+         sm->host_kv_mtp_synced_len() >= c.mtp_kv_len);
     if (c.seq_len > sm->vram_kv_window() &&
-        (sm->host_kv_k_by_slot(0, 0) == nullptr || (!c.has_host_kv && !live_host_kv_matches))) {
+        (!sm->has_host_kv_backing() || (!c.has_host_kv && !live_host_kv_matches))) {
         return set_err(err_out, "Checkpoint > vram_kv_window requires Tier-512K host KV backing");
     }
 
@@ -1759,7 +1979,8 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
         }
     }
 
-    if (c.has_host_kv && sm->host_kv_k_raw_by_slot(0, 0) != nullptr) {
+    bool host_kv_backfill_deferred = false;
+    if (c.has_host_kv && sm->has_host_kv_backing()) {
         const std::size_t per_layer_bytes = static_cast<std::size_t>(c.seq_len) * cell_bytes;
         for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
             std::memcpy(sm->host_kv_k_raw_by_slot(q, 0),
@@ -1775,49 +1996,110 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
                 std::memset(sm->host_kv_v_raw_by_slot(q, c.seq_len), 0, rem_b);
             }
         }
-    } else if (live_host_kv_matches && old_seq_len > c.seq_len) {
-        const std::size_t rem_b =
-            static_cast<std::size_t>(old_seq_len - c.seq_len) * cell_bytes;
-        for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
-            std::memset(sm->host_kv_k_raw_by_slot(q, c.seq_len), 0, rem_b);
-            std::memset(sm->host_kv_v_raw_by_slot(q, c.seq_len), 0, rem_b);
+        sm->mark_host_kv_synced(c.seq_len, std::min(c.seq_len, c.mtp_kv_len));
+    } else if (live_host_kv_matches || live_host_kv_clean) {
+        if (old_seq_len > c.seq_len) {
+            const std::size_t rem_b =
+                static_cast<std::size_t>(old_seq_len - c.seq_len) * cell_bytes;
+            for (uint32_t q = 0; q < c.num_qsa_layers; ++q) {
+                std::memset(sm->host_kv_k_raw_by_slot(q, c.seq_len), 0, rem_b);
+                std::memset(sm->host_kv_v_raw_by_slot(q, c.seq_len), 0, rem_b);
+            }
         }
-    } else if (sm->host_kv_k_raw_by_slot(0, 0) != nullptr && c.seq_len <= win) {
+        sm->mark_host_kv_synced(c.seq_len, std::min(c.seq_len, c.mtp_kv_len));
+    } else if (sm->has_host_kv_backing() && c.seq_len <= win) {
         const std::size_t layer_bytes = static_cast<std::size_t>(active_kv) * cell_bytes;
         const std::size_t total_kv_b = static_cast<std::size_t>(c.num_qsa_layers) * layer_bytes;
         if (c.qsa_vram_k.size() >= total_kv_b && c.qsa_vram_v.size() >= total_kv_b) {
-            auto copy_host_layer = [&](uint32_t q) {
-                const uint32_t valid_len =
-                    (q < kNumBackboneQsaLayers) ? active_kv : std::min(active_kv, c.mtp_kv_len);
-                if (valid_len > 0U) {
-                    const std::size_t copy_bytes = static_cast<std::size_t>(valid_len) * cell_bytes;
-                    std::memcpy(sm->host_kv_k_raw_by_slot(q, 0),
-                                c.qsa_vram_k.data() + static_cast<std::size_t>(q) * layer_bytes,
-                                copy_bytes);
-                    std::memcpy(sm->host_kv_v_raw_by_slot(q, 0),
-                                c.qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_bytes,
-                                copy_bytes);
+            if (defer_host_kv_backfill) {
+                const uint32_t bg_nq = c.num_qsa_layers;
+                const uint32_t bg_active_kv = active_kv;
+                const uint32_t bg_seq_len = c.seq_len;
+                const uint32_t bg_mtp_kv_len = c.mtp_kv_len;
+                const uint32_t bg_clear_to = std::max(old_seq_len, c.seq_len);
+                const uint8_t* src_k = c.qsa_vram_k.data();
+                const uint8_t* src_v = c.qsa_vram_v.data();
+                std::vector<uint8_t*> dst_k(bg_nq), dst_v(bg_nq);
+                for (uint32_t q = 0; q < bg_nq; ++q) {
+                    dst_k[q] = static_cast<uint8_t*>(sm->host_kv_k_raw_by_slot(q, 0));
+                    dst_v[q] = static_cast<uint8_t*>(sm->host_kv_v_raw_by_slot(q, 0));
                 }
-                const uint32_t clear_to = std::max(old_seq_len, c.seq_len);
-                if (clear_to > valid_len) {
-                    const std::size_t rem_b =
-                        static_cast<std::size_t>(clear_to - valid_len) * cell_bytes;
-                    std::memset(sm->host_kv_k_raw_by_slot(q, valid_len), 0, rem_b);
-                    std::memset(sm->host_kv_v_raw_by_slot(q, valid_len), 0, rem_b);
+                sm->mark_host_kv_synced(0U, 0U);
+                sm->set_host_kv_backfill_barrier(&PrefixCache::flush_host_kv_barrier_cb, this);
+                bg_kv_target_sm_ = sm;
+                {
+                    std::lock_guard<std::mutex> blk(bg_kv_mu_);
+                    bg_kv_go_ = false;
                 }
-            };
-            if (total_kv_b >= (4ULL << 20)) {
-                const uint32_t mid_q = c.num_qsa_layers / 2U;
-                std::thread t0([&]() {
-                    for (uint32_t q = 0; q < mid_q; ++q) copy_host_layer(q);
-                });
-                for (uint32_t q = mid_q; q < c.num_qsa_layers; ++q) copy_host_layer(q);
-                t0.join();
+                bg_kv_thread_ = std::thread(
+                    [this, sm, bg_nq, bg_active_kv, bg_seq_len, bg_mtp_kv_len, bg_clear_to,
+                     cell_bytes, layer_bytes, src_k, src_v,
+                     dk = std::move(dst_k), dv = std::move(dst_v)]() {
+                        unpin_io_worker_thread();
+                        {
+                            std::unique_lock<std::mutex> blk(bg_kv_mu_);
+                            bg_kv_cv_.wait(blk, [this]() { return bg_kv_go_; });
+                        }
+                        for (uint32_t q = 0; q < bg_nq; ++q) {
+                            const uint32_t valid_len =
+                                (q < kNumBackboneQsaLayers) ? bg_active_kv
+                                                            : std::min(bg_active_kv, bg_mtp_kv_len);
+                            if (valid_len > 0U) {
+                                const std::size_t copy_bytes =
+                                    static_cast<std::size_t>(valid_len) * cell_bytes;
+                                std::memcpy(dk[q], src_k + static_cast<std::size_t>(q) * layer_bytes,
+                                            copy_bytes);
+                                std::memcpy(dv[q], src_v + static_cast<std::size_t>(q) * layer_bytes,
+                                            copy_bytes);
+                            }
+                            if (bg_clear_to > valid_len) {
+                                const std::size_t rem_b =
+                                    static_cast<std::size_t>(bg_clear_to - valid_len) * cell_bytes;
+                                std::memset(dk[q] + static_cast<std::size_t>(valid_len) * cell_bytes,
+                                            0, rem_b);
+                                std::memset(dv[q] + static_cast<std::size_t>(valid_len) * cell_bytes,
+                                            0, rem_b);
+                            }
+                        }
+                        sm->mark_host_kv_synced(bg_seq_len, std::min(bg_seq_len, bg_mtp_kv_len));
+                    });
+                host_kv_backfill_deferred = true;
             } else {
-                for (uint32_t q = 0; q < c.num_qsa_layers; ++q) copy_host_layer(q);
+                auto copy_host_layer = [&](uint32_t q) {
+                    const uint32_t valid_len =
+                        (q < kNumBackboneQsaLayers) ? active_kv : std::min(active_kv, c.mtp_kv_len);
+                    if (valid_len > 0U) {
+                        const std::size_t copy_bytes = static_cast<std::size_t>(valid_len) * cell_bytes;
+                        std::memcpy(sm->host_kv_k_raw_by_slot(q, 0),
+                                    c.qsa_vram_k.data() + static_cast<std::size_t>(q) * layer_bytes,
+                                    copy_bytes);
+                        std::memcpy(sm->host_kv_v_raw_by_slot(q, 0),
+                                    c.qsa_vram_v.data() + static_cast<std::size_t>(q) * layer_bytes,
+                                    copy_bytes);
+                    }
+                    const uint32_t clear_to = std::max(old_seq_len, c.seq_len);
+                    if (clear_to > valid_len) {
+                        const std::size_t rem_b =
+                            static_cast<std::size_t>(clear_to - valid_len) * cell_bytes;
+                        std::memset(sm->host_kv_k_raw_by_slot(q, valid_len), 0, rem_b);
+                        std::memset(sm->host_kv_v_raw_by_slot(q, valid_len), 0, rem_b);
+                    }
+                };
+                if (total_kv_b >= (4ULL << 20)) {
+                    const uint32_t mid_q = c.num_qsa_layers / 2U;
+                    std::thread t0([&]() {
+                        for (uint32_t q = 0; q < mid_q; ++q) copy_host_layer(q);
+                    });
+                    for (uint32_t q = mid_q; q < c.num_qsa_layers; ++q) copy_host_layer(q);
+                    t0.join();
+                } else {
+                    for (uint32_t q = 0; q < c.num_qsa_layers; ++q) copy_host_layer(q);
+                }
+                sm->mark_host_kv_synced(c.seq_len, std::min(c.seq_len, c.mtp_kv_len));
             }
         }
     }
+    (void)host_kv_backfill_deferred;
 
     if (stream != nullptr) {
         if (hipStreamSynchronize(stream) != hipSuccess) return false;
@@ -1854,7 +2136,8 @@ bool PrefixCache::restore_longest_prefix(std::span<const int32_t> query_tokens,
                                          uint32_t min_tail_tokens_to_eval,
                                          hipStream_t stream,
                                          HydrationStats* stats_out,
-                                         std::string* err_out) {
+                                         std::string* err_out,
+                                         bool defer_host_kv_backfill) {
     if (sm == nullptr || !sm->is_initialized()) {
         return set_err(err_out, "Null or uninitialized StateManager");
     }
@@ -1888,7 +2171,8 @@ bool PrefixCache::restore_longest_prefix(std::span<const int32_t> query_tokens,
     if (!m.from_nvme && m.ram_slot_index >= 0) {
         std::string ram_err;
         const bool ok = restore_ram_checkpoint(
-            static_cast<std::size_t>(m.ram_slot_index), sm, stream, stats_out, &ram_err);
+            static_cast<std::size_t>(m.ram_slot_index), sm, stream, stats_out, &ram_err,
+            defer_host_kv_backfill);
         if (ok) {
             std::lock_guard<std::mutex> lk(mu_);
             ++stats_.ram_hits;
@@ -2277,7 +2561,7 @@ bool PrefixCache::persist_session_to_nvme(const StateManager& sm,
             nvme_index_.push_back(std::move(e));
         }
         ++stats_.nvme_persists;
-        enforce_nvme_budget_locked();
+        enforce_nvme_budget_locked(final_path);
     }
 
     if (out_path != nullptr) {
@@ -2680,6 +2964,18 @@ bool PrefixCache::hydrate_session_from_nvme(const std::string& file_path,
     sm->set_mtp_kv_len(hdr.mtp_kv_len);
     for (const auto& item : mtp_pending) {
         sm->push_mtp_refresh(item);
+    }
+    if (sm_has_host_kv && (file_has_host_kv || hdr.seq_len <= hdr.vram_kv_window)) {
+        sm->mark_host_kv_synced(hdr.seq_len, std::min(hdr.seq_len, hdr.mtp_kv_len));
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& e : nvme_index_) {
+            if (e.file_path == file_path) {
+                e.lru_tick = ++tick_counter_;
+                break;
+            }
+        }
     }
 
     if (stats_out != nullptr) {

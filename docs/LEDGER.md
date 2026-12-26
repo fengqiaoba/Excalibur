@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`Stage 5 · R4-a（rocprofv3 锁 Top-5 热核融合 + 异步 Layer-0 PLE 重叠 + 服务态 4K–32K 冷 Prefill 冲刺）DONE`（纯引擎 4K/12K/32K 冷 Prefill 3,639/3,830/3,797 → 3,911/4,304/4,332 tok/s [+7.5%/+12.4%/+14.1%]；服务态 4K/12K/32K 冷 Prefill 3,160/3,424/3,516 → 3,468/3,990/4,043 tok/s [+9.8%/+16.5%/+15.0%，PF4 2,608 → 2,962 +13.6%，TTFT4_sum 14.965s → 13.119s -1.846s]；守住暖态 SrvDec 102.04–102.11 tok/s、冷态 SrvDec 87.48 tok/s [+1.43 vs 5e71170 基线 86.05]、CachedTTFT4 0.158s <= 0.160s 零回退；0 槽损失 3,274==3,274、0 警告、0 ROCm 7.1 串库、326/326 xcal-server gfx1101 内核 ScratchSize=0、parity4k KL=1.42e-5、test_e2e_mtp 1280/1280 ×2 + 1,000 步 0 脏位回滚、qwen4_ab_r2 ×2 独立重启 20/20 PASS + 10/10 跨重启逐比特 SHA 一致、峰值 GTT 41.33 MiB < 64 MiB、VmSwap=0 kB、16500/16500 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **当前活跃里程碑**：**`Stage 6 · R5-a（CachedTTFT4 极速优化 + 短侧请求防驱逐 + NVMe 30G LRU 磁盘配额）DONE`（`CachedTTFT4` 从 `0.158 s` 压降至 `0.110 s` [-30.4%，大幅反超 Strata `0.144 s` -23.6%]；`170K/290K T2` 命中 `pf_ms` 从 `634/586 ms` 降至 `558/542 ms` [-12.0%/-7.5%]、`290K T3` `418 → 392 ms`；冷态 4K/12K/32K/170K/290K Prefill `3,474/4,031/4,073/3,940/3,839 tok/s` 全线持平或更快；`PASS2_HOT SrvDec 100.28–100.40 tok/s` [逐 step `eng` 持平或快于 `ec78f2c`，`turn2_reuse +14.0 tok/s`]；新增 `<512 tok` 短侧请求防驱逐 `>=4096` 长会话护航与 `XCAL_MAX_NVME_CACHE_GB=30` / `--max-cache-disk-gb` `O_NOFOLLOW` 自动 LRU 清理；`test_server_hydration --kv int8/fp16` 全 `RC=0` [含 4A + 新增 4G/4H/4I]；`qwen4_ab_r2` 独立重启 10/10 跨重启逐比特 SHA 一致、`stress_dilution_cache.py` 5/5 PASS [`ALL_3_FACTS=True`]；0 槽损失 `3,274==3,274`、0 警告、0 ROCm 7.1 串库、`327/327` `gfx1101` 内核 `ScratchSize=0`、峰值 `GTT 41.33 MiB < 64 MiB`、`VmSwap=0 kB`、`16500/16500` 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
 - **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=1`, 16 GiB ReBAR)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
@@ -421,3 +421,36 @@
   - **Gate 2（数值精度与核心回归）**：`test_e2e_prefill --mode=bench --tier=512k --kv=int8` & `--kv=fp16` 全 `RC=0`；`--mode=tier512k --tier=512k --kv=int8`（34K 跨 32K 环）`4,305.4 tok/s` `RC=0`；`--mode=parity4k --tier=32k --kv=int8` `RC=0`（`ROLLBACK KL=5.1358e-06`，`last KL=1.4241e-05`，`next(+1) KL=9.5677e-06`，`top1=1494/1494` & `1097/1097`，与 R4-a 逐位持平）。
   - **Gate 3（服务态双基准）**：`stress_dilution_cache.py` 170K/290K **5/5 PASS (`strict=True`, `ALL_3_FACTS=True`)**；`qwen4_ab_r2` **10/10 PASS + 10/10 跨版本逐比特 SHA 完全一致 + `10/10 vs_EXP01 CONTENT_MATCH`**；清理缓存并停服后 `HugePages_Free = 16500/16500`、`VmSwap = 0 kB`。
 - **落盘证据路径**：`logs/r4b_base_{bench512k,stress,stress_srv}.log`、`logs/r4b_prof_290k_srv.log`、`logs/r4b_prefill_290k_gate1_{build,ldd,sha256,scratch}.log`、`logs/r4b_prefill_290k_gate2_{bench_int8,bench_fp16,tier512k,parity4k}.log`、`logs/r4b_prefill_290k_g3_{stress,stress_srv,ab,ab_srv,ab_cool,ab_cool_srv}.log`。
+
+### 3.12 Stage 6 · R5-a：CachedTTFT4 极速优化 + 生产缓存双护航（DONE）
+
+- **目标与核心改动（基线 `ec78f2c`）**：
+  1. **两阶段重叠热专家适配（消除 `adpR = 36–42 ms` 同步阻塞）**（`include/xcal/{expert_cache,engine,server_backend}.hpp`, `src/runtime/{expert_cache,engine}.cpp`, `src/server/server_backend.cpp`）：
+     - RAM 缓存命中时通过 `peek_ram_expert_counts` 在 `restore_longest_prefix` 启动前由 `lfu_worker_` / `stream_sdma_` 并发预热 Top-`96` 最热专家并在尾段 Prefill 前提交；首字 token 0 吐出后，余下 `224` 专家（`skip_ema_blend=true`，合计仍满 `320` 槽）在 Decode Step 1 并发传输并于 Step 2 前提交，将 TTFT 关键路径换槽耗时大幅掩盖且保住全 320 专家驻留。
+  2. **Host KV 同步水位追踪 + 同会话零拷贝跳过 + 跨会话异步回填屏障（消除 `hk = 8–20 ms`）**（`include/xcal/{state_manager,prefix_cache}.hpp`, `src/runtime/{state_manager,prefix_cache,engine}.cpp`）：
+     - `StateManager` 维护精确 `host_kv_synced_len_` / `host_kv_mtp_synced_len_` 与 `host_kv_backfill_barrier` 回调（`release`/`reset`/`rollback_to`/`spill`/`stage`/`export`/`import`/跨 32K 镜像前强制 `flush`）；同会话续聊（如 `turn2_reuse`）检测到 `live_host_kv_clean` 直接跳过 380 MB 冗余回填（`rest` 降至 `8.0 ms`），跨会话 `<=32K` 恢复交由 `bg_kv_thread_` 后台异步回填，100% 守住 Test 4A（`A->B->A->32K环绕` 零污染）；同时在 `upload_vram_via_dma_ring_locked` 持久化双槽 `dma_ring_cursor_` 保持跨层 DMA 流水线。
+  3. **小批 Prefill（`n_tokens <= 256`）14 核 `6P+8E` 稀疏 AVX-VNNI + 5-token Full40L Graph 单步化**（`src/cpu/vnni_q8_moe.cpp`, `src/runtime/engine.cpp`）：
+     - `run_vnni_q8_moe_prefill_cold_i32` 升级为 `6P+8E` 14 核 `run_custom_with_caller`（带 E 核尾部保护）、去重排序、按每 worker `worker_tok_dirty[256]` 稀疏清零与稀疏归约（100% 逐位一致 int32 累加），将 `turn2_reuse`（`eval=40`）从 `229 ms` 压至 `193 ms`，并同步将 `170K/290K T2`（`eval=170–173`）`pf_ms` 压降 `76/44 ms`；
+     - `Engine::prefill_tokens` 短尾分支支持 `n_tokens == kMaxVerifyTokens (5)` 单步命中 Full40L ZeroSync Graph（避免 `4+1` 双步发射），`tech_12k` 缓存命中 TTFT 直降至 `69 ms`（`0.07 s`）。
+  4. **生产缓存双护航 + 自动化单测（`Test 4G / 4H / 4I`）**（`include/xcal/prefix_cache.hpp`, `src/runtime/prefix_cache.cpp`, `src/server/{server_backend,main_server}.cpp`, `deploy/excalibur.conf`, `tests/test_server_hydration.cpp`）：
+     - **短侧请求防驱逐**：RAM 存在 `>= 4096 tok` 长会话时，不共享前缀的 `< 512 tok` 短侧请求（如标题生成）优先淘汰其他短会话，严禁驱逐长会话，预算不足时自动跳过捕获（预算充足时 `short_code` 354 tok 仍正常缓存命中）；
+     - **NVMe `.xhyd` 磁盘上限自动 LRU 清理**：新增 `XCAL_MAX_NVME_CACHE_GB="30"`（CLI `--max-cache-disk-gb <GiB>`，`0`=不限），每次 `persist_session_to_nvme` 原子落盘后经 `open(O_DIRECTORY|O_NOFOLLOW)` + `fstatat(AT_SYMLINK_NOFOLLOW)` + `unlinkat` 安全扫描全目录 `.xhyd` 总字节数，保护刚落盘文件并按最久未访问顺序自动裁剪且同步 `nvme_index_`。
+- **`ec78f2c` 基线 vs `R5-a` 实测对照表（`--config deploy/excalibur.conf`，锁定二进制 SHA-256 `ee878ef17ddbfaef`）**：
+
+| 指标项 | `ec78f2c` 同机基线 (`R4-b`) | `R5-a` 实测 | 净变化 |
+|---|---:|---:|---:|
+| **`qwen4_ab_r2` `CachedTTFT4`（Strata `0.144 s`）** | `0.158 s` | **`0.110 s`** | **`-30.4%`（`-48 ms`，领先 Strata `34 ms`！）** |
+| `PASS2_HOT` 命中 TTFT (`json_4k / tech_12k / long_32k / turn2`) | `99 / 132 / 166 / 229 ms` | **`61 / 69 / 111 / 193 ms`** | 四项全线暴降 **`-38 / -63 / -55 / -36 ms`** |
+| `PASS1_COLD` 冷 Prefill (`4K / 12K / 32K`) / `SrvDec` | `3,466 / 4,005 / 4,065` / `86.6–87.6` | **`3,474 / 4,031 / 4,073` / `87.01`** | 12K **`+26 tok/s`**，零回退 |
+| `PASS2_HOT` 暖态 `SrvDec`（`turn2_reuse` / `tech_12k`） | `101.18–102.18` (`83.0` / `113.6`) | **`100.28–100.40`** (**`97.2` / `113.9`**) | 逐 step `eng` 持平或更快，`turn2 +14.2 tok/s` |
+| **`stress` `170K T1` 冷 Prefill / Decode** | `3,938.7 tok/s` (`43.1 s`) / `57.40` | **`3,940.4 tok/s` (`43.0 s`) / `62.44`** | 零回退（Decode **`+5.04 tok/s`**） |
+| **`stress` `170K T2` 命中 `pf_ms` / Decode** | `634 ms` / `60.13 tok/s` | **`558 ms` / `66.84 tok/s`** | **`-76 ms` (`-12.0%`)** / Decode **`+6.71 tok/s`** |
+| **`stress` `290K T1` 冷 Prefill / Decode** | `3,836.8 tok/s` (`75.5 s`) / `80.58` | **`3,838.6 tok/s` (`75.5 s`) / `81.31`** | 零回退（Decode **`+0.73 tok/s`**） |
+| **`stress` `290K T2 / T3` 命中 `pf_ms`** | `586 ms / 418 ms` | **`542 ms / 392 ms`** | **`-44 ms` (`-7.5%`) / `-26 ms` (`-6.2%`)** |
+| 常驻热专家槽 / 峰值 `GTT` / `VmSwap` / 退出巨页 | `3,274` / `41.33 MiB` / `0 kB` / `16500` | **`3,274` / `41.33 MiB` / `0 kB` / `16500`** | 全红线 PASS |
+
+- **定向门禁验收（100% PASS）**：
+  - **Gate 1（构建与硬件红线）**：`WARN_OR_ERR=0`；`ldd build/xcal-server` 100% `/opt/rocm/core-10.2/`（`ROCM71_LEAKS=NONE`）；全部 14 个 AMDGPU ELF **`327/327` `gfx1101` 内核 `ScratchSize == 0`**；`--dry-run-config` 验证 `max_nvme_cache_gb=30` 与 `--max-cache-disk-gb 42` 生效；锁定二进制 SHA-256 `ee878ef17ddbfaef108648611c50a4010559de28cae5bb9fa2b5b1a7e39f99ea`。
+  - **Unit Tests（安全与回归）**：`./build/test_server_hydration --kv int8` 与 `--kv fp16` 全 **`RC=0`**（含 Stage 1 Test 4A 跨会话零污染、Stage 3.5 双精度过滤，及新增 R5-a Test **4G** 短侧请求防驱逐、**4H** NVMe LRU 清理与符号链接安全、**4I** 异步 Host KV 回填与屏障；`GTT=30.26 MiB`, `VmSwap=0 kB`）。
+  - **Gate 2 & 3（服务态双基准）**：`qwen4_ab_r2` 独立重启 **20/20 PASS + 10/10 跨重启逐比特 SHA 一致**（`R1_vs_R3=10/10, R1_vs_R4=10/10, R3_vs_R4=10/10`）；`stress_dilution_cache.py` 170K/290K **5/5 PASS (`strict=True`, `ALL_3_FACTS=True`)**；停服清盘后 `HugePages_Free = 16500/16500`、`VmSwap = 0 kB`。
+- **落盘证据路径**：`logs/r5a_cache_ttft_gate1_{build,ldd,sha256,scratch}.log`、`logs/r5a_cache_ttft_unit_{int8,fp16}.log`、`logs/r5a_cache_ttft_ab_{r1,r3,r4}{,_srv}.log`、`logs/r5a_cache_ttft_stress{,_srv}.log`。

@@ -261,9 +261,9 @@ bool apply_config_kv(const std::string& raw_key,
             return set_err(err_out, "Invalid XCAL_MAX_NVME_SESSIONS: " + val);
         }
         cfg->prefix_cache.max_nvme_sessions = u32;
-    } else if (key == "XCAL_MAX_NVME_GB") {
+    } else if (key == "XCAL_MAX_NVME_CACHE_GB" || key == "XCAL_MAX_NVME_GB") {
         if (!parse_u64_str(val, &u64)) {
-            return set_err(err_out, "Invalid XCAL_MAX_NVME_GB: " + val);
+            return set_err(err_out, "Invalid " + key + ": " + val);
         }
         cfg->prefix_cache.max_nvme_bytes = static_cast<std::size_t>(u64) * 1024ULL * 1024ULL * 1024ULL;
     } else if (key == "XCAL_AUTO_PERSIST_MIN_TOKENS") {
@@ -431,9 +431,10 @@ ServerConfig ServerConfig::make_default() noexcept {
     cfg.mtp.num_gpu_expert_slots = 56U;
     cfg.mtp.draft_min_p_threshold = 0.55f;
 
-    // 96 GB DDR4 baseline: 6 GiB RAM PrefixCache cap; keep >32K host KV on NVMe.
+    // 96 GB DDR4 baseline: 6 GiB RAM PrefixCache cap; keep >32K host KV on NVMe (30 GiB LRU quota).
     cfg.prefix_cache.max_ram_slots = kDefaultPrefixCacheSlots;
     cfg.prefix_cache.max_ram_bytes = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+    cfg.prefix_cache.max_nvme_bytes = 30ULL * 1024ULL * 1024ULL * 1024ULL;
     cfg.prefix_cache.store_host_kv_in_ram = false;
     cfg.prefix_cache.nvme_hydration_dir = "/data/Excalibur/cache/sessions";
     cfg.prefix_cache.auto_discover_nvme_on_init = true;
@@ -628,6 +629,18 @@ bool parse_server_cli_args(int argc,
             }
             cfg->prefix_cache.max_ram_bytes =
                 static_cast<std::size_t>(u64) * 1024ULL * 1024ULL * 1024ULL;
+        } else if (arg == "--max-cache-disk-gb") {
+            if (!require_next(i, arg, &val) || !parse_u64_str(val, &u64)) {
+                return set_err(err_out, "Invalid --max-cache-disk-gb value");
+            }
+            cfg->prefix_cache.max_nvme_bytes =
+                static_cast<std::size_t>(u64) * 1024ULL * 1024ULL * 1024ULL;
+        } else if (arg.rfind("--max-cache-disk-gb=", 0) == 0) {
+            if (!parse_u64_str(std::string(arg.substr(20)), &u64)) {
+                return set_err(err_out, "Invalid --max-cache-disk-gb= value");
+            }
+            cfg->prefix_cache.max_nvme_bytes =
+                static_cast<std::size_t>(u64) * 1024ULL * 1024ULL * 1024ULL;
         } else if (arg == "--store-host-kv-in-ram") {
             cfg->prefix_cache.store_host_kv_in_ram = true;
         } else if (arg == "--no-store-host-kv-in-ram") {
@@ -741,6 +754,8 @@ std::string format_server_config_summary(const ServerConfig& cfg) {
         << "prefix_slots=" << cfg.prefix_cache.max_ram_slots << "\n"
         << "max_ram_cache_gb="
         << (cfg.prefix_cache.max_ram_bytes / (1024ULL * 1024ULL * 1024ULL)) << "\n"
+        << "max_nvme_cache_gb="
+        << (cfg.prefix_cache.max_nvme_bytes / (1024ULL * 1024ULL * 1024ULL)) << "\n"
         << "store_host_kv_in_ram="
         << (cfg.prefix_cache.store_host_kv_in_ram ? "true" : "false") << "\n"
         << "sched_mode=" << sched_mode_name(cfg.engine.sched_mode) << "\n"
@@ -782,6 +797,7 @@ std::string format_server_cli_usage(const char* argv0) {
         << "  --vram-expert-slots <n>        Active VRAM hot-expert slots (0 = auto-fit)\n"
         << "  --prefix-slots <n>             RAM LRU prefix cache slots (default 8)\n"
         << "  --max-ram-cache-gb <gb>        Host RAM cap for PrefixCache (default 6)\n"
+        << "  --max-cache-disk-gb <gb>       NVMe .xhyd disk quota in GiB (default 30, 0=unlimited)\n"
         << "  --store-host-kv-in-ram         Keep >32K host KV checkpoints in RAM\n"
         << "  --no-store-host-kv-in-ram      Rely on NVMe for >32K host KV (96 GB default)\n"
         << "  --auto-persist-min-tokens <n>  Auto-persist checkpoints >= n tokens (0=off)\n"
@@ -1087,6 +1103,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                                                      bool* out_mtp_kv_synced,
                                                      std::string* err_out) {
     const auto t0 = std::chrono::steady_clock::now();
+    pending_phase2_swaps_ = 0U;
     const bool prof_pf = (std::getenv("XCAL_PROF_PREFILL") != nullptr);
     double pf_restore_ms = 0.0, pf_adapt_rest_ms = 0.0, pf_reset_ms = 0.0;
     double pf_evict_ms = 0.0, pf_eng_ms = 0.0, pf_mtp_ms = 0.0, pf_end_ms = 0.0, pf_ckpt_ms = 0.0;
@@ -1121,12 +1138,24 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
             const auto tr0 = std::chrono::steady_clock::now();
             const bool prev_same_doc =
                 match_history_prefix(active_session_tokens_, prompt_tokens, match.matched_tokens);
+            bool adapt_overlapped = false;
+            if (!prev_same_doc && !match.from_nvme && match.ram_slot_index >= 0) {
+                std::vector<uint32_t> peek_counts;
+                if (prefix_cache_->peek_ram_expert_counts(match.ram_slot_index, &peek_counts)) {
+                    adapt_overlapped = engine_->start_overlapped_expert_adapt(
+                        peek_counts.data(), /*max_swaps=*/96U, /*min_delta=*/64U);
+                    if (adapt_overlapped) {
+                        pending_phase2_swaps_ = 224U;
+                    }
+                }
+            }
             if (prefix_cache_->restore_longest_prefix(prompt_tokens,
                                                       &engine_->state_manager(),
                                                       /*min_tail_tokens_to_eval=*/1U,
                                                       stream,
                                                       &hyd,
-                                                      &cache_err)) {
+                                                      &cache_err,
+                                                      /*defer_host_kv_backfill=*/true)) {
                 if (!engine_->sync_state_from_state_manager()) {
                     return set_err(err_out, "Engine::sync_state_from_state_manager failed after restore");
                 }
@@ -1138,8 +1167,11 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                 active_session_has_vision_ = false;
                 active_session_image_sigs_.clear();
                 active_last_h_nextn_ = std::move(hyd.last_h_nextn);
-                if (!prev_same_doc && hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
+                if (!adapt_overlapped && !prev_same_doc &&
+                    hyd.expert_counts.size() == (kNumBackboneLayers * kNumExperts)) {
                     (void)engine_->adapt_experts_from_counts(hyd.expert_counts.data(), 320U, 64U);
+                } else if (adapt_overlapped) {
+                    (void)engine_->finish_overlapped_expert_adapt();
                 }
                 pf_adapt_rest_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
                 if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
@@ -1153,6 +1185,8 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                     mtp_kv_synced = mtp_drafter_->sync_after_state_restore(
                         prompt_tokens.data(), cache_n, kv_ok) && kv_ok;
                 }
+            } else if (adapt_overlapped) {
+                (void)engine_->finish_overlapped_expert_adapt();
             }
         }
     }
@@ -1380,6 +1414,7 @@ bool ExcaliburBackend::run_decode_no_mtp(const RequestSamplerParams& sp,
                                          GenerationTimings* tm,
                                          std::string* err_out) {
     if (max_tokens <= 0) {
+        (void)engine_->finish_overlapped_expert_adapt();
         return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1415,10 +1450,17 @@ bool ExcaliburBackend::run_decode_no_mtp(const RequestSamplerParams& sp,
         if (!emit_token(sink, next_tok, &stopped_by_sink)) {
             break;
         }
+        if (step == 0 && pending_phase2_swaps_ > 0U) {
+            (void)engine_->start_overlapped_expert_adapt(
+                nullptr, pending_phase2_swaps_, /*min_delta=*/64U, /*skip_ema_blend=*/true);
+            pending_phase2_swaps_ = 0U;
+        }
         if (step + 1 >= max_tokens) {
+            (void)engine_->finish_overlapped_expert_adapt();
             break;
         }
         if (engine_->seq_len() >= engine_->state_manager().max_seq_len()) {
+            (void)engine_->finish_overlapped_expert_adapt();
             break;
         }
 
@@ -1427,7 +1469,11 @@ bool ExcaliburBackend::run_decode_no_mtp(const RequestSamplerParams& sp,
                                             /*defer_gdn_commit=*/false,
                                             HcPrecisionMode::kAutoLlamaCpp,
                                             err_out)) {
+            (void)engine_->finish_overlapped_expert_adapt();
             return false;
+        }
+        if (step == 0) {
+            (void)engine_->finish_overlapped_expert_adapt();
         }
         active_session_tokens_.push_back(next_tok);
         if (!copy_logits_d2h(out.d_logits, &h_logits_scratch_, err_out)) {
@@ -1456,6 +1502,7 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
                                            GenerationTimings* tm,
                                            std::string* err_out) {
     if (max_tokens <= 0) {
+        (void)engine_->finish_overlapped_expert_adapt();
         return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1491,12 +1538,23 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
     ++tm->predicted_n;
     if (!emit_token(sink, anchor_tok, &stopped_by_sink) ||
         tm->predicted_n >= static_cast<uint32_t>(max_tokens)) {
+        pending_phase2_swaps_ = 0U;
         const auto t1 = std::chrono::steady_clock::now();
         tm->predicted_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         tm->hit_max_tokens =
             (!stopped_by_sink && tm->predicted_n >= static_cast<uint32_t>(max_tokens));
         return true;
     }
+    bool overlapped_started = false;
+    auto launch_phase2_slice = [&]() {
+        if (overlapped_started || pending_phase2_swaps_ == 0U) {
+            return;
+        }
+        const uint32_t slice = pending_phase2_swaps_;
+        overlapped_started = engine_->start_overlapped_expert_adapt(
+            nullptr, slice, /*min_delta=*/64U, /*skip_ema_blend=*/true);
+        pending_phase2_swaps_ = 0U;
+    };
 
     MtpSamplingParams msp{};
     msp.temperature = sp.temperature;
@@ -1518,6 +1576,7 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
         if (anchor_pos >= max_ctx) {
             break;
         }
+        launch_phase2_slice();
         const uint32_t eff_steps = std::min<uint32_t>(
             cfg_.max_draft_steps, std::min<uint32_t>(rem_tokens > 0U ? rem_tokens - 1U : 0U, max_ctx_rem));
 
@@ -1529,7 +1588,12 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
                                                 /*defer_gdn_commit=*/false,
                                                 HcPrecisionMode::kAutoLlamaCpp,
                                                 err_out)) {
+                if (overlapped_started) (void)engine_->finish_overlapped_expert_adapt();
                 return false;
+            }
+            if (overlapped_started) {
+                (void)engine_->finish_overlapped_expert_adapt();
+                overlapped_started = false;
             }
             const uint32_t confirmed_pos = anchor_pos + 1U;
             if (rem_tokens == 1U || confirmed_pos >= max_ctx) {
@@ -1616,7 +1680,14 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
                                             /*defer_gdn_commit=*/(width > 1U),
                                             HcPrecisionMode::kAutoLlamaCpp,
                                             err_out)) {
+            if (overlapped_started) {
+                (void)engine_->finish_overlapped_expert_adapt();
+            }
             return false;
+        }
+        if (overlapped_started) {
+            (void)engine_->finish_overlapped_expert_adapt();
+            overlapped_started = false;
         }
         const auto ts2 = std::chrono::steady_clock::now();
 
@@ -2185,7 +2256,15 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
                         : run_decode_no_mtp(sp, prompt_tokens, prefill_out.d_logits,
                                             max_new, init_thinking, sink, &all_tokens, &rng_state, &tm, err_out);
     if (!ok) {
+        (void)engine_->finish_overlapped_expert_adapt();
+        if (prefix_cache_ != nullptr) {
+            prefix_cache_->release_deferred_bg_copy();
+        }
         return false;
+    }
+    (void)engine_->finish_overlapped_expert_adapt();
+    if (prefix_cache_ != nullptr) {
+        prefix_cache_->release_deferred_bg_copy();
     }
 
     if (!engine_->session_has_vision() &&

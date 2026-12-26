@@ -144,6 +144,18 @@ public:
                                uint32_t max_swaps,
                                uint32_t min_delta = 64U) noexcept;
 
+    // Two-phase overlapped cache-hit adaptation:
+    // Phase 1 overlaps top-K hottest experts with checkpoint restore on lfu_worker_/stream_sdma_
+    // and commits before tail prefill; Phase 2 (skip_ema_blend=true) overlaps remaining experts
+    // with Decode Step 1 and commits before Step 2 (full 320-expert residency, minimal TTFT).
+    bool start_overlapped_adapt_from_counts(const uint32_t* counts_40x256,
+                                            const PackLoader* pack,
+                                            const TrunkExpertArena* arena,
+                                            uint32_t max_swaps,
+                                            uint32_t min_delta = 64U,
+                                            bool skip_ema_blend = false) noexcept;
+    bool finish_overlapped_adapt() noexcept;
+
     void export_freq_ema(std::vector<uint32_t>* out) const;
     void reset_session_counts() noexcept;
     void export_session_counts(std::vector<uint32_t>* out) const;
@@ -294,9 +306,15 @@ private:
     };
 
     void lfu_worker_loop() noexcept;
+    bool enqueue_batch_from_ema_locked(const PackLoader* pack,
+                                       const TrunkExpertArena* arena,
+                                       uint32_t eff_cap,
+                                       uint32_t eff_hyst,
+                                       uint64_t commit_step) noexcept;
 
     PendingSwap pending_{};
     std::atomic<int> batch_state_{0};  // 0=Idle, 1=Running, 2=ReadyToCommit, 3=Failed
+    bool batch_is_overlapped_adapt_ = false;
     uint64_t batch_commit_step_ = 0;   // Deterministic enqueue_step + 2 commit boundary
     std::vector<PendingBatchOp> pending_batch_ops_;
     std::thread lfu_worker_;

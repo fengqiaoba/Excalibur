@@ -54,11 +54,12 @@ void print_banner(const xcal::ServerConfig& cfg, std::size_t nvme_sessions_found
                 cfg.mtp.num_gpu_expert_slots);
     std::printf("  auth         : %s\n",
                 cfg.http.api_key.empty() ? "disabled (local only)" : "enabled (bearer/x-api-key)");
-    std::printf("  prefix_cache : %u RAM slots (cap %.1f GiB, host_kv_ram=%s), NVMe='%s' (%zu hydrated sessions)\n",
+    std::printf("  prefix_cache : %u RAM slots (cap %.1f GiB, host_kv_ram=%s), NVMe='%s' (disk_cap %.1f GiB, %zu hydrated sessions)\n",
                 cfg.prefix_cache.max_ram_slots,
                 static_cast<double>(cfg.prefix_cache.max_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
                 cfg.prefix_cache.store_host_kv_in_ram ? "on" : "off",
                 cfg.prefix_cache.nvme_hydration_dir.c_str(),
+                static_cast<double>(cfg.prefix_cache.max_nvme_bytes) / (1024.0 * 1024.0 * 1024.0),
                 nvme_sessions_found);
     if (gpu.valid) {
         std::printf("  hardware     : VRAM %.1f/%.1f MiB | GTT %.2f MiB | Huge2M %llu/%llu | Swap %llu KiB\n",

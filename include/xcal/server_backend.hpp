@@ -201,6 +201,7 @@ private:
     bool active_session_has_vision_ = false;
     std::vector<ActiveVisionImageSig> active_session_image_sigs_;
     std::vector<float> active_last_h_nextn_;  // [8192] h_nextn of active_session_tokens_.back() (32 KiB)
+    uint32_t pending_phase2_swaps_ = 0;       // Phase-2 experts overlapped with Decode Step 1
     std::vector<float> h_logits_scratch_;
     std::vector<float> h_anchor_h_nextn_;
     std::vector<float> h_prefill_nextn_scratch_;

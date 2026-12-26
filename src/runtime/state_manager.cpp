@@ -298,6 +298,8 @@ bool StateManager::init(const StateManagerConfig& raw_cfg, std::string* err_out)
 }
 
 void StateManager::release() noexcept {
+    flush_host_kv_backfill();
+    clear_host_kv_backfill_barrier();
     host_pinned_kv_.release();
     host_huge_kv_.release();
     vram_arena_.release();
@@ -306,6 +308,8 @@ void StateManager::release() noexcept {
     seq_len_ = 0;
     mtp_kv_len_ = 0;
     gdn_replay_pending_ = 0;
+    host_kv_synced_len_ = 0;
+    host_kv_mtp_synced_len_ = 0;
     checkpoint_valid_ = false;
     checkpoint_pos_ = 0;
     checkpoint_mtp_kv_len_ = 0;
@@ -335,6 +339,7 @@ bool StateManager::reset(hipStream_t stream) noexcept {
     if (!initialized_) {
         return false;
     }
+    flush_host_kv_backfill();
     if (hipMemsetAsync(vram_arena_.device_base(), 0, vram_arena_.used(), stream) != hipSuccess) {
         return false;
     }
@@ -349,6 +354,8 @@ bool StateManager::reset(hipStream_t stream) noexcept {
     seq_len_ = 0;
     mtp_kv_len_ = 0;
     gdn_replay_pending_ = 0;
+    host_kv_synced_len_ = 0;
+    host_kv_mtp_synced_len_ = 0;
     checkpoint_valid_ = false;
     checkpoint_pos_ = 0;
     checkpoint_mtp_kv_len_ = 0;
@@ -491,6 +498,7 @@ bool StateManager::rollback_to(uint32_t target_pos,
         }
 #endif
         if (has_host_kv && kv_clear_count > kv_zero_count) {
+            flush_host_kv_backfill();
             const uint32_t restore_beg = target_pos + kv_zero_count;
             const uint32_t restore_cnt = kv_clear_count - kv_zero_count;
             for (uint32_t q = 0; q < num_qsa_layers_; ++q) {
@@ -527,6 +535,7 @@ bool StateManager::spill_kv_range_to_host(uint32_t qsa_slot,
         start_pos + n_tokens > cfg_.max_seq_len) {
         return false;
     }
+    flush_host_kv_backfill();
     const std::size_t cell_bytes = kv_cell_bytes();
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const uint32_t pos = start_pos + t;
@@ -557,6 +566,7 @@ bool StateManager::stage_kv_range_to_vram(uint32_t qsa_slot,
         vram_dst_slot + n_tokens > cfg_.vram_kv_window) {
         return false;
     }
+    flush_host_kv_backfill();
     const std::size_t bytes = static_cast<std::size_t>(n_tokens) * kv_cell_bytes();
     return hipMemcpyAsync(qsa_vram_k_raw_by_slot(qsa_slot, vram_dst_slot),
                           host_kv_k_raw_by_slot(qsa_slot, host_start_pos),
@@ -574,6 +584,7 @@ bool StateManager::export_snapshot(StateSnapshot* out_snap, hipStream_t stream) 
     if (!initialized_ || out_snap == nullptr) {
         return false;
     }
+    flush_host_kv_backfill();
     StateSnapshot s{};
     s.seq_len = seq_len_;
     s.mtp_kv_len = mtp_kv_len_;
@@ -773,6 +784,7 @@ bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream
                 std::memset(host_kv_v_raw_by_slot(q, valid_len), 0, zero_bytes);
             }
         }
+        mark_host_kv_synced(snap.seq_len, std::min(snap.seq_len, snap.mtp_kv_len));
     }
 
     if (stream != nullptr) {

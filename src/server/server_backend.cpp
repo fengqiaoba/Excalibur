@@ -1065,6 +1065,10 @@ void ExcaliburBackend::maybe_capture_checkpoint(uint32_t new_tokens_since_ckpt, 
     if (!force_persist && new_tokens_since_ckpt < cfg_.checkpoint_min_new_tokens) {
         return;
     }
+    if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
+        mtp_drafter_->pending_catchup_count() > 0U) {
+        (void)mtp_drafter_->flush_catchup_kv(engine_->compute_stream());
+    }
     if (!engine_->sync_state_to_state_manager()) {
         return;
     }
@@ -1135,8 +1139,14 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
         match_history_prefix(active_session_tokens_, prompt_tokens,
                              static_cast<uint32_t>(active_session_tokens_.size()))) {
         cache_n = static_cast<uint32_t>(active_session_tokens_.size());
-        mtp_kv_synced = (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
-                         mtp_drafter_->true_kv_len() == cache_n);
+        if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
+            if (mtp_drafter_->true_kv_len() < cache_n &&
+                mtp_drafter_->pending_catchup_count() > 0U) {
+                (void)mtp_drafter_->flush_catchup_kv(stream);
+            }
+            mtp_kv_synced = (mtp_drafter_->true_kv_len() == cache_n) &&
+                            (active_last_h_nextn_.size() == kHcTotalWidth);
+        }
     } else if (prefix_cache_ != nullptr && prefix_cache_->is_initialized()) {
         // Fast path 2: RAM LRU or NVMe atomic session hydration (strictly leaves >= 1 tail token)
         const uint64_t fp = (prefix_cache_->config().model_fingerprint != 0U)
@@ -1582,6 +1592,15 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
     msp.top_k = (sp.top_k > 0) ? static_cast<uint32_t>(sp.top_k) : 0U;
     msp.top_p = sp.top_p;
     msp.min_p = sp.min_p;
+    msp.repeat_penalty = sp.repeat_penalty;
+    msp.presence_penalty = sp.presence_penalty;
+    msp.frequency_penalty = sp.frequency_penalty;
+    if (msp.has_penalties()) {
+        if (!mtp_drafter_->init_penalty_counts(
+                all_tokens->data(), static_cast<uint32_t>(all_tokens->size()), stream)) {
+            return set_err(err_out, "MtpDrafter::init_penalty_counts failed");
+        }
+    }
 
     const uint32_t max_ctx = engine_->state_manager().max_seq_len();
     std::vector<int32_t> verify_toks;
@@ -1627,6 +1646,13 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
                     h_logits_scratch_.data(), kVocabSize, sp, *all_tokens, rng_state);
                 active_session_tokens_.push_back(anchor_tok);
                 mtp_drafter_->record_accepted_tokens(&anchor_tok, 1U);
+                if (h_anchor_h_nextn_.size() == kHcTotalWidth) {
+                    (void)mtp_drafter_->enqueue_catchup(
+                        anchor_tok, anchor_pos, h_anchor_h_nextn_.data());
+                }
+                if (vout.d_h_nextn != nullptr) {
+                    (void)copy_h_nextn_d2h(vout.d_h_nextn, &h_anchor_h_nextn_, nullptr);
+                }
                 all_tokens->push_back(bonus_tok);
                 ++tm->predicted_n;
                 (void)emit_token(sink, bonus_tok, &stopped_by_sink);
@@ -1662,6 +1688,9 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
             }
             const int32_t tok = vres.emitted_tokens[0];
             all_tokens->push_back(tok);
+            if (msp.has_penalties()) {
+                (void)mtp_drafter_->add_penalty_tokens(&tok, 1U, stream);
+            }
             ++tm->predicted_n;
             if (!emit_token(sink, tok, &stopped_by_sink)) {
                 break;
@@ -1761,6 +1790,8 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
         ++verify_steps;
 
         int32_t next_anchor_tok = vres.bonus_token;
+        int32_t emitted_batch[kMaxVerifyTokens]{};
+        uint32_t emitted_batch_n = 0U;
         for (uint32_t k = 0; k < vres.num_emitted; ++k) {
             if (tm->predicted_n >= static_cast<uint32_t>(max_tokens)) {
                 break;
@@ -1779,10 +1810,16 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
                 }
             }
             all_tokens->push_back(tok);
+            if (emitted_batch_n < kMaxVerifyTokens) {
+                emitted_batch[emitted_batch_n++] = tok;
+            }
             ++tm->predicted_n;
             if (!emit_token(sink, tok, &stopped_by_sink)) {
                 break;
             }
+        }
+        if (msp.has_penalties() && emitted_batch_n > 0U) {
+            (void)mtp_drafter_->add_penalty_tokens(emitted_batch, emitted_batch_n, stream);
         }
 
         anchor_tok = next_anchor_tok;
@@ -1790,6 +1827,11 @@ bool ExcaliburBackend::run_decode_with_mtp(const RequestSamplerParams& sp,
     }
 
     (void)engine_->commit_pending_state();
+    // M10.3 [P1-1]: Flush remaining confirmed catch-up tokens into blk.40 VRAM/host KV so
+    // `mtp_drafter_->true_kv_len() == active_session_tokens_.size()` on turn 2..N Fast Path 1!
+    if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized()) {
+        (void)mtp_drafter_->flush_catchup_kv(stream);
+    }
     if (h_anchor_h_nextn_.size() == kHcTotalWidth) {
         active_last_h_nextn_ = h_anchor_h_nextn_;
     }
@@ -2350,6 +2392,10 @@ bool ExcaliburBackend::flush_session_cache(std::string* info_json_out, std::stri
         return true;
     }
 
+    if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
+        mtp_drafter_->pending_catchup_count() > 0U) {
+        (void)mtp_drafter_->flush_catchup_kv(engine_->compute_stream());
+    }
     if (!engine_->sync_state_to_state_manager()) {
         return set_err(err_out, "Engine::sync_state_to_state_manager failed during flush");
     }
@@ -2387,6 +2433,10 @@ bool ExcaliburBackend::persist_active_session_on_shutdown(std::string* path_out,
         engine_->session_has_vision() ||
         engine_->seq_len() == 0U || prefix_cache_->config().nvme_hydration_dir.empty()) {
         return true;
+    }
+    if (mtp_drafter_ != nullptr && mtp_drafter_->is_initialized() &&
+        mtp_drafter_->pending_catchup_count() > 0U) {
+        (void)mtp_drafter_->flush_catchup_kv(engine_->compute_stream());
     }
     if (!engine_->sync_state_to_state_manager()) {
         return set_err(err_out, "Engine::sync_state_to_state_manager failed on shutdown");

@@ -59,10 +59,19 @@ struct MtpDrafterConfig {
 };
 
 struct MtpSamplingParams {
-    float temperature = 0.0f;    // 0.0f = exact greedy; > 0.0f = lossless rejection sampling
-    uint32_t top_k = 0;          // 0 = disabled
-    float top_p = 1.0f;          // 1.0f = disabled
-    float min_p = 0.0f;          // 0.0f = disabled
+    float temperature = 0.0f;         // 0.0f = exact greedy; > 0.0f = lossless rejection sampling
+    uint32_t top_k = 0;               // 0 = disabled
+    float top_p = 1.0f;               // 1.0f = disabled
+    float min_p = 0.0f;               // 0.0f = disabled
+    float repeat_penalty = 1.0f;      // 1.0f = disabled
+    float presence_penalty = 0.0f;    // 0.0f = disabled
+    float frequency_penalty = 0.0f;   // 0.0f = disabled
+
+    bool has_penalties() const noexcept {
+        return (repeat_penalty != 1.0f && repeat_penalty > 0.0f) ||
+               (presence_penalty != 0.0f) ||
+               (frequency_penalty != 0.0f);
+    }
 };
 
 struct alignas(16) DraftHeadSummary {
@@ -293,6 +302,27 @@ public:
     // back to `target_kv_len` (zeroes all rejected VRAM cells & rewinds pending queues).
     bool rollback_kv_to(uint32_t target_kv_len, hipStream_t stream = nullptr) noexcept;
 
+    // Enqueues a confirmed (token_id, pos, h_prev[8192]) entry into catchup_queue_ (used when
+    // decoding the final token without draft steps so flush_catchup_kv leaves zero hole).
+    bool enqueue_catchup(int32_t token_id,
+                         uint32_t pos,
+                         const float* h_prev_8192) noexcept;
+
+    // Flushes all pending entries in `catchup_queue_` into blk.40 VRAM KV (plus host_kv
+    // mirror & StateManager sync on Tier-512K >32K) using store-only KV populate (zero MoE/head).
+    bool flush_catchup_kv(hipStream_t stream = nullptr) noexcept;
+
+    // Initializes GPU + host token frequency table from full confirmed token history (for
+    // native GPU presence_penalty / frequency_penalty / repeat_penalty during MTP decode).
+    bool init_penalty_counts(const int32_t* tokens,
+                             uint32_t count,
+                             hipStream_t stream = nullptr) noexcept;
+
+    // Incrementally updates GPU + host token frequency counts with 1..kMaxVerifyTokens confirmed tokens.
+    bool add_penalty_tokens(const int32_t* tokens,
+                            uint32_t count,
+                            hipStream_t stream = nullptr) noexcept;
+
     //Prefix N-gram suffix copy lookup over current token history + `anchor_token` (< 2 us).
     uint32_t match_suffix_copy(int32_t anchor_token,
                                uint32_t max_drafts,
@@ -353,6 +383,11 @@ private:
                                     MtpDebugTaps* dbg,
                                     hipStream_t stream) noexcept;
 
+    bool drain_catchup_prefix(uint32_t drain_count, hipStream_t stream) noexcept;
+    GpuPenaltyParams make_gpu_penalty_params(const MtpSamplingParams& sampling,
+                                             const int32_t* extra_tokens,
+                                             uint32_t num_extra,
+                                             bool per_row_progressive) const noexcept;
     void index_history_position(uint32_t end_idx) noexcept;
     void rebuild_suffix_index() noexcept;
     void step_gpu_hot_lfu() noexcept;
@@ -418,6 +453,7 @@ private:
     DraftHeadSummary* h_pinned_summary_ = nullptr;
     GpuSampleDraftResult* h_pinned_draft_res_ = nullptr;
     GpuVerifyRejectResult* h_pinned_verify_res_ = nullptr;
+    GpuFilteredDistDesc* h_pinned_descs_ = nullptr;
     float* h_pinned_tok_embd_ = nullptr;
     float* h_pinned_cpu_x_ = nullptr;
     float* h_pinned_cpu_out_ = nullptr;
@@ -438,6 +474,8 @@ private:
 
     std::array<std::vector<float>, kMaxDraftSteps> draft_q_full_probs_{};
     std::array<bool, kMaxDraftSteps> draft_step_on_gpu_{};
+    std::vector<uint16_t> h_token_counts_;
+    bool penalty_counts_ready_ = false;
     uint32_t draft_vocab_len_ = kDraftVocab65KSize;
     uint64_t internal_rng_state_ = 0x5843414C4D545031ULL;
 

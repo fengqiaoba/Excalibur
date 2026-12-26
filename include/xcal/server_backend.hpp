@@ -37,7 +37,7 @@ struct ServerConfig {
     uint32_t checkpoint_min_new_tokens = 128;  // Capture RAM checkpoint when prompt_n >= threshold
     bool save_checkpoint_after_prefill = true;
     bool save_checkpoint_after_generation = false;
-    bool allow_mtp_with_penalties = false;     // Keep false for exact unbiased penalty semantics
+    bool allow_mtp_with_penalties = true;      // M10.3: Native GPU penalty support in GpuSampler/MtpDrafter
     bool answer_room = true;                   // Strata-parity thinking budget (max_tokens/2 when >=512)
     std::string rocm_path = "/opt/rocm/core-10.2";
     std::string profile_key = "excalibur";
@@ -79,7 +79,8 @@ struct RequestSamplerParams {
     uint64_t seed = 0x5843414C53455256ULL;
 
     bool has_penalties() const noexcept {
-        return (repeat_penalty != 1.0f) || (presence_penalty != 0.0f) ||
+        return (repeat_penalty != 1.0f && repeat_penalty > 0.0f) ||
+               (presence_penalty != 0.0f) ||
                (frequency_penalty != 0.0f);
     }
 };
@@ -93,7 +94,7 @@ int32_t sample_token_full_vocab(const float* logits_v,
 struct ExcaliburBackendConfig {
     bool enable_mtp = true;
     uint32_t max_draft_steps = kMaxDraftSteps;
-    bool allow_mtp_with_penalties = false;
+    bool allow_mtp_with_penalties = true;
     uint32_t checkpoint_min_new_tokens = 256;
     bool save_checkpoint_after_prefill = true;
     bool save_checkpoint_after_generation = false;

@@ -23,11 +23,34 @@ inline constexpr uint32_t kGpuSamplePartBlocks = 64U;
 inline constexpr uint32_t kGpuSampleHistBins = 256U;
 inline constexpr uint32_t kGpuSampleMaxBinCands = 2048U;
 
+struct GpuPenaltyParams {
+    const uint16_t* d_token_counts = nullptr;  // [kVocabSize] confirmed counts (nullptr => disabled fast path)
+    float repeat_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    float frequency_penalty = 0.0f;
+    uint32_t num_extra = 0U;                   // 0..kMaxDraftSteps extra speculative tokens
+    uint32_t per_row_progressive = 0U;         // 1 => verify row r uses extra_tokens[0..r-1]
+    int32_t extra_tokens[kMaxDraftSteps]{};
+
+    bool enabled() const noexcept {
+        return d_token_counts != nullptr &&
+               ((repeat_penalty != 1.0f && repeat_penalty > 0.0f) ||
+                presence_penalty != 0.0f ||
+                frequency_penalty != 0.0f);
+    }
+};
+
+struct alignas(16) GpuTokenUpdateBatch {
+    uint32_t count = 0U;
+    int32_t tokens[kMaxVerifyTokens]{};
+};
+
 struct GpuSamplingConfig {
     float temperature = 1.0f;
     uint32_t top_k = 0U;
     float top_p = 1.0f;
     float min_p = 0.0f;
+    GpuPenaltyParams penalty{};
 };
 
 struct alignas(16) GpuFilteredDistDesc {
@@ -98,6 +121,7 @@ struct GpuSamplerWorkspace {
     int32_t* d_chunk_last_b = nullptr;            // [64]
     GpuSampleDraftResult* d_draft_out = nullptr;  // [1]
     GpuVerifyRejectResult* d_verify_out = nullptr;// [1]
+    uint16_t* d_token_counts = nullptr;           // [kVocabSize] (~485 KiB, 0 slot loss)
 
     static constexpr std::size_t required_vram_bytes() noexcept {
         return align_up(static_cast<std::size_t>(kMaxVerifyTokens) * sizeof(GpuFilteredDistDesc), 256) +
@@ -113,7 +137,8 @@ struct GpuSamplerWorkspace {
                2ULL * align_up(static_cast<std::size_t>(kGpuSamplePartBlocks) * sizeof(double), 256) +
                2ULL * align_up(static_cast<std::size_t>(kGpuSamplePartBlocks) * sizeof(int32_t), 256) +
                align_up(sizeof(GpuSampleDraftResult), 256) +
-               align_up(sizeof(GpuVerifyRejectResult), 256);
+               align_up(sizeof(GpuVerifyRejectResult), 256) +
+               align_up(static_cast<std::size_t>(kVocabSize) * sizeof(uint16_t), 256);
     }
 
     bool bind_vram(void* base, std::size_t bytes) noexcept {
@@ -156,9 +181,25 @@ struct GpuSamplerWorkspace {
             take(static_cast<std::size_t>(kGpuSamplePartBlocks) * sizeof(int32_t)));
         d_draft_out = static_cast<GpuSampleDraftResult*>(take(sizeof(GpuSampleDraftResult)));
         d_verify_out = static_cast<GpuVerifyRejectResult*>(take(sizeof(GpuVerifyRejectResult)));
+        d_token_counts = static_cast<uint16_t*>(
+            take(static_cast<std::size_t>(kVocabSize) * sizeof(uint16_t)));
         return true;
     }
 };
+
+// Increments device-side saturated uint16_t token frequency counts for 1..kMaxVerifyTokens confirmed tokens.
+hipError_t gpu_token_counts_add(uint16_t* d_token_counts,
+                                const GpuTokenUpdateBatch& batch,
+                                hipStream_t stream) noexcept;
+
+// Greedy argmax + temperature-1.0 p_max stats with GPU penalties applied (writes ws.d_descs[0..n_rows-1]).
+hipError_t gpu_greedy_argmax_penalized(const float* d_logits,
+                                       uint32_t n_rows,
+                                       uint32_t vocab_len,
+                                       const uint32_t* d_row_map,
+                                       const GpuPenaltyParams& pen,
+                                       GpuSamplerWorkspace& ws,
+                                       hipStream_t stream) noexcept;
 
 // Computes exact GpuFilteredDistDesc for `n_rows` (1..kMaxVerifyTokens) rows of `[n_rows, vocab_len]`.
 hipError_t gpu_build_filtered_dist(const float* d_logits,
@@ -202,7 +243,8 @@ hipError_t gpu_materialize_filtered_probs_debug(const float* d_logits_row,
                                                 const uint32_t* d_row_map,
                                                 const GpuFilteredDistDesc* d_desc,
                                                 float* d_out_full_probs,
-                                                hipStream_t stream) noexcept;
+                                                hipStream_t stream,
+                                                const GpuPenaltyParams& pen = {}) noexcept;
 
 // Debug / Unit-Test helper: materializes normalized residual distribution norm(max(0, p - q))
 // (or suffix_copy conditional p(x)/(1-p(d)) when `used_suffix_copy` is true) into `d_out_resid[kVocabSize]`.
@@ -217,6 +259,7 @@ hipError_t gpu_materialize_residual_probs_debug(const float* d_target_logits_row
                                                 float* d_q_full_scratch,
                                                 GpuSamplerWorkspace& ws,
                                                 float* d_out_resid,
-                                                hipStream_t stream) noexcept;
+                                                hipStream_t stream,
+                                                const GpuPenaltyParams& pen = {}) noexcept;
 
 }  // namespace xcal

@@ -527,16 +527,19 @@ bool json_get_finite_number_strict(const JsonValue& obj,
                                    std::string_view key,
                                    double def,
                                    double* out,
-                                   std::string* err_out) {
+                                   std::string* err_out,
+                                   bool* out_present = nullptr) {
     const JsonValue* f = obj.find(key);
     if (f == nullptr || f->is_null()) {
         *out = def;
+        if (out_present != nullptr) *out_present = false;
         return true;
     }
     if (!f->is_number() || !std::isfinite(f->num_val)) {
         return set_err(err_out, std::string("Invalid numeric parameter: ") + std::string(key));
     }
     *out = f->num_val;
+    if (out_present != nullptr) *out_present = true;
     return true;
 }
 
@@ -1551,10 +1554,15 @@ bool normalize_reasoning_options(const JsonValue& root,
                                  std::string* err_out) {
     std::string raw_eff = to_lower_ascii(trim_ws(root.get_string("reasoning_effort")));
     std::optional<bool> enable_think;
-    bool preserve_think = true;
+    // M10.3 [P0-1]: Align with official Qwen4 template default (strip cross-turn historical
+    // <think> before last_user_idx while preserving intra-turn tool-call reasoning).
+    bool preserve_think = false;
 
     if (const JsonValue* et = root.find("enable_thinking"); et != nullptr && et->is_bool()) {
         enable_think = et->bool_val;
+    }
+    if (const JsonValue* pt = root.find("preserve_thinking"); pt != nullptr && pt->is_bool()) {
+        preserve_think = pt->bool_val;
     }
     if (const JsonValue* ctk = root.find("chat_template_kwargs");
         ctk != nullptr && ctk->is_object()) {
@@ -1982,11 +1990,15 @@ bool parse_chat_completion_request(const JsonValue& root,
         }
     }
 
-    if (!json_get_finite_number_strict(root, "temperature", 0.0, &req.temperature, err_out) ||
-        !json_get_finite_number_strict(root, "top_p", 1.0, &req.top_p, err_out) ||
+    bool has_temp = false;
+    bool has_top_p = false;
+    bool has_top_k = false;
+    bool has_presence_penalty = false;
+    if (!json_get_finite_number_strict(root, "temperature", 0.0, &req.temperature, err_out, &has_temp) ||
+        !json_get_finite_number_strict(root, "top_p", 1.0, &req.top_p, err_out, &has_top_p) ||
         !json_get_finite_number_strict(root, "min_p", 0.0, &req.min_p, err_out) ||
         !json_get_finite_number_strict(root, "repeat_penalty", 1.0, &req.repeat_penalty, err_out) ||
-        !json_get_finite_number_strict(root, "presence_penalty", 0.0, &req.presence_penalty, err_out) ||
+        !json_get_finite_number_strict(root, "presence_penalty", 0.0, &req.presence_penalty, err_out, &has_presence_penalty) ||
         !json_get_finite_number_strict(root, "frequency_penalty", 0.0, &req.frequency_penalty, err_out)) {
         return false;
     }
@@ -1994,6 +2006,18 @@ bool parse_chat_completion_request(const JsonValue& root,
         if (!json_to_int32_strict(*tkv, 0, std::numeric_limits<int32_t>::max(), &req.top_k)) {
             return set_err(err_out, "Invalid top_k (must be a non-negative 32-bit integer)");
         }
+        has_top_k = true;
+    }
+
+    // M10.3 [P0-2]: In thinking mode, omitting `temperature` applies Qwen4 official
+    // thinking sampling defaults (filling only fields omitted by the client) to prevent
+    // pure-greedy self-reinforcing loops, while explicit `"temperature": 0` stays strictly greedy.
+    if (!has_temp && !req.resolved_reasoning_effort.empty() &&
+        req.resolved_reasoning_effort != "off") {
+        req.temperature = 0.6;
+        if (!has_top_p) req.top_p = 0.95;
+        if (!has_top_k) req.top_k = 20;
+        if (!has_presence_penalty) req.presence_penalty = 0.5;
     }
     if (const JsonValue* sv = root.find("seed"); sv != nullptr && !sv->is_null()) {
         int64_t seed_val = 0;

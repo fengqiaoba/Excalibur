@@ -1358,6 +1358,235 @@ int main(int argc, char** argv) {
                     max_resid_err, max_suffix_resid_err);
         REQUIRE_TRUE(max_resid_err < 1.0e-5f, "GPU Leviathan residual error >= 1e-5");
         REQUIRE_TRUE(max_suffix_resid_err < 1.0e-5f, "GPU suffix_copy residual error >= 1e-5");
+
+        // [M10.3 Gate E-Pen] GPU vs CPU Parity with presence_penalty / frequency_penalty / repeat_penalty
+        {
+            std::vector<uint16_t> h_cnts(kVocabSize, 0U);
+            h_cnts[17U] = 3U;
+            h_cnts[101U] = 1U;
+            h_cnts[503U] = 2U;
+            h_cnts[1021U] = 4U;
+            h_cnts[4099U] = 1U;
+            h_cnts[248001U] = 2U;
+            if (h_dv65k[17U] < kVocabSize) h_cnts[h_dv65k[17U]] = 3U;
+            if (h_dv65k[101U] < kVocabSize) h_cnts[h_dv65k[101U]] = 1U;
+            if (h_dv65k[503U] < kVocabSize) h_cnts[h_dv65k[503U]] = 2U;
+            if (h_dv65k[1021U] < kVocabSize) h_cnts[h_dv65k[1021U]] = 4U;
+            CHECK_HIP(hipMemcpy(ws.d_token_counts, h_cnts.data(),
+                                kVocabSize * sizeof(uint16_t), hipMemcpyHostToDevice));
+
+            // Verify incremental gpu_token_counts_add (including duplicate token IDs in one batch)
+            GpuTokenUpdateBatch ubatch{};
+            ubatch.count = 4U;
+            ubatch.tokens[0] = 17;
+            ubatch.tokens[1] = 17;
+            ubatch.tokens[2] = 12345;
+            ubatch.tokens[3] = 248001;
+            CHECK_HIP(gpu_token_counts_add(ws.d_token_counts, ubatch, nullptr));
+            CHECK_HIP(hipDeviceSynchronize());
+            h_cnts[17U] += 2U;
+            h_cnts[12345U] += 1U;
+            h_cnts[248001U] += 1U;
+            std::vector<uint16_t> h_cnts_got(kVocabSize, 0U);
+            CHECK_HIP(hipMemcpy(h_cnts_got.data(), ws.d_token_counts,
+                                kVocabSize * sizeof(uint16_t), hipMemcpyDeviceToHost));
+            REQUIRE_TRUE(h_cnts_got == h_cnts, "gpu_token_counts_add mismatch vs host reference!");
+
+            auto cpu_apply_pen = [&](float l, uint32_t tok, const GpuPenaltyParams& pen,
+                                     const int32_t* extra, uint32_t n_extra) noexcept -> float {
+                uint32_t c = h_cnts[tok];
+                for (uint32_t e = 0U; e < n_extra; ++e) {
+                    if (static_cast<uint32_t>(extra[e]) == tok) ++c;
+                }
+                if (c == 0U) return l;
+                if (pen.repeat_penalty != 1.0f && pen.repeat_penalty > 0.0f) {
+                    l = (l > 0.0f) ? (l / pen.repeat_penalty) : (l * pen.repeat_penalty);
+                }
+                l -= pen.presence_penalty;
+                l -= pen.frequency_penalty * static_cast<float>(c);
+                return l;
+            };
+
+            auto cpu_build_dist_pen = [&](const std::vector<float>& logits,
+                                          const uint32_t* row_map,
+                                          const GpuSamplingConfig& cfg,
+                                          const int32_t* extra,
+                                          uint32_t n_extra,
+                                          std::vector<float>* out_full,
+                                          float* out_p_max_t) {
+                std::vector<float> adj(logits.size());
+                for (uint32_t i = 0; i < static_cast<uint32_t>(logits.size()); ++i) {
+                    const uint32_t tok = (row_map != nullptr) ? row_map[i] : i;
+                    adj[i] = cpu_apply_pen(logits[i], tok, cfg.penalty, extra, n_extra);
+                }
+                cpu_build_dist(adj, row_map, cfg, out_full, out_p_max_t);
+            };
+
+            GpuPenaltyParams pen_base{};
+            pen_base.d_token_counts = ws.d_token_counts;
+            pen_base.repeat_penalty = 1.15f;
+            pen_base.presence_penalty = 0.50f;
+            pen_base.frequency_penalty = 0.25f;
+
+            const GpuSamplingConfig pcfg{0.6f, 20U, 0.95f, 0.02f, pen_base};
+            float max_pen_dist_err = 0.0f;
+            float max_pen_resid_err = 0.0f;
+            float max_pen_sresid_err = 0.0f;
+
+            // 1) Filtered dist with penalties on 65K & 248K + extra speculative tokens
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool is_65k = (mode == 0);
+                const uint32_t vlen = is_65k ? kDraftVocab65KSize : kVocabSize;
+                const uint32_t* h_rmap = is_65k ? h_dv65k : nullptr;
+                const uint32_t* d_rmap = is_65k ? d_dv65k : nullptr;
+                auto h_log = make_logits(vlen, 0x77770000ULL + mode);
+
+                GpuSamplingConfig scfg = pcfg;
+                scfg.penalty.num_extra = 2U;
+                scfg.penalty.extra_tokens[0] = is_65k ? static_cast<int32_t>(h_dv65k[4099U]) : 4099;
+                scfg.penalty.extra_tokens[1] = is_65k ? static_cast<int32_t>(h_dv65k[17U]) : 17;
+
+                float cpu_pmax = 0.0f;
+                cpu_build_dist_pen(h_log, h_rmap, scfg, scfg.penalty.extra_tokens, 2U, &h_cpu_probs, &cpu_pmax);
+                CHECK_HIP(hipMemcpy(d_dft, h_log.data(), vlen * sizeof(float), hipMemcpyHostToDevice));
+                const double u_draw = 0.51379;
+                CHECK_HIP(gpu_sample_draft_step(d_dft, vlen, d_rmap, 0U, scfg, u_draw, ws, nullptr));
+                CHECK_HIP(gpu_materialize_filtered_probs_debug(
+                    d_dft, vlen, d_rmap, ws.d_draft_descs, d_probs_out, nullptr, scfg.penalty));
+                CHECK_HIP(hipDeviceSynchronize());
+
+                GpuSampleDraftResult dres{};
+                CHECK_HIP(hipMemcpy(&dres, ws.d_draft_out, sizeof(dres), hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(h_gpu_probs.data(), d_probs_out, kVocabSize * sizeof(float), hipMemcpyDeviceToHost));
+                REQUIRE_TRUE(dres.needs_cpu_fallback == 0U, "Unexpected CPU fallback in Gate E-Pen");
+                for (uint32_t v = 0; v < kVocabSize; ++v) {
+                    max_pen_dist_err = std::max(max_pen_dist_err, std::fabs(h_gpu_probs[v] - h_cpu_probs[v]));
+                }
+                const int32_t cpu_tok = cpu_sample_u(h_cpu_probs, u_draw);
+                REQUIRE_TRUE(dres.token_id == cpu_tok, "Gate E-Pen draft sampled token mismatch vs CPU!");
+                REQUIRE_TRUE(std::fabs(dres.p_max_t - cpu_pmax) < 1.0e-5f, "Gate E-Pen p_max(T) error >= 1e-5!");
+            }
+
+            // 2) Progressive verify rejection + Leviathan residual + suffix_copy residual with penalties
+            auto h_dft0 = make_logits(kDraftVocab65KSize, 0xCAFE1ULL);
+            auto h_dft1 = make_logits(kDraftVocab65KSize, 0xCAFE2ULL);
+            auto h_tgt0 = make_logits(kVocabSize, 0xCAFE3ULL);
+            auto h_tgt1 = make_logits(kVocabSize, 0xCAFE4ULL);
+            auto h_tgt2 = make_logits(kVocabSize, 0xCAFE5ULL);
+            h_tgt1[248001U] = 10.5f;
+
+            CHECK_HIP(hipMemcpy(d_dft, h_dft0.data(), kDraftVocab65KSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_dft + kDraftVocab65KSize, h_dft1.data(), kDraftVocab65KSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tgt, h_tgt0.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tgt + kVocabSize, h_tgt1.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tgt + 2ULL * kVocabSize, h_tgt2.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+
+            // Draft step 0 (0 extra)
+            GpuSamplingConfig dcfg0 = pcfg;
+            dcfg0.penalty.num_extra = 0U;
+            std::vector<float> q0, q1, p0, p1;
+            cpu_build_dist_pen(h_dft0, h_dv65k, dcfg0, nullptr, 0U, &q0, nullptr);
+            const int32_t dtok0 = cpu_sample_u(q0, 0.21);
+            // Boost dtok0 in target row 0 so step 0 is accepted even after penalties, exercising row 1 progressive extra_tokens!
+            h_tgt0[static_cast<uint32_t>(dtok0)] = 12.0f;
+            CHECK_HIP(hipMemcpy(d_tgt, h_tgt0.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(gpu_sample_draft_step(d_dft, kDraftVocab65KSize, d_dv65k, 0U, dcfg0, 0.21, ws, nullptr));
+
+            // Draft step 1 (1 extra = dtok0)
+            GpuSamplingConfig dcfg1 = pcfg;
+            dcfg1.penalty.num_extra = 1U;
+            dcfg1.penalty.extra_tokens[0] = dtok0;
+            cpu_build_dist_pen(h_dft1, h_dv65k, dcfg1, dcfg1.penalty.extra_tokens, 1U, &q1, nullptr);
+            const int32_t dtok1 = cpu_sample_u(q1, 0.63);
+            CHECK_HIP(gpu_sample_draft_step(d_dft + kDraftVocab65KSize, kDraftVocab65KSize, d_dv65k, 1U, dcfg1, 0.63, ws, nullptr));
+
+            cpu_build_dist_pen(h_tgt0, nullptr, dcfg0, nullptr, 0U, &p0, nullptr);
+            cpu_build_dist_pen(h_tgt1, nullptr, dcfg1, dcfg1.penalty.extra_tokens, 1U, &p1, nullptr);
+
+            // End-to-end progressive verify (accept step 0, reject step 1 -> residual row 1 uses extra=[dtok0])
+            GpuVerifyRejectArgs vargs{};
+            vargs.s_act = 2U;
+            vargs.used_suffix_copy = 0U;
+            vargs.proposal_tokens[0] = dtok0;
+            vargs.proposal_tokens[1] = dtok1;
+            vargs.u_acc[0] = 0.0001;
+            vargs.u_acc[1] = 0.9999;
+            vargs.u_bonus_at[0] = 0.5;
+            vargs.u_bonus_at[1] = 0.37;
+            vargs.u_bonus_at[2] = 0.5;
+            CHECK_HIP(gpu_verify_and_accept_stochastic(
+                d_tgt, d_dft, kDraftVocab65KSize, d_dv65k, d_q_scratch, pcfg, vargs, ws, nullptr));
+            CHECK_HIP(gpu_materialize_residual_probs_debug(
+                d_tgt + kVocabSize, ws.d_descs + 1U,
+                d_dft + kDraftVocab65KSize, kDraftVocab65KSize, d_dv65k, ws.d_draft_descs + 1U,
+                /*used_suffix_copy=*/false, -1, d_q_scratch, ws, d_probs_out, nullptr, dcfg1.penalty));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            GpuVerifyRejectResult vres{};
+            CHECK_HIP(hipMemcpy(&vres, ws.d_verify_out, sizeof(vres), hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(h_gpu_probs.data(), d_probs_out, kVocabSize * sizeof(float), hipMemcpyDeviceToHost));
+
+            std::vector<float> cpu_resid(kVocabSize, 0.0f);
+            double rsum = 0.0;
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                cpu_resid[v] = std::max(0.0f, p1[v] - q1[v]);
+                rsum += static_cast<double>(cpu_resid[v]);
+            }
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                cpu_resid[v] = static_cast<float>(cpu_resid[v] / rsum);
+                max_pen_resid_err = std::max(max_pen_resid_err, std::fabs(h_gpu_probs[v] - cpu_resid[v]));
+            }
+            const int32_t cpu_bonus = cpu_sample_u(cpu_resid, 0.37);
+            REQUIRE_TRUE(vres.needs_cpu_fallback == 0U && vres.num_accepted == 1U &&
+                         vres.emitted_tokens[0] == dtok0 && vres.bonus_token == cpu_bonus,
+                         "Gate E-Pen gpu_verify_and_accept_stochastic mismatch vs CPU!");
+
+            // Suffix-copy conditional residual with penalties
+            const int32_t excl_d = 248001;
+            CHECK_HIP(gpu_materialize_residual_probs_debug(
+                d_tgt + kVocabSize, ws.d_descs + 1U,
+                nullptr, 0U, nullptr, nullptr,
+                /*used_suffix_copy=*/true, excl_d, d_q_scratch, ws, d_probs_out, nullptr, dcfg1.penalty));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(h_gpu_probs.data(), d_probs_out, kVocabSize * sizeof(float), hipMemcpyDeviceToHost));
+            double ssum = 0.0;
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                ssum += (static_cast<int32_t>(v) == excl_d) ? 0.0 : static_cast<double>(p1[v]);
+            }
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                const float exp_v = (static_cast<int32_t>(v) == excl_d) ? 0.0f : static_cast<float>(p1[v] / ssum);
+                max_pen_sresid_err = std::max(max_pen_sresid_err, std::fabs(h_gpu_probs[v] - exp_v));
+            }
+
+            // 3) Greedy penalized argmax parity across 3 progressive rows
+            GpuPenaltyParams gpen = pen_base;
+            gpen.per_row_progressive = 1U;
+            gpen.num_extra = 2U;
+            gpen.extra_tokens[0] = 17;
+            gpen.extra_tokens[1] = 101;
+            CHECK_HIP(gpu_greedy_argmax_penalized(d_tgt, 3U, kVocabSize, nullptr, gpen, ws, nullptr));
+            CHECK_HIP(hipDeviceSynchronize());
+            GpuFilteredDistDesc gdescs[3]{};
+            CHECK_HIP(hipMemcpy(gdescs, ws.d_descs, 3U * sizeof(GpuFilteredDistDesc), hipMemcpyDeviceToHost));
+            const std::vector<float>* rows[3] = {&h_tgt0, &h_tgt1, &h_tgt2};
+            for (uint32_t r = 0U; r < 3U; ++r) {
+                float best_v = -INFINITY;
+                uint32_t best_i = 0U;
+                for (uint32_t v = 0; v < kVocabSize; ++v) {
+                    const float lv = cpu_apply_pen((*rows[r])[v], v, gpen, gpen.extra_tokens, r);
+                    if (lv > best_v) {
+                        best_v = lv;
+                        best_i = v;
+                    }
+                }
+                REQUIRE_TRUE(gdescs[r].argmax_tok == best_i, "Gate E-Pen greedy argmax mismatch!");
+            }
+
+            std::printf("  [PASS] [M10.3 Gate E-Pen] Penalties (presence+freq+repeat): dist_err=%.2e resid_err=%.2e suffix_err=%.2e (< 1e-5)\n",
+                        max_pen_dist_err, max_pen_resid_err, max_pen_sresid_err);
+            REQUIRE_TRUE(max_pen_dist_err < 1.0e-5f && max_pen_resid_err < 1.0e-5f && max_pen_sresid_err < 1.0e-5f,
+                         "Gate E-Pen GPU vs CPU penalty parity exceeded 1e-5!");
+        }
         s_arena.release();
     }
 

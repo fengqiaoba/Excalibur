@@ -31,6 +31,32 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE uint32_t weight_to_bin256(float w) noexcept {
 #endif
 }
 
+XCAL_DEVICE XCAL_ALWAYS_INLINE float apply_token_penalties(float logit,
+                                                           uint32_t tok,
+                                                           uint32_t row_extra,
+                                                           const GpuPenaltyParams& pen) noexcept {
+    if (pen.d_token_counts == nullptr) {
+        return logit;
+    }
+    uint32_t cnt = (tok < kVocabSize) ? static_cast<uint32_t>(pen.d_token_counts[tok]) : 0U;
+    #pragma unroll
+    for (uint32_t e = 0U; e < kMaxDraftSteps; ++e) {
+        if (e < row_extra && static_cast<uint32_t>(pen.extra_tokens[e]) == tok) {
+            ++cnt;
+        }
+    }
+    if (cnt == 0U) {
+        return logit;
+    }
+    float l = logit;
+    if (pen.repeat_penalty != 1.0f && pen.repeat_penalty > 0.0f) {
+        l = (l > 0.0f) ? (l / pen.repeat_penalty) : (l * pen.repeat_penalty);
+    }
+    l -= pen.presence_penalty;
+    l -= pen.frequency_penalty * static_cast<float>(cnt);
+    return l;
+}
+
 XCAL_DEVICE XCAL_ALWAYS_INLINE float eval_filtered_weight(float logit,
                                                           uint32_t tok,
                                                           const GpuFilteredDistDesc& d) noexcept {
@@ -92,6 +118,28 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE float block256_inclusive_scan_f32(float v,
 }
 #endif  // defined(__HIP_DEVICE_COMPILE__)
 
+__global__ __launch_bounds__(32, 1) void k_token_counts_add(
+    uint16_t* __restrict__ d_token_counts,
+    GpuTokenUpdateBatch batch) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    if (threadIdx.x != 0U || blockIdx.x != 0U) {
+        return;
+    }
+    const uint32_t n = (batch.count <= kMaxVerifyTokens) ? batch.count : kMaxVerifyTokens;
+    for (uint32_t i = 0U; i < n; ++i) {
+        const int32_t t = batch.tokens[i];
+        if (t >= 0 && static_cast<uint32_t>(t) < kVocabSize) {
+            const uint16_t cur = d_token_counts[static_cast<uint32_t>(t)];
+            if (cur < 65535U) {
+                d_token_counts[static_cast<uint32_t>(t)] = static_cast<uint16_t>(cur + 1U);
+            }
+        }
+    }
+#else
+    (void)d_token_counts; (void)batch;
+#endif
+}
+
 // ============================================================================
 // 1. Pass 1: Temperature-Scaled Online-Softmax Stats + Zero Hist Buffers
 // ============================================================================
@@ -99,7 +147,9 @@ XCAL_DEVICE XCAL_ALWAYS_INLINE float block256_inclusive_scan_f32(float v,
 __global__ __launch_bounds__(256, 4) void k_sample_stats_part(
     const float* __restrict__ d_logits,
     uint32_t vocab_len,
+    const uint32_t* __restrict__ d_row_map,
     float inv_t,
+    GpuPenaltyParams pen,
     float* __restrict__ d_part_max,
     float* __restrict__ d_part_sum,
     uint32_t* __restrict__ d_part_idx) {
@@ -116,13 +166,18 @@ __global__ __launch_bounds__(256, 4) void k_sample_stats_part(
 
     const float* logits = d_logits + static_cast<std::size_t>(row) * vocab_len;
     const uint32_t stride = kGpuSamplePartBlocks * 256U;
+    const uint32_t row_extra = (pen.per_row_progressive != 0U) ? row : pen.num_extra;
 
     float local_max = -INFINITY;
     float local_sum = 0.0f;
     int32_t local_idx = 0x7fffffff;
 
     for (uint32_t i = part * 256U + tid; i < vocab_len; i += stride) {
-        const float v = logits[i];
+        float v = logits[i];
+        if (pen.d_token_counts != nullptr) {
+            const uint32_t tok = (d_row_map != nullptr) ? d_row_map[i] : i;
+            v = apply_token_penalties(v, tok, row_extra, pen);
+        }
         if (v > local_max) {
             local_sum = (local_max > -INFINITY)
                             ? (local_sum * expf((local_max - v) * inv_t) + 1.0f)
@@ -167,7 +222,7 @@ __global__ __launch_bounds__(256, 4) void k_sample_stats_part(
         }
     }
 #else
-    (void)d_logits; (void)vocab_len; (void)inv_t;
+    (void)d_logits; (void)vocab_len; (void)d_row_map; (void)inv_t; (void)pen;
     (void)d_part_max; (void)d_part_sum; (void)d_part_idx;
 #endif
 }
@@ -267,6 +322,8 @@ __global__ __launch_bounds__(256, 4) void k_sample_stats_final(
 __global__ __launch_bounds__(256, 4) void k_sample_minp_sum_part(
     const float* __restrict__ d_logits,
     uint32_t vocab_len,
+    const uint32_t* __restrict__ d_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_descs,
     float* __restrict__ d_part_sum) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -287,9 +344,15 @@ __global__ __launch_bounds__(256, 4) void k_sample_minp_sum_part(
 
     const float* logits = d_logits + static_cast<std::size_t>(row) * vocab_len;
     const uint32_t stride = kGpuSamplePartBlocks * 256U;
+    const uint32_t row_extra = (pen.per_row_progressive != 0U) ? row : pen.num_extra;
     float acc = 0.0f;
     for (uint32_t i = part * 256U + tid; i < vocab_len; i += stride) {
-        const float w = expf((logits[i] - desc.max_logit) * desc.inv_temp);
+        float lv = logits[i];
+        if (pen.d_token_counts != nullptr) {
+            const uint32_t tok = (d_row_map != nullptr) ? d_row_map[i] : i;
+            lv = apply_token_penalties(lv, tok, row_extra, pen);
+        }
+        const float w = expf((lv - desc.max_logit) * desc.inv_temp);
         if (w >= desc.min_p) {
             acc += w;
         }
@@ -307,7 +370,7 @@ __global__ __launch_bounds__(256, 4) void k_sample_minp_sum_part(
         }
     }
 #else
-    (void)d_logits; (void)vocab_len; (void)d_descs; (void)d_part_sum;
+    (void)d_logits; (void)vocab_len; (void)d_row_map; (void)pen; (void)d_descs; (void)d_part_sum;
 #endif
 }
 
@@ -353,6 +416,8 @@ __global__ __launch_bounds__(64, 4) void k_sample_minp_sum_final(
 __global__ __launch_bounds__(256, 4) void k_sample_hist_part(
     const float* __restrict__ d_logits,
     uint32_t vocab_len,
+    const uint32_t* __restrict__ d_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_descs,
     uint32_t* __restrict__ d_hist_cnt,
     unsigned long long* __restrict__ d_hist_sum_u64) {
@@ -375,8 +440,14 @@ __global__ __launch_bounds__(256, 4) void k_sample_hist_part(
 
     const float* logits = d_logits + static_cast<std::size_t>(row) * vocab_len;
     const uint32_t stride = kGpuSamplePartBlocks * 256U;
+    const uint32_t row_extra = (pen.per_row_progressive != 0U) ? row : pen.num_extra;
     for (uint32_t i = part * 256U + tid; i < vocab_len; i += stride) {
-        const float w = expf((logits[i] - desc.max_logit) * desc.inv_temp);
+        float lv = logits[i];
+        if (pen.d_token_counts != nullptr) {
+            const uint32_t tok = (d_row_map != nullptr) ? d_row_map[i] : i;
+            lv = apply_token_penalties(lv, tok, row_extra, pen);
+        }
+        const float w = expf((lv - desc.max_logit) * desc.inv_temp);
         if (desc.min_p > 0.0f && w < desc.min_p) {
             continue;
         }
@@ -394,7 +465,7 @@ __global__ __launch_bounds__(256, 4) void k_sample_hist_part(
         atomicAdd(&d_hist_sum_u64[row * kGpuSampleHistBins + tid], s_sum[tid]);
     }
 #else
-    (void)d_logits; (void)vocab_len; (void)d_descs; (void)d_hist_cnt; (void)d_hist_sum_u64;
+    (void)d_logits; (void)vocab_len; (void)d_row_map; (void)pen; (void)d_descs; (void)d_hist_cnt; (void)d_hist_sum_u64;
 #endif
 }
 
@@ -510,6 +581,7 @@ __global__ __launch_bounds__(256, 4) void k_sample_gather_bin(
     const float* __restrict__ d_logits,
     uint32_t vocab_len,
     const uint32_t* __restrict__ d_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_descs,
     bool phase2,
     float* __restrict__ d_bin_w,
@@ -530,9 +602,16 @@ __global__ __launch_bounds__(256, 4) void k_sample_gather_bin(
     float* out_w = d_bin_w + static_cast<std::size_t>(row) * kGpuSampleMaxBinCands;
     uint32_t* out_tok = d_bin_tok + static_cast<std::size_t>(row) * kGpuSampleMaxBinCands;
     const uint32_t stride = kGpuSamplePartBlocks * 256U;
+    const uint32_t row_extra = (pen.per_row_progressive != 0U) ? row : pen.num_extra;
 
     for (uint32_t i = part * 256U + tid; i < vocab_len; i += stride) {
-        const float w = expf((logits[i] - desc.max_logit) * desc.inv_temp);
+        float lv = logits[i];
+        uint32_t tok = i;
+        if (pen.d_token_counts != nullptr) {
+            tok = (d_row_map != nullptr) ? d_row_map[i] : i;
+            lv = apply_token_penalties(lv, tok, row_extra, pen);
+        }
+        const float w = expf((lv - desc.max_logit) * desc.inv_temp);
         if (desc.min_p > 0.0f && w < desc.min_p) {
             continue;
         }
@@ -540,12 +619,14 @@ __global__ __launch_bounds__(256, 4) void k_sample_gather_bin(
             const uint32_t pos = atomicAdd(&d_bin_cnt[row], 1U);
             if (pos < kGpuSampleMaxBinCands) {
                 out_w[pos] = w;
-                out_tok[pos] = (d_row_map != nullptr) ? d_row_map[i] : i;
+                out_tok[pos] = (pen.d_token_counts != nullptr)
+                                   ? tok
+                                   : ((d_row_map != nullptr) ? d_row_map[i] : i);
             }
         }
     }
 #else
-    (void)d_logits; (void)vocab_len; (void)d_row_map; (void)d_descs;
+    (void)d_logits; (void)vocab_len; (void)d_row_map; (void)pen; (void)d_descs;
     (void)phase2; (void)d_bin_w; (void)d_bin_tok; (void)d_bin_cnt;
 #endif
 }
@@ -713,6 +794,7 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_part_sums(
     const float* __restrict__ d_logits_row,
     uint32_t vocab_len,
     const uint32_t* __restrict__ d_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_desc,
     double* __restrict__ d_chunk_sum,
     int32_t* __restrict__ d_chunk_last) {
@@ -740,7 +822,8 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_part_sums(
     int32_t local_last = -1;
     for (uint32_t i = beg + tid; i < end; i += 256U) {
         const uint32_t tok = (d_row_map != nullptr) ? d_row_map[i] : i;
-        const float w = eval_filtered_weight(d_logits_row[i], tok, desc);
+        const float lv = apply_token_penalties(d_logits_row[i], tok, pen.num_extra, pen);
+        const float w = eval_filtered_weight(lv, tok, desc);
         if (w > 0.0f) {
             local_sum += static_cast<double>(w);
             if (static_cast<int32_t>(i) > local_last) {
@@ -768,7 +851,7 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_part_sums(
         d_chunk_last[chunk] = s_last[0];
     }
 #else
-    (void)d_logits_row; (void)vocab_len; (void)d_row_map;
+    (void)d_logits_row; (void)vocab_len; (void)d_row_map; (void)pen;
     (void)d_desc; (void)d_chunk_sum; (void)d_chunk_last;
 #endif
 }
@@ -777,6 +860,7 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_pick(
     const float* __restrict__ d_logits_row,
     uint32_t vocab_len,
     const uint32_t* __restrict__ d_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_desc,
     const double* __restrict__ d_chunk_sum,
     const int32_t* __restrict__ d_chunk_last,
@@ -843,7 +927,8 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_pick(
         float w = 0.0f;
         if (idx < end) {
             const uint32_t tok = (d_row_map != nullptr) ? d_row_map[idx] : idx;
-            w = eval_filtered_weight(d_logits_row[idx], tok, desc);
+            const float lv = apply_token_penalties(d_logits_row[idx], tok, pen.num_extra, pen);
+            w = eval_filtered_weight(lv, tok, desc);
         }
         const float prefix = block256_inclusive_scan_f32(w, s_wave_totals);
         if (tid == 0U) {
@@ -867,7 +952,8 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_pick(
     if (tid == 0U) {
         const uint32_t slot = s_chosen_slot;
         const uint32_t real_tok = (d_row_map != nullptr) ? d_row_map[slot] : slot;
-        const float q_prob = eval_filtered_prob(d_logits_row[slot], real_tok, desc);
+        const float q_lv = apply_token_penalties(d_logits_row[slot], real_tok, pen.num_extra, pen);
+        const float q_prob = eval_filtered_prob(q_lv, real_tok, desc);
         GpuFilteredDistDesc saved = desc;
         saved.sampled_q = q_prob;
         d_draft_descs[step_idx] = saved;
@@ -880,7 +966,7 @@ __global__ __launch_bounds__(256, 4) void k_draft_sample_pick(
         *d_out = r;
     }
 #else
-    (void)d_logits_row; (void)vocab_len; (void)d_row_map; (void)d_desc;
+    (void)d_logits_row; (void)vocab_len; (void)d_row_map; (void)pen; (void)d_desc;
     (void)d_chunk_sum; (void)d_chunk_last; (void)step_idx; (void)u_draw;
     (void)d_draft_descs; (void)d_out;
 #endif
@@ -894,6 +980,7 @@ __global__ __launch_bounds__(32, 1) void k_verify_accept_decide(
     const float* __restrict__ d_target_logits,
     const GpuFilteredDistDesc* __restrict__ d_tgt_descs,
     const GpuFilteredDistDesc* __restrict__ d_draft_descs,
+    GpuPenaltyParams pen,
     GpuVerifyRejectArgs args,
     GpuVerifyRejectResult* __restrict__ d_out) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -925,7 +1012,8 @@ __global__ __launch_bounds__(32, 1) void k_verify_accept_decide(
     for (uint32_t i = 0U; i < s_act; ++i) {
         const uint32_t x = static_cast<uint32_t>(args.proposal_tokens[i]);
         const float* row = d_target_logits + static_cast<std::size_t>(i) * kVocabSize;
-        const double p_x = static_cast<double>(eval_filtered_prob(row[x], x, d_tgt_descs[i]));
+        const float lv_x = apply_token_penalties(row[x], x, i, pen);
+        const double p_x = static_cast<double>(eval_filtered_prob(lv_x, x, d_tgt_descs[i]));
         if (args.used_suffix_copy != 0U) {
             // Exact lossless suffix_copy rejection: q(x)=1, q(v!=x)=0 -> accept with prob p(x)
             if ((1.0 - p_x) < 1.0e-7 || args.u_acc[i] < p_x) {
@@ -960,7 +1048,7 @@ __global__ __launch_bounds__(32, 1) void k_verify_accept_decide(
     out.needs_cpu_fallback = 0U;
     *d_out = out;
 #else
-    (void)d_target_logits; (void)d_tgt_descs; (void)d_draft_descs; (void)args; (void)d_out;
+    (void)d_target_logits; (void)d_tgt_descs; (void)d_draft_descs; (void)pen; (void)args; (void)d_out;
 #endif
 }
 
@@ -987,6 +1075,7 @@ __global__ __launch_bounds__(256, 4) void k_scatter_q65k_if_residual(
     const float* __restrict__ d_draft_logits,
     uint32_t draft_vocab_len,
     const uint32_t* __restrict__ d_draft_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_draft_descs,
     float* __restrict__ d_q_full_scratch) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1001,11 +1090,12 @@ __global__ __launch_bounds__(256, 4) void k_scatter_q65k_if_residual(
     const uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < draft_vocab_len; i += stride) {
         const uint32_t tok = d_draft_row_map[i];
-        d_q_full_scratch[tok] = eval_filtered_prob(q_row[i], tok, qd);
+        const float qlv = apply_token_penalties(q_row[i], tok, j, pen);
+        d_q_full_scratch[tok] = eval_filtered_prob(qlv, tok, qd);
     }
 #else
     (void)d_verify_out; (void)d_draft_logits; (void)draft_vocab_len;
-    (void)d_draft_row_map; (void)d_draft_descs; (void)d_q_full_scratch;
+    (void)d_draft_row_map; (void)pen; (void)d_draft_descs; (void)d_q_full_scratch;
 #endif
 }
 
@@ -1016,6 +1106,7 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_part_sums(
     const float* __restrict__ d_draft_logits,
     const GpuFilteredDistDesc* __restrict__ d_draft_descs,
     bool draft_is_mapped,
+    GpuPenaltyParams pen,
     const float* __restrict__ d_q_full_scratch,
     double* __restrict__ d_chunk_sum_a,
     double* __restrict__ d_chunk_sum_b,
@@ -1060,7 +1151,8 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_part_sums(
     int32_t last_b = -1;
 
     for (uint32_t i = beg + tid; i < end; i += 256U) {
-        const float pv = eval_filtered_prob(p_row[i], i, pd);
+        const float plv = apply_token_penalties(p_row[i], i, row, pen);
+        const float pv = eval_filtered_prob(plv, i, pd);
         if (pv > 0.0f) {
             sum_b += static_cast<double>(pv);
             if (static_cast<int32_t>(i) > last_b) {
@@ -1072,7 +1164,7 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_part_sums(
             } else if (is_resid) {
                 const float qv = draft_is_mapped
                                      ? d_q_full_scratch[i]
-                                     : eval_filtered_prob(q_row[i], i, qd);
+                                     : eval_filtered_prob(apply_token_penalties(q_row[i], i, row, pen), i, qd);
                 rv = fmaxf(0.0f, pv - qv);
             }
             if (rv > 0.0f) {
@@ -1108,7 +1200,7 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_part_sums(
     }
 #else
     (void)d_verify_out; (void)d_target_logits; (void)d_tgt_descs;
-    (void)d_draft_logits; (void)d_draft_descs; (void)draft_is_mapped;
+    (void)d_draft_logits; (void)d_draft_descs; (void)draft_is_mapped; (void)pen;
     (void)d_q_full_scratch; (void)d_chunk_sum_a; (void)d_chunk_sum_b;
     (void)d_chunk_last_a; (void)d_chunk_last_b;
 #endif
@@ -1121,6 +1213,7 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_pick(
     const float* __restrict__ d_draft_logits,
     const GpuFilteredDistDesc* __restrict__ d_draft_descs,
     bool draft_is_mapped,
+    GpuPenaltyParams pen,
     const float* __restrict__ d_q_full_scratch,
     const double* __restrict__ d_chunk_sum_a,
     const double* __restrict__ d_chunk_sum_b,
@@ -1197,7 +1290,8 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_pick(
         const uint32_t idx = pos + tid;
         float val = 0.0f;
         if (idx < end) {
-            const float pv = eval_filtered_prob(p_row[idx], idx, pd);
+            const float plv = apply_token_penalties(p_row[idx], idx, row, pen);
+            const float pv = eval_filtered_prob(plv, idx, pd);
             if (pv > 0.0f) {
                 val = pv;
                 if (is_excl) {
@@ -1205,7 +1299,7 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_pick(
                 } else if (is_resid) {
                     const float qv = draft_is_mapped
                                          ? d_q_full_scratch[idx]
-                                         : eval_filtered_prob(q_row[idx], idx, qd);
+                                         : eval_filtered_prob(apply_token_penalties(q_row[idx], idx, row, pen), idx, qd);
                     val = fmaxf(0.0f, pv - qv);
                 }
             }
@@ -1236,7 +1330,7 @@ __global__ __launch_bounds__(256, 4) void k_verify_sample_pick(
     }
 #else
     (void)d_verify_out; (void)d_target_logits; (void)d_tgt_descs;
-    (void)d_draft_logits; (void)d_draft_descs; (void)draft_is_mapped;
+    (void)d_draft_logits; (void)d_draft_descs; (void)draft_is_mapped; (void)pen;
     (void)d_q_full_scratch; (void)d_chunk_sum_a; (void)d_chunk_sum_b;
     (void)d_chunk_last_a; (void)d_chunk_last_b;
 #endif
@@ -1250,6 +1344,7 @@ __global__ __launch_bounds__(256, 4) void k_materialize_filtered_probs(
     const float* __restrict__ d_logits_row,
     uint32_t vocab_len,
     const uint32_t* __restrict__ d_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_desc,
     float* __restrict__ d_out_full_probs) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1257,10 +1352,11 @@ __global__ __launch_bounds__(256, 4) void k_materialize_filtered_probs(
     const uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < vocab_len; i += stride) {
         const uint32_t tok = (d_row_map != nullptr) ? d_row_map[i] : i;
-        d_out_full_probs[tok] = eval_filtered_prob(d_logits_row[i], tok, desc);
+        const float lv = apply_token_penalties(d_logits_row[i], tok, pen.num_extra, pen);
+        d_out_full_probs[tok] = eval_filtered_prob(lv, tok, desc);
     }
 #else
-    (void)d_logits_row; (void)vocab_len; (void)d_row_map; (void)d_desc; (void)d_out_full_probs;
+    (void)d_logits_row; (void)vocab_len; (void)d_row_map; (void)pen; (void)d_desc; (void)d_out_full_probs;
 #endif
 }
 
@@ -1272,6 +1368,7 @@ __global__ __launch_bounds__(256, 4) void k_materialize_residual_raw(
     bool draft_is_mapped,
     bool used_suffix_copy,
     int32_t exclude_tok,
+    GpuPenaltyParams pen,
     const float* __restrict__ d_q_full_scratch,
     float* __restrict__ d_out_resid,
     double* __restrict__ d_chunk_sum) {
@@ -1290,14 +1387,15 @@ __global__ __launch_bounds__(256, 4) void k_materialize_residual_raw(
 
     double acc = 0.0;
     for (uint32_t i = beg + tid; i < end; i += 256U) {
-        const float pv = eval_filtered_prob(d_target_logits_row[i], i, pd);
+        const float plv = apply_token_penalties(d_target_logits_row[i], i, pen.num_extra, pen);
+        const float pv = eval_filtered_prob(plv, i, pd);
         float rv = pv;
         if (used_suffix_copy) {
             rv = (static_cast<int32_t>(i) == exclude_tok) ? 0.0f : pv;
         } else {
             const float qv = draft_is_mapped
                                  ? d_q_full_scratch[i]
-                                 : eval_filtered_prob(d_draft_logits_row[i], i, qd);
+                                 : eval_filtered_prob(apply_token_penalties(d_draft_logits_row[i], i, pen.num_extra, pen), i, qd);
             rv = fmaxf(0.0f, pv - qv);
         }
         d_out_resid[i] = rv;
@@ -1315,7 +1413,7 @@ __global__ __launch_bounds__(256, 4) void k_materialize_residual_raw(
 #else
     (void)d_target_logits_row; (void)d_target_desc; (void)d_draft_logits_row;
     (void)d_draft_desc; (void)draft_is_mapped; (void)used_suffix_copy;
-    (void)exclude_tok; (void)d_q_full_scratch; (void)d_out_resid; (void)d_chunk_sum;
+    (void)exclude_tok; (void)pen; (void)d_q_full_scratch; (void)d_out_resid; (void)d_chunk_sum;
 #endif
 }
 
@@ -1344,6 +1442,7 @@ __global__ __launch_bounds__(256, 4) void k_scatter_q65k_direct(
     const float* __restrict__ d_draft_logits_row,
     uint32_t draft_vocab_len,
     const uint32_t* __restrict__ d_draft_row_map,
+    GpuPenaltyParams pen,
     const GpuFilteredDistDesc* __restrict__ d_draft_desc,
     float* __restrict__ d_q_full_scratch) {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1351,11 +1450,12 @@ __global__ __launch_bounds__(256, 4) void k_scatter_q65k_direct(
     const uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < draft_vocab_len; i += stride) {
         const uint32_t tok = d_draft_row_map[i];
-        d_q_full_scratch[tok] = eval_filtered_prob(d_draft_logits_row[i], tok, qd);
+        const float qlv = apply_token_penalties(d_draft_logits_row[i], tok, pen.num_extra, pen);
+        d_q_full_scratch[tok] = eval_filtered_prob(qlv, tok, qd);
     }
 #else
     (void)d_draft_logits_row; (void)draft_vocab_len; (void)d_draft_row_map;
-    (void)d_draft_desc; (void)d_q_full_scratch;
+    (void)pen; (void)d_draft_desc; (void)d_q_full_scratch;
 #endif
 }
 
@@ -1364,6 +1464,47 @@ __global__ __launch_bounds__(256, 4) void k_scatter_q65k_direct(
 // ============================================================================
 // Host Launch APIs
 // ============================================================================
+
+static GpuPenaltyParams sanitize_pen(const GpuPenaltyParams& in) noexcept {
+    if (!in.enabled()) {
+        return GpuPenaltyParams{};
+    }
+    return in;
+}
+
+hipError_t gpu_token_counts_add(uint16_t* d_token_counts,
+                                const GpuTokenUpdateBatch& batch,
+                                hipStream_t stream) noexcept {
+    if (d_token_counts == nullptr) {
+        return hipErrorInvalidValue;
+    }
+    if (batch.count == 0U) {
+        return hipSuccess;
+    }
+    k_token_counts_add<<<dim3(1), dim3(32), 0, stream>>>(d_token_counts, batch);
+    return hipGetLastError();
+}
+
+hipError_t gpu_greedy_argmax_penalized(const float* d_logits,
+                                       uint32_t n_rows,
+                                       uint32_t vocab_len,
+                                       const uint32_t* d_row_map,
+                                       const GpuPenaltyParams& pen_in,
+                                       GpuSamplerWorkspace& ws,
+                                       hipStream_t stream) noexcept {
+    if (d_logits == nullptr || n_rows == 0U || n_rows > kMaxVerifyTokens || vocab_len == 0U) {
+        return hipErrorInvalidValue;
+    }
+    const GpuPenaltyParams pen = sanitize_pen(pen_in);
+    k_sample_stats_part<<<dim3(kGpuSamplePartBlocks, n_rows), dim3(256), 0, stream>>>(
+        d_logits, vocab_len, d_row_map, 1.0f, pen, ws.d_part_max, ws.d_part_sum, ws.d_part_idx);
+    XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
+    k_sample_stats_final<<<dim3(n_rows), dim3(256), 0, stream>>>(
+        ws.d_part_max, ws.d_part_sum, ws.d_part_idx, d_row_map,
+        1.0f, 0.0f, /*zero_hist=*/false,
+        ws.d_descs, ws.d_hist_cnt, ws.d_hist_sum_u64, ws.d_bin_cnt);
+    return hipGetLastError();
+}
 
 hipError_t gpu_build_filtered_dist(const float* d_logits,
                                    uint32_t n_rows,
@@ -1381,9 +1522,10 @@ hipError_t gpu_build_filtered_dist(const float* d_logits,
     const bool use_top_k = (cfg.top_k > 0U && cfg.top_k < vocab_len);
     const bool use_top_p = (cfg.top_p > 0.0f && cfg.top_p < 1.0f);
     const bool need_hist = use_top_k || use_top_p;
+    const GpuPenaltyParams pen = sanitize_pen(cfg.penalty);
 
     k_sample_stats_part<<<dim3(kGpuSamplePartBlocks, n_rows), dim3(256), 0, stream>>>(
-        d_logits, vocab_len, inv_t, ws.d_part_max, ws.d_part_sum, ws.d_part_idx);
+        d_logits, vocab_len, d_row_map, inv_t, pen, ws.d_part_max, ws.d_part_sum, ws.d_part_idx);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     k_sample_stats_final<<<dim3(n_rows), dim3(256), 0, stream>>>(
@@ -1395,7 +1537,7 @@ hipError_t gpu_build_filtered_dist(const float* d_logits,
     if (!need_hist) {
         if (cfg.min_p > 0.0f) {
             k_sample_minp_sum_part<<<dim3(kGpuSamplePartBlocks, n_rows), dim3(256), 0, stream>>>(
-                d_logits, vocab_len, ws.d_descs, ws.d_part_sum);
+                d_logits, vocab_len, d_row_map, pen, ws.d_descs, ws.d_part_sum);
             XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
             k_sample_minp_sum_final<<<dim3(n_rows), dim3(64), 0, stream>>>(
                 ws.d_part_sum, ws.d_descs);
@@ -1405,7 +1547,7 @@ hipError_t gpu_build_filtered_dist(const float* d_logits,
     }
 
     k_sample_hist_part<<<dim3(kGpuSamplePartBlocks, n_rows), dim3(256), 0, stream>>>(
-        d_logits, vocab_len, ws.d_descs, ws.d_hist_cnt, ws.d_hist_sum_u64);
+        d_logits, vocab_len, d_row_map, pen, ws.d_descs, ws.d_hist_cnt, ws.d_hist_sum_u64);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     k_sample_hist_reduce<<<dim3(n_rows), dim3(256), 0, stream>>>(
@@ -1413,7 +1555,7 @@ hipError_t gpu_build_filtered_dist(const float* d_logits,
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     k_sample_gather_bin<<<dim3(kGpuSamplePartBlocks, n_rows), dim3(256), 0, stream>>>(
-        d_logits, vocab_len, d_row_map, ws.d_descs, /*phase2=*/false,
+        d_logits, vocab_len, d_row_map, pen, ws.d_descs, /*phase2=*/false,
         ws.d_bin_w, ws.d_bin_tok, ws.d_bin_cnt);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
@@ -1424,7 +1566,7 @@ hipError_t gpu_build_filtered_dist(const float* d_logits,
 
     if (use_top_k && use_top_p) {
         k_sample_gather_bin<<<dim3(kGpuSamplePartBlocks, n_rows), dim3(256), 0, stream>>>(
-            d_logits, vocab_len, d_row_map, ws.d_descs, /*phase2=*/true,
+            d_logits, vocab_len, d_row_map, pen, ws.d_descs, /*phase2=*/true,
             ws.d_bin_w, ws.d_bin_tok, ws.d_bin_cnt);
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
@@ -1448,16 +1590,17 @@ hipError_t gpu_sample_draft_step(const float* d_draft_logits_row,
     if (step_idx >= kMaxDraftSteps) {
         return hipErrorInvalidValue;
     }
+    const GpuPenaltyParams pen = sanitize_pen(cfg.penalty);
     XCAL_HIP_RETURN_IF_ERR(gpu_build_filtered_dist(
         d_draft_logits_row, 1U, vocab_len, d_row_map, cfg, ws, stream));
 
     k_draft_sample_part_sums<<<dim3(kGpuSamplePartBlocks), dim3(256), 0, stream>>>(
-        d_draft_logits_row, vocab_len, d_row_map, ws.d_descs,
+        d_draft_logits_row, vocab_len, d_row_map, pen, ws.d_descs,
         ws.d_chunk_sum_a, ws.d_chunk_last_a);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     k_draft_sample_pick<<<dim3(1), dim3(256), 0, stream>>>(
-        d_draft_logits_row, vocab_len, d_row_map, ws.d_descs,
+        d_draft_logits_row, vocab_len, d_row_map, pen, ws.d_descs,
         ws.d_chunk_sum_a, ws.d_chunk_last_a,
         step_idx, u_draw, ws.d_draft_descs, ws.d_draft_out);
     return hipGetLastError();
@@ -1476,12 +1619,21 @@ hipError_t gpu_verify_and_accept_stochastic(const float* d_target_logits,
         return hipErrorInvalidValue;
     }
     const uint32_t k_verify = args.s_act + 1U;
+    GpuSamplingConfig vcfg = cfg;
+    if (vcfg.penalty.enabled()) {
+        vcfg.penalty.per_row_progressive = 1U;
+        vcfg.penalty.num_extra = args.s_act;
+        for (uint32_t i = 0U; i < args.s_act; ++i) {
+            vcfg.penalty.extra_tokens[i] = args.proposal_tokens[i];
+        }
+    }
+    const GpuPenaltyParams pen = sanitize_pen(vcfg.penalty);
 
     XCAL_HIP_RETURN_IF_ERR(gpu_build_filtered_dist(
-        d_target_logits, k_verify, kVocabSize, nullptr, cfg, ws, stream));
+        d_target_logits, k_verify, kVocabSize, nullptr, vcfg, ws, stream));
 
     k_verify_accept_decide<<<dim3(1), dim3(32), 0, stream>>>(
-        d_target_logits, ws.d_descs, ws.d_draft_descs, args, ws.d_verify_out);
+        d_target_logits, ws.d_descs, ws.d_draft_descs, pen, args, ws.d_verify_out);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     const bool draft_is_mapped = (d_draft_row_map != nullptr);
@@ -1495,19 +1647,19 @@ hipError_t gpu_verify_and_accept_stochastic(const float* d_target_logits,
 
         k_scatter_q65k_if_residual<<<dim3(256), dim3(256), 0, stream>>>(
             ws.d_verify_out, d_draft_logits, draft_vocab_len,
-            d_draft_row_map, ws.d_draft_descs, d_q_full_scratch);
+            d_draft_row_map, pen, ws.d_draft_descs, d_q_full_scratch);
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
 
     k_verify_sample_part_sums<<<dim3(kGpuSamplePartBlocks), dim3(256), 0, stream>>>(
         ws.d_verify_out, d_target_logits, ws.d_descs,
-        d_draft_logits, ws.d_draft_descs, draft_is_mapped, d_q_full_scratch,
+        d_draft_logits, ws.d_draft_descs, draft_is_mapped, pen, d_q_full_scratch,
         ws.d_chunk_sum_a, ws.d_chunk_sum_b, ws.d_chunk_last_a, ws.d_chunk_last_b);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
 
     k_verify_sample_pick<<<dim3(1), dim3(256), 0, stream>>>(
         ws.d_verify_out, d_target_logits, ws.d_descs,
-        d_draft_logits, ws.d_draft_descs, draft_is_mapped, d_q_full_scratch,
+        d_draft_logits, ws.d_draft_descs, draft_is_mapped, pen, d_q_full_scratch,
         ws.d_chunk_sum_a, ws.d_chunk_sum_b, ws.d_chunk_last_a, ws.d_chunk_last_b);
     return hipGetLastError();
 }
@@ -1517,11 +1669,13 @@ hipError_t gpu_materialize_filtered_probs_debug(const float* d_logits_row,
                                                 const uint32_t* d_row_map,
                                                 const GpuFilteredDistDesc* d_desc,
                                                 float* d_out_full_probs,
-                                                hipStream_t stream) noexcept {
+                                                hipStream_t stream,
+                                                const GpuPenaltyParams& pen_in) noexcept {
+    const GpuPenaltyParams pen = sanitize_pen(pen_in);
     XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
         d_out_full_probs, 0, static_cast<std::size_t>(kVocabSize) * sizeof(float), stream));
     k_materialize_filtered_probs<<<dim3(256), dim3(256), 0, stream>>>(
-        d_logits_row, vocab_len, d_row_map, d_desc, d_out_full_probs);
+        d_logits_row, vocab_len, d_row_map, pen, d_desc, d_out_full_probs);
     return hipGetLastError();
 }
 
@@ -1536,18 +1690,20 @@ hipError_t gpu_materialize_residual_probs_debug(const float* d_target_logits_row
                                                 float* d_q_full_scratch,
                                                 GpuSamplerWorkspace& ws,
                                                 float* d_out_resid,
-                                                hipStream_t stream) noexcept {
+                                                hipStream_t stream,
+                                                const GpuPenaltyParams& pen_in) noexcept {
+    const GpuPenaltyParams pen = sanitize_pen(pen_in);
     const bool draft_is_mapped = (!used_suffix_copy && d_draft_row_map != nullptr);
     if (draft_is_mapped) {
         XCAL_HIP_RETURN_IF_ERR(hipMemsetAsync(
             d_q_full_scratch, 0, static_cast<std::size_t>(kVocabSize) * sizeof(float), stream));
         k_scatter_q65k_direct<<<dim3(256), dim3(256), 0, stream>>>(
-            d_draft_logits_row, draft_vocab_len, d_draft_row_map, d_draft_desc, d_q_full_scratch);
+            d_draft_logits_row, draft_vocab_len, d_draft_row_map, pen, d_draft_desc, d_q_full_scratch);
         XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     }
     k_materialize_residual_raw<<<dim3(kGpuSamplePartBlocks), dim3(256), 0, stream>>>(
         d_target_logits_row, d_target_desc, d_draft_logits_row, d_draft_desc,
-        draft_is_mapped, used_suffix_copy, exclude_tok, d_q_full_scratch, d_out_resid, ws.d_chunk_sum_a);
+        draft_is_mapped, used_suffix_copy, exclude_tok, pen, d_q_full_scratch, d_out_resid, ws.d_chunk_sum_a);
     XCAL_HIP_RETURN_IF_ERR(hipGetLastError());
     k_normalize_resid_debug<<<dim3(256), dim3(256), 0, stream>>>(ws.d_chunk_sum_a, d_out_resid);
     return hipGetLastError();

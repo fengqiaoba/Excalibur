@@ -774,23 +774,62 @@ double next_uniform01(uint64_t* state) noexcept {
 
 // Builds normalized probability distribution over `full_probs[0..kVocabSize-1]` from either
 // dense `[kVocabSize]` logits or mapped `65K` `[n_logits]` logits (`row_map[0..n_logits-1]`).
+float apply_host_penalties(float logit,
+                           uint32_t tok,
+                           const MtpSamplingParams& params,
+                           const uint16_t* h_counts,
+                           const int32_t* extra_toks,
+                           uint32_t n_extra) noexcept {
+    if (h_counts == nullptr || !params.has_penalties()) {
+        return logit;
+    }
+    uint32_t cnt = (tok < kVocabSize) ? static_cast<uint32_t>(h_counts[tok]) : 0U;
+    for (uint32_t e = 0U; e < n_extra; ++e) {
+        if (static_cast<uint32_t>(extra_toks[e]) == tok) {
+            ++cnt;
+        }
+    }
+    if (cnt == 0U) {
+        return logit;
+    }
+    float l = logit;
+    if (params.repeat_penalty != 1.0f && params.repeat_penalty > 0.0f) {
+        l = (l > 0.0f) ? (l / params.repeat_penalty) : (l * params.repeat_penalty);
+    }
+    l -= params.presence_penalty;
+    l -= params.frequency_penalty * static_cast<float>(cnt);
+    return l;
+}
+
 void build_filtered_distribution(const float* logits,
                                  uint32_t n_logits,
                                  const uint32_t* row_map,
                                  const MtpSamplingParams& params,
                                  std::vector<float>* out_full_probs,
                                  float* out_p_max_raw = nullptr,
-                                 float* out_p_max_temp = nullptr) {
+                                 float* out_p_max_temp = nullptr,
+                                 const uint16_t* h_counts = nullptr,
+                                 const int32_t* extra_toks = nullptr,
+                                 uint32_t n_extra = 0U) {
     out_full_probs->assign(kVocabSize, 0.0f);
     if (n_logits == 0U) {
         return;
     }
 
+    const bool use_pen = (h_counts != nullptr && params.has_penalties());
+    auto logit_at = [&](uint32_t i) noexcept -> float {
+        const float raw = logits[i];
+        if (!use_pen) return raw;
+        const uint32_t tok = (row_map != nullptr) ? row_map[i] : i;
+        return apply_host_penalties(raw, tok, params, h_counts, extra_toks, n_extra);
+    };
+
     float max_l = -std::numeric_limits<float>::infinity();
     uint32_t best_i = 0U;
     for (uint32_t i = 0; i < n_logits; ++i) {
-        if (logits[i] > max_l) {
-            max_l = logits[i];
+        const float lv = logit_at(i);
+        if (lv > max_l) {
+            max_l = lv;
             best_i = i;
         }
     }
@@ -798,7 +837,7 @@ void build_filtered_distribution(const float* logits,
     if (out_p_max_raw != nullptr) {
         double raw_sum = 0.0;
         for (uint32_t i = 0; i < n_logits; ++i) {
-            raw_sum += std::exp(static_cast<double>(logits[i] - max_l));
+            raw_sum += std::exp(static_cast<double>(logit_at(i) - max_l));
         }
         *out_p_max_raw = (raw_sum > 0.0) ? static_cast<float>(1.0 / raw_sum) : 0.0f;
     }
@@ -816,7 +855,7 @@ void build_filtered_distribution(const float* logits,
     if (!need_sort && params.min_p <= 0.0f) {
         double sum = 0.0;
         for (uint32_t i = 0; i < n_logits; ++i) {
-            const double w = std::exp(static_cast<double>(logits[i] - max_l) * inv_t);
+            const double w = std::exp(static_cast<double>(logit_at(i) - max_l) * inv_t);
             const uint32_t tok = (row_map != nullptr) ? row_map[i] : i;
             (*out_full_probs)[tok] = static_cast<float>(w);
             sum += w;
@@ -839,7 +878,7 @@ void build_filtered_distribution(const float* logits,
     std::vector<Cand> cands(n_logits);
     double sum = 0.0;
     for (uint32_t i = 0; i < n_logits; ++i) {
-        const double w = std::exp(static_cast<double>(logits[i] - max_l) * inv_t);
+        const double w = std::exp(static_cast<double>(logit_at(i) - max_l) * inv_t);
         cands[i] = Cand{(row_map != nullptr) ? row_map[i] : i, static_cast<float>(w)};
         sum += w;
     }
@@ -1032,7 +1071,10 @@ void MtpDrafter::release() noexcept {
     h_pinned_summary_ = nullptr;
     h_pinned_draft_res_ = nullptr;
     h_pinned_verify_res_ = nullptr;
+    h_pinned_descs_ = nullptr;
     draft_step_on_gpu_.fill(false);
+    h_token_counts_.clear();
+    penalty_counts_ready_ = false;
     h_pinned_tok_embd_ = nullptr;
     h_pinned_cpu_x_ = nullptr;
     h_pinned_cpu_out_ = nullptr;
@@ -1387,6 +1429,9 @@ bool MtpDrafter::init(const PackLoader& pack,
     const std::size_t pinned_bytes =
         align_up(sizeof(MoeRoutePartition), 128) +
         align_up(kMaxVerifyTokens * sizeof(DraftHeadSummary), 128) +
+        align_up(sizeof(GpuSampleDraftResult), 128) +
+        align_up(sizeof(GpuVerifyRejectResult), 128) +
+        align_up(kMaxVerifyTokens * sizeof(GpuFilteredDistDesc), 128) +
         align_up(static_cast<std::size_t>(max_b) * kHiddenDim * sizeof(float), 128) +
         2ULL * align_up(static_cast<std::size_t>(kMaxVerifyTokens) * kHiddenDim * sizeof(float), 128) +
         align_up(draft_logits_cap * sizeof(float), 128) + 4096U;
@@ -1420,6 +1465,12 @@ bool MtpDrafter::init(const PackLoader& pack,
     }
     h_pinned_verify_res_ = static_cast<GpuVerifyRejectResult*>(h_only);
 
+    if (!pinned_arena_.suballoc(kMaxVerifyTokens * sizeof(GpuFilteredDistDesc), &h_only, nullptr, 128)) {
+        release();
+        return set_err(err_out, "Failed to suballoc pinned GpuFilteredDistDesc");
+    }
+    h_pinned_descs_ = static_cast<GpuFilteredDistDesc*>(h_only);
+
     (void)pinned_arena_.suballoc(static_cast<std::size_t>(max_b) * kHiddenDim * sizeof(float), &h_only, nullptr, 128);
     h_pinned_tok_embd_ = static_cast<float*>(h_only);
     (void)pinned_arena_.suballoc(static_cast<std::size_t>(kMaxVerifyTokens) * kHiddenDim * sizeof(float), &h_only, nullptr, 128);
@@ -1444,6 +1495,8 @@ bool MtpDrafter::init(const PackLoader& pack,
     }
     suffix_ht_.assign(kSuffixHashBuckets, SuffixHashBucket{});
     token_history_.reserve(std::min<uint32_t>(cfg_.max_seq_len, 32768U));
+    h_token_counts_.assign(kVocabSize, 0U);
+    penalty_counts_ready_ = false;
     initialized_ = true;
 
     // Populate default [0 .. num_gpu_expert_slots - 1] hot experts if configured
@@ -1544,6 +1597,7 @@ bool MtpDrafter::reset(hipStream_t stream) noexcept {
     }
     catchup_queue_.clear();
     has_unflushed_suffix_anchor_ = false;
+    penalty_counts_ready_ = false;
     token_history_.clear();
     std::fill(suffix_ht_.begin(), suffix_ht_.end(), SuffixHashBucket{});
     return true;
@@ -1560,6 +1614,7 @@ bool MtpDrafter::sync_after_state_restore(const int32_t* tokens,
     }
     catchup_queue_.clear();
     has_unflushed_suffix_anchor_ = false;
+    penalty_counts_ready_ = false;
     for (auto& q : draft_q_full_probs_) {
         q.clear();
     }
@@ -1672,6 +1727,221 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
     return true;
 }
 
+bool MtpDrafter::enqueue_catchup(int32_t token_id,
+                                 uint32_t pos,
+                                 const float* h_prev_8192) noexcept {
+    if (!initialized_ || h_prev_8192 == nullptr || pos >= kv_cache_.max_seq) {
+        return false;
+    }
+    CatchupEntry ce{};
+    ce.token_id = token_id;
+    ce.pos = pos;
+    std::memcpy(ce.h_prev.data(), h_prev_8192, kHcTotalWidth * sizeof(float));
+    catchup_queue_.push_back(ce);
+    return true;
+}
+
+bool MtpDrafter::drain_catchup_prefix(uint32_t drain_count, hipStream_t stream) noexcept {
+    if (!initialized_ || drain_count == 0U || drain_count > catchup_queue_.size() ||
+        drain_count > cfg_.max_batch_tokens || drain_count > 64U) {
+        return false;
+    }
+    const uint32_t start_pos = catchup_queue_[0].pos;
+    if (start_pos + drain_count > kv_cache_.max_seq) {
+        return false;
+    }
+    for (uint32_t r = 1U; r < drain_count; ++r) {
+        if (catchup_queue_[r].pos != start_pos + r) {
+            return false;
+        }
+    }
+
+    const bool has_host_kv =
+        (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr);
+    const bool crosses_wrap =
+        (has_host_kv && kv_cache_.vram_kv_cap > 0U &&
+         (start_pos + drain_count) > kv_cache_.vram_kv_cap);
+    if (crosses_wrap) {
+        if (ext_state_mgr_ != nullptr) {
+            ext_state_mgr_->flush_host_kv_backfill();
+        }
+        const uint32_t synced_mtp =
+            (ext_state_mgr_ != nullptr) ? ext_state_mgr_->host_kv_mtp_synced_len() : 0U;
+        if (start_pos > synced_mtp) {
+            const uint32_t win = kv_cache_.vram_kv_cap;
+            const uint32_t min_live = (start_pos > win) ? (start_pos - win) : 0U;
+            const uint32_t m_from = std::max(synced_mtp, min_live);
+            if (m_from < start_pos) {
+                if (mirror_qsa_kv_range_to_host(kv_cache_, m_from, start_pos - m_from, stream) != hipSuccess) {
+                    return false;
+                }
+            }
+            if (ext_state_mgr_ != nullptr) {
+                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), start_pos);
+            }
+        }
+    }
+
+    int32_t d_toks[64]{};
+    for (uint32_t r = 0U; r < drain_count; ++r) {
+        d_toks[r] = catchup_queue_[r].token_id;
+        if (hipMemcpyAsync(d_h_prev_buf_ + static_cast<std::size_t>(r) * kHcTotalWidth,
+                           catchup_queue_[r].h_prev.data(),
+                           kHcTotalWidth * sizeof(float),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return false;
+        }
+    }
+    if (stage_tok_embd_h2d(d_toks, drain_count, stream) != hipSuccess) {
+        return false;
+    }
+    k_mtp_enorm_hnorm_concat<<<dim3(kHcStreams, drain_count), dim3(256), 0, stream>>>(
+        d_tok_embd_buf_, kHiddenDim, d_h_prev_buf_, false,
+        nextn_w_.w_enorm_f32, nextn_w_.w_hnorm_f32, kRmsNormEps,
+        d_eh_concat_buf_, nullptr, nullptr);
+    if (hipGetLastError() != hipSuccess ||
+        gemv_bf16_decode_gpu(nextn_w_.w_eh_proj_bf16, kHiddenDim, 2U * kHiddenDim,
+                             d_eh_concat_buf_, drain_count * kHcStreams, d_res_hc_batch_,
+                             nullptr, 0, stream) != hipSuccess ||
+        hc_mix_fused_gpu(d_res_hc_batch_, drain_count, qsa_w_.hc_attn, qsa_ws_.hc_ws,
+                         qsa_ws_.d_cur_mixed, qsa_ws_.d_hc_inject,
+                         kRmsNormEps, HcPrecisionMode::kAutoLlamaCpp, stream) != hipSuccess ||
+        qsa_populate_kv_from_mixed_gpu(qsa_ws_.d_cur_mixed, start_pos, drain_count,
+                                       qsa_w_.attn, kv_cache_, qsa_ws_,
+                                       nullptr, kRmsNormEps, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return false;
+    }
+
+    mtp_true_kv_len_ = start_pos + drain_count;
+    mtp_spec_kv_len_ = mtp_true_kv_len_;
+    if (ext_state_mgr_ != nullptr) {
+        ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        if (has_host_kv &&
+            (crosses_wrap || ext_state_mgr_->host_kv_mtp_synced_len() == start_pos)) {
+            ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+        }
+    }
+    catchup_queue_.erase(catchup_queue_.begin(), catchup_queue_.begin() + drain_count);
+    return true;
+}
+
+bool MtpDrafter::flush_catchup_kv(hipStream_t stream) noexcept {
+    if (!initialized_) {
+        return false;
+    }
+    if (mtp_spec_kv_len_ > mtp_true_kv_len_) {
+        if (!rollback_kv_to(mtp_true_kv_len_, stream)) {
+            return false;
+        }
+    }
+    while (!catchup_queue_.empty()) {
+        const uint32_t start_pos = catchup_queue_[0].pos;
+        if (start_pos != mtp_true_kv_len_) {
+            return false;
+        }
+        uint32_t drain = 1U;
+        const uint32_t cap = std::min<uint32_t>(
+            std::min<uint32_t>(cfg_.max_batch_tokens, 64U),
+            static_cast<uint32_t>(catchup_queue_.size()));
+        while (drain < cap && catchup_queue_[drain].pos == start_pos + drain) {
+            ++drain;
+        }
+        if (!drain_catchup_prefix(drain, stream)) {
+            return false;
+        }
+    }
+    has_unflushed_suffix_anchor_ = false;
+    return true;
+}
+
+bool MtpDrafter::init_penalty_counts(const int32_t* tokens,
+                                     uint32_t count,
+                                     hipStream_t stream) noexcept {
+    if (!initialized_ || gpu_sampler_ws_.d_token_counts == nullptr) {
+        return false;
+    }
+    if (h_token_counts_.size() != kVocabSize) {
+        h_token_counts_.assign(kVocabSize, 0U);
+    } else {
+        std::memset(h_token_counts_.data(), 0, kVocabSize * sizeof(uint16_t));
+    }
+    if (tokens != nullptr) {
+        for (uint32_t i = 0U; i < count; ++i) {
+            const int32_t t = tokens[i];
+            if (t >= 0 && static_cast<uint32_t>(t) < kVocabSize) {
+                uint16_t& c = h_token_counts_[static_cast<uint32_t>(t)];
+                if (c < 65535U) {
+                    ++c;
+                }
+            }
+        }
+    }
+    if (hipMemcpyAsync(gpu_sampler_ws_.d_token_counts,
+                       h_token_counts_.data(),
+                       kVocabSize * sizeof(uint16_t),
+                       hipMemcpyHostToDevice,
+                       stream) != hipSuccess) {
+        return false;
+    }
+    penalty_counts_ready_ = true;
+    return true;
+}
+
+bool MtpDrafter::add_penalty_tokens(const int32_t* tokens,
+                                    uint32_t count,
+                                    hipStream_t stream) noexcept {
+    if (!initialized_ || gpu_sampler_ws_.d_token_counts == nullptr) {
+        return false;
+    }
+    if (!penalty_counts_ready_ || tokens == nullptr || count == 0U) {
+        return true;
+    }
+    uint32_t off = 0U;
+    while (off < count) {
+        GpuTokenUpdateBatch batch{};
+        const uint32_t chunk = std::min<uint32_t>(kMaxVerifyTokens, count - off);
+        batch.count = chunk;
+        for (uint32_t i = 0U; i < chunk; ++i) {
+            const int32_t t = tokens[off + i];
+            batch.tokens[i] = t;
+            if (t >= 0 && static_cast<uint32_t>(t) < kVocabSize) {
+                uint16_t& c = h_token_counts_[static_cast<uint32_t>(t)];
+                if (c < 65535U) {
+                    ++c;
+                }
+            }
+        }
+        if (gpu_token_counts_add(gpu_sampler_ws_.d_token_counts, batch, stream) != hipSuccess) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+GpuPenaltyParams MtpDrafter::make_gpu_penalty_params(const MtpSamplingParams& sampling,
+                                                     const int32_t* extra_tokens,
+                                                     uint32_t num_extra,
+                                                     bool per_row_progressive) const noexcept {
+    GpuPenaltyParams pen{};
+    if (!penalty_counts_ready_ || !sampling.has_penalties() ||
+        gpu_sampler_ws_.d_token_counts == nullptr) {
+        return pen;
+    }
+    pen.d_token_counts = gpu_sampler_ws_.d_token_counts;
+    pen.repeat_penalty = sampling.repeat_penalty;
+    pen.presence_penalty = sampling.presence_penalty;
+    pen.frequency_penalty = sampling.frequency_penalty;
+    pen.per_row_progressive = per_row_progressive ? 1U : 0U;
+    const uint32_t n = std::min<uint32_t>(num_extra, kMaxDraftSteps);
+    pen.num_extra = n;
+    for (uint32_t i = 0U; i < n; ++i) {
+        pen.extra_tokens[i] = (extra_tokens != nullptr) ? extra_tokens[i] : -1;
+    }
+    return pen;
+}
+
 hipError_t MtpDrafter::stage_tok_embd_h2d(const int32_t* h_tokens,
                                           uint32_t count,
                                           hipStream_t stream) noexcept {
@@ -1729,18 +1999,28 @@ bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
     if (base_pos + n_tokens > kv_cache_.max_seq) {
         return false;
     }
-    if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
-        kv_cache_.vram_kv_cap > 0U && (base_pos + n_tokens) > kv_cache_.vram_kv_cap) {
+    const bool has_host_kv =
+        (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr);
+    const bool pka_crosses_wrap =
+        (has_host_kv && kv_cache_.vram_kv_cap > 0U &&
+         (base_pos + n_tokens) > kv_cache_.vram_kv_cap);
+    if (pka_crosses_wrap) {
         if (ext_state_mgr_ != nullptr) {
             ext_state_mgr_->flush_host_kv_backfill();
         }
-        if (base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap) {
-            const uint32_t synced_mtp =
-                (ext_state_mgr_ != nullptr) ? ext_state_mgr_->host_kv_mtp_synced_len() : 0U;
-            if (synced_mtp < base_pos) {
-                if (mirror_qsa_kv_range_to_host(kv_cache_, synced_mtp, base_pos - synced_mtp, stream) != hipSuccess) {
+        const uint32_t synced_mtp =
+            (ext_state_mgr_ != nullptr) ? ext_state_mgr_->host_kv_mtp_synced_len() : 0U;
+        if (base_pos > synced_mtp) {
+            const uint32_t win = kv_cache_.vram_kv_cap;
+            const uint32_t min_live = (base_pos > win) ? (base_pos - win) : 0U;
+            const uint32_t m_from = std::max(synced_mtp, min_live);
+            if (m_from < base_pos) {
+                if (mirror_qsa_kv_range_to_host(kv_cache_, m_from, base_pos - m_from, stream) != hipSuccess) {
                     return false;
                 }
+            }
+            if (ext_state_mgr_ != nullptr) {
+                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), base_pos);
             }
         }
     }
@@ -1832,6 +2112,10 @@ bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
     mtp_spec_kv_len_ = mtp_true_kv_len_;
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        if (has_host_kv &&
+            (pka_crosses_wrap || ext_state_mgr_->host_kv_mtp_synced_len() == base_pos)) {
+            ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+        }
     }
     record_accepted_tokens(chunk_tokens, n_tokens);
     return true;
@@ -2668,43 +2952,10 @@ bool MtpDrafter::draft(int32_t anchor_token,
     while (catchup_queue_.size() + 1U > cfg_.max_batch_tokens) {
         const uint32_t drain = std::min<uint32_t>(
             cfg_.max_batch_tokens, static_cast<uint32_t>(catchup_queue_.size()) - 1U);
-        std::vector<int32_t> d_toks(drain);
-        for (uint32_t r = 0; r < drain; ++r) {
-            d_toks[r] = catchup_queue_[r].token_id;
-            if (hipMemcpyAsync(d_h_prev_buf_ + static_cast<std::size_t>(r) * kHcTotalWidth,
-                               catchup_queue_[r].h_prev.data(),
-                               kHcTotalWidth * sizeof(float),
-                               hipMemcpyHostToDevice, stream) != hipSuccess) {
-                return false;
-            }
-        }
-        if (stage_tok_embd_h2d(d_toks.data(), drain, stream) != hipSuccess) {
+        if (!drain_catchup_prefix(drain, stream)) {
             return false;
-        }
-        k_mtp_enorm_hnorm_concat<<<dim3(kHcStreams, drain), dim3(256), 0, stream>>>(
-            d_tok_embd_buf_, kHiddenDim, d_h_prev_buf_, false,
-            nextn_w_.w_enorm_f32, nextn_w_.w_hnorm_f32, kRmsNormEps,
-            d_eh_concat_buf_, nullptr, nullptr);
-        if (hipGetLastError() != hipSuccess ||
-            gemv_bf16_decode_gpu(nextn_w_.w_eh_proj_bf16, kHiddenDim, 2U * kHiddenDim,
-                                 d_eh_concat_buf_, drain * kHcStreams, d_res_hc_batch_,
-                                 nullptr, 0, stream) != hipSuccess ||
-            hc_mix_fused_gpu(d_res_hc_batch_, drain, qsa_w_.hc_attn, qsa_ws_.hc_ws,
-                             qsa_ws_.d_cur_mixed, qsa_ws_.d_hc_inject,
-                             kRmsNormEps, HcPrecisionMode::kAutoLlamaCpp, stream) != hipSuccess ||
-            qsa_populate_kv_from_mixed_gpu(qsa_ws_.d_cur_mixed, catchup_queue_[0].pos, drain,
-                                           qsa_w_.attn, kv_cache_, qsa_ws_,
-                                           nullptr, kRmsNormEps, stream) != hipSuccess ||
-            hipStreamSynchronize(stream) != hipSuccess) {
-            return false;
-        }
-        mtp_true_kv_len_ = catchup_queue_[drain - 1U].pos + 1U;
-        mtp_spec_kv_len_ = mtp_true_kv_len_;
-        if (ext_state_mgr_ != nullptr) {
-            ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
         }
         out_proposal->catchup_flushed += drain;
-        catchup_queue_.erase(catchup_queue_.begin(), catchup_queue_.begin() + drain);
     }
 
     const uint32_t n_catchup = static_cast<uint32_t>(catchup_queue_.size());
@@ -2780,6 +3031,7 @@ bool MtpDrafter::draft(int32_t anchor_token,
     // 3. Self-Chained Loop i = 0 .. s_max - 1 (with step >= 3 high-confidence adaptive gate)
     draft_vocab_len_ = vocab_len;
     const bool is_stochastic = (sampling.temperature > 0.0f);
+    const bool use_penalties = (penalty_counts_ready_ && sampling.has_penalties());
     const float eff_ext_prev_min_p = is_stochastic
                                          ? scale_min_p_for_temp(cfg_.draft_ext_prev_min_p, sampling.temperature)
                                          : cfg_.draft_ext_prev_min_p;
@@ -2803,7 +3055,7 @@ bool MtpDrafter::draft(int32_t anchor_token,
         float* d_step_logits = is_stochastic
                                    ? (d_logits_buf_ + static_cast<std::size_t>(step) * vocab_len)
                                    : d_logits_buf_;
-        DraftHeadSummary* opt_sum_ptr = is_stochastic ? nullptr : &sum;
+        DraftHeadSummary* opt_sum_ptr = (is_stochastic || use_penalties) ? nullptr : &sum;
 
         if (step == 0U) {
             const bool mirror_b0 = draft_crosses_wrap;
@@ -2844,13 +3096,27 @@ bool MtpDrafter::draft(int32_t anchor_token,
         float chosen_q = 1.0f;
         float step_p_max = sum.p_max;
 
-        if (is_stochastic) {
+        if (!is_stochastic && use_penalties) {
+            const GpuPenaltyParams pen = make_gpu_penalty_params(
+                sampling, out_proposal->tokens.data(), step, /*per_row_progressive=*/false);
+            if (gpu_greedy_argmax_penalized(d_step_logits, 1U, vocab_len, d_rmap, pen,
+                                            gpu_sampler_ws_, stream) != hipSuccess ||
+                hipMemcpyAsync(h_pinned_descs_, gpu_sampler_ws_.d_descs,
+                               sizeof(GpuFilteredDistDesc), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return false;
+            }
+            chosen_tok = static_cast<int32_t>(h_pinned_descs_[0].argmax_tok);
+            step_p_max = h_pinned_descs_[0].p_max_t;
+        } else if (is_stochastic) {
             const double u_draw = next_uniform01(&internal_rng_state_);
             GpuSamplingConfig gcfg{};
             gcfg.temperature = sampling.temperature;
             gcfg.top_k = sampling.top_k;
             gcfg.top_p = sampling.top_p;
             gcfg.min_p = sampling.min_p;
+            gcfg.penalty = make_gpu_penalty_params(
+                sampling, out_proposal->tokens.data(), step, /*per_row_progressive=*/false);
 
             if (gpu_sample_draft_step(d_step_logits, vocab_len, d_rmap, step, gcfg, u_draw,
                                       gpu_sampler_ws_, stream) != hipSuccess ||
@@ -2877,9 +3143,11 @@ bool MtpDrafter::draft(int32_t anchor_token,
                     return false;
                 }
                 float cpu_p_max_t = 0.0f;
+                const uint16_t* h_cnts = use_penalties ? h_token_counts_.data() : nullptr;
                 build_filtered_distribution(h_pinned_draft_logits_, vocab_len, h_rmap,
                                             sampling, &draft_q_full_probs_[step],
-                                            nullptr, &cpu_p_max_t);
+                                            nullptr, &cpu_p_max_t,
+                                            h_cnts, out_proposal->tokens.data(), step);
                 chosen_tok = sample_categorical_u(draft_q_full_probs_[step].data(), kVocabSize, u_draw);
                 chosen_q = draft_q_full_probs_[step][static_cast<uint32_t>(chosen_tok)];
                 step_p_max = cpu_p_max_t;
@@ -3102,32 +3370,52 @@ bool MtpDrafter::verify_and_accept(int32_t anchor_token,
     uint32_t accepted = 0U;
     int32_t bonus_tok = 0;
 
+    const bool use_penalties = (penalty_counts_ready_ && sampling.has_penalties());
+
     if (sampling.temperature <= 0.0f) {
         int32_t target_top1[kMaxVerifyTokens]{};
         if (logits_on_device) {
-            k_mtp_logits_stats_part<<<dim3(kLogitsStatsPartBlocks, k_verify), dim3(256), 0, stream>>>(
-                h_or_d_target_logits, kVocabSize, d_part_max_, d_part_sum_, d_part_idx_);
-            if (hipGetLastError() != hipSuccess) return false;
-            k_mtp_logits_stats_final<<<dim3(k_verify), dim3(64), 0, stream>>>(
-                d_part_max_, d_part_sum_, d_part_idx_, nullptr, d_vram_summary_);
-            if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(h_pinned_summary_, d_vram_summary_,
-                               static_cast<std::size_t>(k_verify) * sizeof(DraftHeadSummary),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                return false;
-            }
-            for (uint32_t k = 0; k < k_verify; ++k) {
-                target_top1[k] = h_pinned_summary_[k].token_id;
+            if (use_penalties) {
+                const GpuPenaltyParams pen = make_gpu_penalty_params(
+                    sampling, proposal.tokens.data(), s_act, /*per_row_progressive=*/true);
+                if (gpu_greedy_argmax_penalized(h_or_d_target_logits, k_verify, kVocabSize,
+                                                nullptr, pen, gpu_sampler_ws_, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_pinned_descs_, gpu_sampler_ws_.d_descs,
+                                   static_cast<std::size_t>(k_verify) * sizeof(GpuFilteredDistDesc),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return false;
+                }
+                for (uint32_t k = 0U; k < k_verify; ++k) {
+                    target_top1[k] = static_cast<int32_t>(h_pinned_descs_[k].argmax_tok);
+                }
+            } else {
+                k_mtp_logits_stats_part<<<dim3(kLogitsStatsPartBlocks, k_verify), dim3(256), 0, stream>>>(
+                    h_or_d_target_logits, kVocabSize, d_part_max_, d_part_sum_, d_part_idx_);
+                if (hipGetLastError() != hipSuccess) return false;
+                k_mtp_logits_stats_final<<<dim3(k_verify), dim3(64), 0, stream>>>(
+                    d_part_max_, d_part_sum_, d_part_idx_, nullptr, d_vram_summary_);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_pinned_summary_, d_vram_summary_,
+                                   static_cast<std::size_t>(k_verify) * sizeof(DraftHeadSummary),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return false;
+                }
+                for (uint32_t k = 0; k < k_verify; ++k) {
+                    target_top1[k] = h_pinned_summary_[k].token_id;
+                }
             }
         } else {
+            const uint16_t* h_cnts = use_penalties ? h_token_counts_.data() : nullptr;
             for (uint32_t k = 0; k < k_verify; ++k) {
                 const float* row = h_or_d_target_logits + static_cast<std::size_t>(k) * kVocabSize;
-                float best_v = row[0];
+                float best_v = apply_host_penalties(row[0], 0U, sampling, h_cnts, proposal.tokens.data(), k);
                 int32_t best_i = 0;
                 for (uint32_t v = 1U; v < kVocabSize; ++v) {
-                    if (row[v] > best_v) {
-                        best_v = row[v];
+                    const float lv = apply_host_penalties(row[v], v, sampling, h_cnts, proposal.tokens.data(), k);
+                    if (lv > best_v) {
+                        best_v = lv;
                         best_i = static_cast<int32_t>(v);
                     }
                 }
@@ -3165,6 +3453,8 @@ bool MtpDrafter::verify_and_accept(int32_t anchor_token,
             gcfg.top_k = sampling.top_k;
             gcfg.top_p = sampling.top_p;
             gcfg.min_p = sampling.min_p;
+            gcfg.penalty = make_gpu_penalty_params(
+                sampling, proposal.tokens.data(), s_act, /*per_row_progressive=*/true);
 
             GpuVerifyRejectArgs vargs{};
             vargs.s_act = s_act;
@@ -3229,8 +3519,10 @@ bool MtpDrafter::verify_and_accept(int32_t anchor_token,
                             hipStreamSynchronize(stream) != hipSuccess) {
                             return false;
                         }
+                        const uint16_t* h_cnts = use_penalties ? h_token_counts_.data() : nullptr;
                         build_filtered_distribution(h_pinned_draft_logits_, draft_vocab_len_, h_rmap,
-                                                    sampling, &draft_q_full_probs_[i]);
+                                                    sampling, &draft_q_full_probs_[i],
+                                                    nullptr, nullptr, h_cnts, proposal.tokens.data(), i);
                     }
                 }
             }
@@ -3251,9 +3543,11 @@ bool MtpDrafter::verify_and_accept(int32_t anchor_token,
             std::vector<float> p_dist(kVocabSize);
             std::vector<float> resid_dist(kVocabSize);
 
+            const uint16_t* h_cnts = use_penalties ? h_token_counts_.data() : nullptr;
             for (uint32_t i = 0; i < s_act; ++i) {
                 build_filtered_distribution(tgt_logits_ptr + static_cast<std::size_t>(i) * kVocabSize,
-                                            kVocabSize, nullptr, sampling, &p_dist);
+                                            kVocabSize, nullptr, sampling, &p_dist,
+                                            nullptr, nullptr, h_cnts, proposal.tokens.data(), i);
                 const uint32_t x = static_cast<uint32_t>(proposal.tokens[i]);
                 const double p_x = static_cast<double>(p_dist[x]);
 
@@ -3312,7 +3606,8 @@ bool MtpDrafter::verify_and_accept(int32_t anchor_token,
             if (accepted == s_act) {
                 build_filtered_distribution(
                     tgt_logits_ptr + static_cast<std::size_t>(s_act) * kVocabSize,
-                    kVocabSize, nullptr, sampling, &p_dist);
+                    kVocabSize, nullptr, sampling, &p_dist,
+                    nullptr, nullptr, h_cnts, proposal.tokens.data(), s_act);
                 bonus_tok = sample_categorical(p_dist.data(), kVocabSize, rng);
             }
         }

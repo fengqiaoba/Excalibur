@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "xcal/http_server.hpp"
+#include "xcal/mtp_drafter.hpp"
 #include "xcal/pack_format.hpp"
 #include "xcal/prefix_cache.hpp"
 #include "xcal/state_manager.hpp"
@@ -2443,7 +2444,249 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
                     q_ms);
     }
 
-    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A + 4M regressions passed!\n");
+    // [4N / M10.3] preserve_think default=false + top-level override, thinking smart default sampling
+    // vs explicit temperature=0, and 3-turn Fast Path 1 MTP continuity via flush_catchup_kv()!
+    {
+        PackLoader m103_pack;
+        Tokenizer m103_tok;
+        TEST_ASSERT(m103_pack.open("/data/Excalibur/packs/qwen4-35b-a3b-q8", false, nullptr) &&
+                        m103_tok.init(m103_pack, nullptr),
+                    "4N: failed to open Qwen4 tokenizer");
+
+        class CaptureReqBackend final : public InferenceBackend {
+        public:
+            ChatGenerationRequest last_req{};
+            bool generate(const ChatGenerationRequest& req,
+                          const StreamEmitSink& sink,
+                          GenerationTimings* timings_out,
+                          std::string* err_out) override {
+                (void)err_out;
+                last_req = req;
+                if (sink.on_text_piece) {
+                    (void)sink.on_text_piece("</think>ok");
+                }
+                timings_out->prompt_n = static_cast<uint32_t>(req.prompt_tokens.size());
+                timings_out->prompt_tokens_total = timings_out->prompt_n;
+                timings_out->predicted_n = 1U;
+                return true;
+            }
+        } cap_be;
+
+        HttpServerConfig hcfg{};
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.n_ctx = 8192;
+        hcfg.log_requests_stderr = false;
+        HttpServer srv;
+        std::string herr;
+        TEST_ASSERT(srv.start(hcfg, &cap_be, &m103_tok, /*initial_ready=*/true, &herr),
+                    "4N: HttpServer::start failed");
+        const uint16_t port = srv.bound_port();
+
+        // 4N-1: Multi-turn with old cross-turn <think> AND intra-turn tool-call <think>
+        const std::string msgs_json =
+            "[{\"role\":\"user\",\"content\":\"Turn 1 question\"},"
+            "{\"role\":\"assistant\",\"content\":\"Turn 1 answer\",\"reasoning_content\":\"OLD_CROSS_TURN_THINK_STRIP_ME\"},"
+            "{\"role\":\"user\",\"content\":\"Turn 2 question\"},"
+            "{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"INTRA_TURN_TOOL_THINK_KEEP_ME\","
+            "\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"file.txt\"}]";
+
+        auto post_chat = [&](const std::string& extra_fields) -> bool {
+            std::string body = "{\"model\":\"qwen4-35b-a3b-ud-q8_k_xl\",\"stream\":false,";
+            body.append(extra_fields);
+            if (!extra_fields.empty()) body.push_back(',');
+            body.append("\"messages\":");
+            body.append(msgs_json);
+            body.push_back('}');
+            HttpRawResp r{};
+            return loopback_http_call(port, "POST", "/v1/chat/completions", body, false, &r) &&
+                   r.status == 200;
+        };
+
+        // (a) Default preserve_think == false: strips cross-turn thinking, keeps intra-turn tool thinking!
+        TEST_ASSERT(post_chat(""), "4N-1a: default chat request failed");
+        TEST_ASSERT(cap_be.last_req.template_opts.preserve_thinking == false,
+                    "4N-1a: default preserve_thinking must be false!");
+        const std::string decoded_def = m103_tok.decode(cap_be.last_req.prompt_tokens, false);
+        TEST_ASSERT(decoded_def.find("OLD_CROSS_TURN_THINK_STRIP_ME") == std::string::npos,
+                    "4N-1a: default preserve_thinking=false failed to strip cross-turn historical <think>!");
+        TEST_ASSERT(decoded_def.find("INTRA_TURN_TOOL_THINK_KEEP_ME") != std::string::npos,
+                    "4N-1a: default preserve_thinking=false wrongly stripped intra-turn tool-call <think>!");
+
+        // (b) Top-level preserve_thinking: true keeps BOTH
+        TEST_ASSERT(post_chat("\"preserve_thinking\":true"), "4N-1b: top-level preserve_thinking=true failed");
+        TEST_ASSERT(cap_be.last_req.template_opts.preserve_thinking == true,
+                    "4N-1b: top-level preserve_thinking=true was not parsed!");
+        const std::string decoded_top = m103_tok.decode(cap_be.last_req.prompt_tokens, false);
+        TEST_ASSERT(decoded_top.find("OLD_CROSS_TURN_THINK_STRIP_ME") != std::string::npos &&
+                        decoded_top.find("INTRA_TURN_TOOL_THINK_KEEP_ME") != std::string::npos,
+                    "4N-1b: top-level preserve_thinking=true failed to keep historical <think>!");
+
+        // (c) chat_template_kwargs.preserve_thinking: true also works
+        TEST_ASSERT(post_chat("\"chat_template_kwargs\":{\"preserve_thinking\":true}"),
+                    "4N-1c: chat_template_kwargs.preserve_thinking=true failed");
+        TEST_ASSERT(cap_be.last_req.template_opts.preserve_thinking == true,
+                    "4N-1c: chat_template_kwargs.preserve_thinking=true not parsed!");
+
+        // 4N-2: Smart default sampling in thinking mode vs explicit temperature=0 vs reasoning_effort=off
+        // (a) Thinking mode, omit temperature/top_p/top_k/presence_penalty -> Qwen4 thinking defaults
+        TEST_ASSERT(post_chat(""), "4N-2a: thinking default request failed");
+        TEST_ASSERT(std::fabs(cap_be.last_req.temperature - 0.6) < 1e-6 &&
+                        std::fabs(cap_be.last_req.top_p - 0.95) < 1e-6 &&
+                        cap_be.last_req.top_k == 20 &&
+                        std::fabs(cap_be.last_req.presence_penalty - 0.5) < 1e-6,
+                    "4N-2a: thinking mode omitted temperature did not apply Qwen4 defaults (0.6/0.95/20/0.5)!");
+
+        // (b) Thinking mode, omit temperature, override top_k & presence_penalty -> only omitted fields filled
+        TEST_ASSERT(post_chat("\"top_k\":40,\"presence_penalty\":0.0"),
+                    "4N-2b: partial override request failed");
+        TEST_ASSERT(std::fabs(cap_be.last_req.temperature - 0.6) < 1e-6 &&
+                        std::fabs(cap_be.last_req.top_p - 0.95) < 1e-6 &&
+                        cap_be.last_req.top_k == 40 &&
+                        std::fabs(cap_be.last_req.presence_penalty - 0.0) < 1e-6,
+                    "4N-2b: explicit top_k/presence_penalty were overwritten by defaults!");
+
+        // (c) Explicit temperature: 0 -> strictly greedy deterministic (0.0 / 1.0 / 0 / 0.0)
+        TEST_ASSERT(post_chat("\"temperature\":0"), "4N-2c: explicit temperature=0 failed");
+        TEST_ASSERT(cap_be.last_req.temperature == 0.0 &&
+                        cap_be.last_req.top_p == 1.0 &&
+                        cap_be.last_req.top_k == 0 &&
+                        cap_be.last_req.presence_penalty == 0.0,
+                    "4N-2c: explicit temperature=0 must stay pure greedy with zero penalty!");
+
+        // (d) reasoning_effort: "off" omitting temperature -> stays 0.0 (backward compatible)
+        TEST_ASSERT(post_chat("\"reasoning_effort\":\"off\""), "4N-2d: reasoning_effort=off failed");
+        TEST_ASSERT(cap_be.last_req.temperature == 0.0 &&
+                        cap_be.last_req.presence_penalty == 0.0,
+                    "4N-2d: reasoning_effort=off omitting temperature must remain 0.0!");
+
+        srv.stop();
+
+        // 4N-3: 3-turn Fast Path 1 MTP continuity (`flush_catchup_kv` keeps `true_kv_len == active_len`)
+        {
+            StateManagerConfig msm_cfg{};
+            msm_cfg.tier = ContextTier::kCustom;
+            msm_cfg.kv_precision = kv_prec;
+            msm_cfg.max_seq_len = 2048;
+            msm_cfg.vram_kv_window = 2048;
+            msm_cfg.include_mtp_layer = true;
+            msm_cfg.allocate_gdn_s_checkpoint = false;
+            msm_cfg.allocate_gdn_replay_stash = false;
+
+            StateManager msm;
+            std::string merr;
+            TEST_ASSERT(msm.init(msm_cfg, &merr), merr.c_str());
+
+            HostEmbdPle hembd;
+            TEST_ASSERT(hembd.init(m103_pack, /*mlock_tok_embd=*/false, &merr), merr.c_str());
+
+            MtpDrafterConfig mcfg{};
+            mcfg.max_seq_len = 2048;
+            mcfg.vram_kv_window = 2048;
+            mcfg.kv_precision = kv_prec;
+            mcfg.num_gpu_expert_slots = 0U;
+            mcfg.stage_cpu_experts_thp = false;
+            mcfg.use_draft_vocab_65k = true;
+            mcfg.enable_suffix_copy = true;
+            mcfg.draft_min_p_threshold = 0.0f;
+
+            MtpDrafter mtp;
+            TEST_ASSERT(mtp.init(m103_pack, hembd, nullptr, mcfg, &msm, nullptr, nullptr, &merr),
+                        merr.c_str());
+
+            std::vector<float> h_zero(kHcTotalWidth, 0.01f);
+            std::vector<float> h_tgt_logits(static_cast<std::size_t>(kMaxVerifyTokens) * kVocabSize, -5.0f);
+            std::vector<float> h_tgt_nextn(static_cast<std::size_t>(kMaxVerifyTokens) * kHcTotalWidth, 0.02f);
+
+            std::vector<int32_t> active_toks;
+            uint32_t active_len = 0U;
+            uint64_t rng = 0x10301030ULL;
+
+            for (uint32_t turn = 0U; turn < 3U; ++turn) {
+                if (turn > 0U) {
+                    const bool mtp_kv_synced = (mtp.true_kv_len() == active_len) &&
+                                               (mtp.pending_catchup_count() == 0U) &&
+                                               (msm.mtp_kv_len() == active_len);
+                    TEST_ASSERT(mtp_kv_synced, "4N-3: Fast Path 1 lost mtp_kv_synced on multi-turn continuation!");
+                }
+                const uint32_t add_n = (turn == 0U) ? 16U : 8U;
+                std::vector<int32_t> chunk(add_n);
+                for (uint32_t i = 0; i < add_n; ++i) {
+                    chunk[i] = static_cast<int32_t>(100 + turn * 20 + i);
+                }
+                std::vector<float> chunk_h(static_cast<std::size_t>(add_n) * kHcTotalWidth, 0.01f);
+                TEST_ASSERT(mtp.prefill_kv_append(chunk.data(), chunk_h.data(),
+                                                  (active_len > 0U) ? h_zero.data() : nullptr,
+                                                  false, add_n, nullptr),
+                            "4N-3: prefill_kv_append failed");
+                active_toks.insert(active_toks.end(), chunk.begin(), chunk.end());
+                active_len += add_n;
+                TEST_ASSERT(mtp.true_kv_len() == active_len, "4N-3: true_kv_len mismatch after prefill_kv_append");
+
+                const int32_t anchor = static_cast<int32_t>(500 + turn);
+                MtpSamplingParams msp{};
+                if (turn == 2U) {
+                    msp.temperature = 0.6f;
+                    msp.top_k = 20U;
+                    msp.top_p = 0.95f;
+                    msp.presence_penalty = 0.5f;
+                    std::vector<int32_t> all_with_anchor = active_toks;
+                    all_with_anchor.push_back(anchor);
+                    TEST_ASSERT(mtp.init_penalty_counts(all_with_anchor.data(),
+                                                        static_cast<uint32_t>(all_with_anchor.size()),
+                                                        nullptr),
+                                "4N-3: init_penalty_counts failed");
+                }
+                MtpDraftProposal prop{};
+                TEST_ASSERT(mtp.draft(anchor, active_len, h_zero.data(), false, &prop, msp, 2U, nullptr),
+                            "4N-3: draft failed");
+                TEST_ASSERT(prop.num_drafts >= 1U, "4N-3: expected >= 1 draft token");
+                std::fill(h_tgt_logits.begin(), h_tgt_logits.end(), -10.0f);
+                h_tgt_logits[static_cast<std::size_t>(prop.tokens[0])] = 20.0f;
+                h_tgt_logits[kVocabSize + 777U] = 20.0f;
+                if (prop.num_drafts >= 2U) {
+                    h_tgt_logits[2ULL * kVocabSize + 778U] = 20.0f;
+                }
+                MtpVerifyResult vres{};
+                TEST_ASSERT(mtp.verify_and_accept(anchor, active_len, h_zero.data(), false, prop,
+                                                  h_tgt_logits.data(), false,
+                                                  h_tgt_nextn.data(), false,
+                                                  msp, &vres, &rng, nullptr),
+                            "4N-3: verify_and_accept failed");
+                active_toks.push_back(anchor);
+                for (uint32_t a = 0; a < vres.num_drafts_accepted; ++a) {
+                    active_toks.push_back(prop.tokens[a]);
+                }
+                active_len += 1U + vres.num_drafts_accepted;
+
+                if (turn == 1U) {
+                    const int32_t fin_tok = 612;
+                    TEST_ASSERT(mtp.enqueue_catchup(fin_tok, active_len, h_zero.data()),
+                                "4N-3: enqueue_catchup failed");
+                    mtp.record_accepted_tokens(&fin_tok, 1U);
+                    active_toks.push_back(fin_tok);
+                    ++active_len;
+                }
+                if (turn == 2U) {
+                    TEST_ASSERT(mtp.add_penalty_tokens(vres.emitted_tokens.data(), vres.num_emitted, nullptr),
+                                "4N-3: add_penalty_tokens failed");
+                }
+                TEST_ASSERT(mtp.pending_catchup_count() > 0U,
+                            "4N-3: expected non-empty catchup_queue_ before flush_catchup_kv");
+                TEST_ASSERT(mtp.flush_catchup_kv(nullptr), "4N-3: flush_catchup_kv failed");
+                TEST_ASSERT(mtp.pending_catchup_count() == 0U &&
+                                mtp.true_kv_len() == active_len &&
+                                msm.mtp_kv_len() == active_len,
+                            "4N-3: flush_catchup_kv did not align true_kv_len & StateManager::mtp_kv_len!");
+            }
+            mtp.release();
+            msm.release();
+        }
+        std::printf("  [PASS] [4N / M10.3] preserve_think=false, thinking default sampling vs T=0, & 3-turn Fast Path 1 MTP continuity verified!\n");
+    }
+
+    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A + 4M + 4N regressions passed!\n");
     return true;
 }
 

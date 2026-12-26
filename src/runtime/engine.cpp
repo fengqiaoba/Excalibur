@@ -6414,11 +6414,10 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
             : pfc.max_ctx;
         uint32_t eff_macro = eff_chunk;
         if (eff_span > pfc.max_chunk_tokens) {
-            if (eff_span <= 4096U) eff_macro = 4096U;
-            else if (eff_span <= 12288U) eff_macro = 12288U;
-            else if (eff_span <= 24576U) eff_macro = 24576U;
-            else eff_macro = pfc.max_macro_tokens;
-            eff_macro = std::min<uint32_t>(eff_macro, pfc.max_macro_tokens);
+            const uint32_t aligned_span = static_cast<uint32_t>(
+                align_up(static_cast<std::size_t>(eff_span), 1024ULL));
+            const uint32_t max_macro_cap = std::max<uint32_t>(eff_chunk, pfc.max_macro_tokens);
+            eff_macro = std::clamp<uint32_t>(aligned_span, eff_chunk, max_macro_cap);
         }
         const uint32_t epv = (eff_span <= 64U) ? 12U :
             ((eff_span <= pfc.max_chunk_tokens) ? 24U :

@@ -236,6 +236,7 @@ public:
     const PackFileRecord& file_record(PackFileKind kind) const noexcept;
     const uint8_t* file_base(PackFileKind kind) const noexcept;
     std::size_t file_mapped_size(PackFileKind kind) const noexcept;
+    int file_fd(PackFileKind kind) const noexcept;
 
     uint32_t num_tensors() const noexcept { return vocab_hdr_ ? vocab_hdr_->num_tensors : 0; }
     const PackTensorDesc* tensors_begin() const noexcept { return tensors_; }

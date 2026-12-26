@@ -16,6 +16,7 @@
 #include "xcal/cpu_pool.hpp"
 #include "xcal/doorbell.hpp"
 #include "xcal/expert_cache.hpp"
+#include "xcal/gpu_sampler.hpp"
 #include "xcal/hip_ops.hpp"
 #include "xcal/memory_arena.hpp"
 #include "xcal/pack_format.hpp"
@@ -1057,6 +1058,307 @@ int main(int argc, char** argv) {
         std::printf("  [PASS] k_gemv_bf16_sk_w32 odd out_rows (1,3,5,13) x cols (512,2048,4096) x ntok (1,3,5): max_abs_err=%.2e\n",
                     worst_err);
         REQUIRE_TRUE(worst_err < 1e-4f, "k_gemv_bf16_sk_w32 odd out_rows numerical error exceeded 1e-4!");
+    }
+
+    // [M10.2 Gate E] GPU Wave32 Stochastic Sampler & Lossless Rejection Sampling Parity (< 1e-5)
+    {
+        std::printf("\n=== [M10.2 Gate E] GPU Wave32 Stochastic Sampler & Rejection Parity ===\n");
+        auto cpu_build_dist = [](const std::vector<float>& logits,
+                                 const uint32_t* row_map,
+                                 const GpuSamplingConfig& cfg,
+                                 std::vector<float>* out_full,
+                                 float* out_p_max_t) {
+            out_full->assign(kVocabSize, 0.0f);
+            const uint32_t n = static_cast<uint32_t>(logits.size());
+            float max_l = -std::numeric_limits<float>::infinity();
+            for (uint32_t i = 0; i < n; ++i) {
+                if (logits[i] > max_l) max_l = logits[i];
+            }
+            const double inv_t = 1.0 / static_cast<double>(cfg.temperature);
+            struct C { uint32_t tok; float prob; };
+            std::vector<C> cands(n);
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const double w = std::exp(static_cast<double>(logits[i] - max_l) * inv_t);
+                cands[i] = C{(row_map != nullptr) ? row_map[i] : i, static_cast<float>(w)};
+                sum += w;
+            }
+            const float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+            if (out_p_max_t) *out_p_max_t = inv_s;
+            float p_top1 = 0.0f;
+            for (auto& c : cands) {
+                c.prob *= inv_s;
+                if (c.prob > p_top1) p_top1 = c.prob;
+            }
+            if (cfg.min_p > 0.0f) {
+                const float floor_p = cfg.min_p * p_top1;
+                cands.erase(std::remove_if(cands.begin(), cands.end(),
+                                           [floor_p](const C& c) { return c.prob < floor_p; }),
+                            cands.end());
+            }
+            const bool need_sort = (cfg.top_k > 0U && cfg.top_k < cands.size()) ||
+                                   (cfg.top_p > 0.0f && cfg.top_p < 1.0f);
+            if (need_sort && cands.size() > 1U) {
+                auto cmp = [](const C& a, const C& b) {
+                    return (a.prob > b.prob) || (a.prob == b.prob && a.tok < b.tok);
+                };
+                if (cfg.top_k > 0U && cfg.top_k < cands.size()) {
+                    std::partial_sort(cands.begin(), cands.begin() + cfg.top_k, cands.end(), cmp);
+                    cands.resize(cfg.top_k);
+                } else {
+                    std::sort(cands.begin(), cands.end(), cmp);
+                }
+                if (cfg.top_p > 0.0f && cfg.top_p < 1.0f) {
+                    double renorm = 0.0;
+                    for (const auto& c : cands) renorm += c.prob;
+                    const double tgt = static_cast<double>(cfg.top_p) * renorm;
+                    double cum = 0.0;
+                    std::size_t keep = 0;
+                    for (; keep < cands.size(); ++keep) {
+                        cum += cands[keep].prob;
+                        if (cum >= tgt) { ++keep; break; }
+                    }
+                    cands.resize(std::max<std::size_t>(1U, keep));
+                }
+            }
+            double kept = 0.0;
+            for (const auto& c : cands) kept += c.prob;
+            const float inv_k = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 0.0f;
+            for (const auto& c : cands) (*out_full)[c.tok] = c.prob * inv_k;
+        };
+
+        auto cpu_sample_u = [](const std::vector<float>& probs, double u) -> int32_t {
+            double cum = 0.0;
+            int32_t last_nz = 0;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(probs.size()); ++i) {
+                if (probs[i] > 0.0f) {
+                    last_nz = static_cast<int32_t>(i);
+                    cum += static_cast<double>(probs[i]);
+                    if (u < cum) return static_cast<int32_t>(i);
+                }
+            }
+            return last_nz;
+        };
+
+        const uint32_t* h_dv65k = pack.draft_vocab_65k();
+        REQUIRE_TRUE(h_dv65k != nullptr, "Pack missing draft_vocab_65k");
+
+        VramArena s_arena;
+        const std::size_t ws_b = GpuSamplerWorkspace::required_vram_bytes();
+        const std::size_t arena_b =
+            align_up(ws_b, 256) +
+            align_up(static_cast<std::size_t>(kMaxVerifyTokens) * kVocabSize * sizeof(float), 256) +
+            align_up(static_cast<std::size_t>(kMaxVerifyTokens) * kVocabSize * sizeof(float), 256) +
+            align_up(static_cast<std::size_t>(kVocabSize) * sizeof(float), 256) +
+            align_up(static_cast<std::size_t>(kDraftVocab65KSize) * sizeof(uint32_t), 256) +
+            (2ULL * 1024 * 1024);
+        REQUIRE_TRUE(s_arena.init(arena_b, VramAllocMode::kDeviceFast, 64ULL * 1024 * 1024),
+                     "Failed to init Gate E VRAM arena");
+
+        GpuSamplerWorkspace ws{};
+        REQUIRE_TRUE(ws.bind_vram(s_arena.suballoc(ws_b, 256U), ws_b), "Failed to bind GpuSamplerWorkspace");
+        float* d_tgt = static_cast<float*>(
+            s_arena.suballoc(static_cast<std::size_t>(kMaxVerifyTokens) * kVocabSize * sizeof(float), 256U));
+        float* d_dft = static_cast<float*>(
+            s_arena.suballoc(static_cast<std::size_t>(kMaxVerifyTokens) * kVocabSize * sizeof(float), 256U));
+        float* d_q_scratch = d_dft + static_cast<std::size_t>(kMaxDraftSteps) * kVocabSize;
+        float* d_probs_out = static_cast<float*>(
+            s_arena.suballoc(static_cast<std::size_t>(kVocabSize) * sizeof(float), 256U));
+        uint32_t* d_dv65k = static_cast<uint32_t*>(
+            s_arena.suballoc(static_cast<std::size_t>(kDraftVocab65KSize) * sizeof(uint32_t), 256U));
+        CHECK_HIP(hipMemcpy(d_dv65k, h_dv65k, kDraftVocab65KSize * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+        // Deterministic synthetic logits with realistic sharp peaks + tail + ties
+        auto make_logits = [](uint32_t n, uint64_t seed) {
+            std::vector<float> v(n);
+            uint64_t s = seed;
+            for (uint32_t i = 0; i < n; ++i) {
+                s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+                const float r = static_cast<float>((s >> 33U) & 0x7FFFFFFFU) * (1.0f / 2147483648.0f);
+                v[i] = -6.0f + 5.0f * r;
+            }
+            // Inject distinct top peaks + controlled tie pair
+            v[17 % n] = 8.40f;
+            v[101 % n] = 8.10f;
+            v[503 % n] = 7.75f;
+            v[1021 % n] = 7.75f;  // exact tie with 503
+            v[4099 % n] = 7.20f;
+            v[12345 % n] = 6.60f;
+            v[54321 % n] = 5.90f;
+            return v;
+        };
+
+        const std::vector<GpuSamplingConfig> configs = {
+            {0.3f, 0U, 1.0f, 0.0f},    // v2 pure temperature
+            {0.7f, 0U, 1.0f, 0.05f},   // min_p only
+            {0.6f, 40U, 1.0f, 0.0f},   // top_k only
+            {0.8f, 0U, 0.90f, 0.0f},   // top_p only
+            {0.8f, 50U, 0.92f, 0.05f}, // min_p + top_k + top_p
+            {0.3f, 16U, 0.50f, 0.02f}, // top_k + tight top_p (phase2 b_p < b_k!)
+            {1.2f, 128U, 0.95f, 0.01f} // high temp wider nucleus
+        };
+
+        float max_dist_err = 0.0f;
+        float max_pmax_err = 0.0f;
+        float max_q_err = 0.0f;
+        std::vector<float> h_gpu_probs(kVocabSize);
+        std::vector<float> h_cpu_probs(kVocabSize);
+
+        for (uint32_t ci = 0; ci < static_cast<uint32_t>(configs.size()); ++ci) {
+            const auto& cfg = configs[ci];
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool is_65k = (mode == 0);
+                const uint32_t vlen = is_65k ? kDraftVocab65KSize : kVocabSize;
+                const uint32_t* h_rmap = is_65k ? h_dv65k : nullptr;
+                const uint32_t* d_rmap = is_65k ? d_dv65k : nullptr;
+                auto h_log = make_logits(vlen, 0xA5A50000ULL + ci * 13ULL + mode);
+
+                float cpu_pmax = 0.0f;
+                cpu_build_dist(h_log, h_rmap, cfg, &h_cpu_probs, &cpu_pmax);
+
+                CHECK_HIP(hipMemcpy(d_dft, h_log.data(), vlen * sizeof(float), hipMemcpyHostToDevice));
+                const double u_draw = 0.37123456789;
+                CHECK_HIP(gpu_sample_draft_step(d_dft, vlen, d_rmap, 0U, cfg, u_draw, ws, nullptr));
+                CHECK_HIP(gpu_materialize_filtered_probs_debug(d_dft, vlen, d_rmap, ws.d_draft_descs, d_probs_out, nullptr));
+                CHECK_HIP(hipDeviceSynchronize());
+
+                GpuSampleDraftResult dres{};
+                CHECK_HIP(hipMemcpy(&dres, ws.d_draft_out, sizeof(dres), hipMemcpyDeviceToHost));
+                CHECK_HIP(hipMemcpy(h_gpu_probs.data(), d_probs_out, kVocabSize * sizeof(float), hipMemcpyDeviceToHost));
+
+                REQUIRE_TRUE(dres.needs_cpu_fallback == 0U, "Unexpected CPU fallback in Gate E");
+                max_pmax_err = std::max(max_pmax_err, std::fabs(dres.p_max_t - cpu_pmax));
+                for (uint32_t v = 0; v < kVocabSize; ++v) {
+                    max_dist_err = std::max(max_dist_err, std::fabs(h_gpu_probs[v] - h_cpu_probs[v]));
+                }
+                const int32_t cpu_tok = cpu_sample_u(h_cpu_probs, u_draw);
+                const float cpu_q = h_cpu_probs[static_cast<uint32_t>(cpu_tok)];
+                REQUIRE_TRUE(dres.token_id == cpu_tok, "GPU draft sampled token mismatch vs CPU");
+                max_q_err = std::max(max_q_err, std::fabs(dres.sampled_q - cpu_q));
+            }
+        }
+        std::printf("  [PASS] Filtered dist (65K & 248K x 7 configs): max_p_err=%.2e max_pmax_err=%.2e max_q_err=%.2e (< 1e-5)\n",
+                    max_dist_err, max_pmax_err, max_q_err);
+        REQUIRE_TRUE(max_dist_err < 1.0e-5f, "GPU filtered distribution error >= 1e-5");
+        REQUIRE_TRUE(max_pmax_err < 1.0e-5f, "GPU p_max(T) error >= 1e-5");
+        REQUIRE_TRUE(max_q_err < 1.0e-5f, "GPU sampled_q error >= 1e-5");
+
+        // Test Leviathan residual norm(max(0, p - q)) & suffix_copy (q=1) conditional residual (< 1e-5)
+        float max_resid_err = 0.0f;
+        float max_suffix_resid_err = 0.0f;
+        {
+            const GpuSamplingConfig rcfg{0.6f, 40U, 0.92f, 0.02f};
+            auto h_dft0 = make_logits(kDraftVocab65KSize, 0x1111ULL);
+            auto h_dft1 = make_logits(kDraftVocab65KSize, 0x2222ULL);
+            auto h_tgt0 = make_logits(kVocabSize, 0x3333ULL);
+            auto h_tgt1 = make_logits(kVocabSize, 0x4444ULL);
+            auto h_tgt2 = make_logits(kVocabSize, 0x5555ULL);
+            // Put a strong target peak outside 65K so q=0 there!
+            h_tgt1[248001U] = 9.0f;
+
+            std::vector<float> q0, q1, p0, p1, p2;
+            cpu_build_dist(h_dft0, h_dv65k, rcfg, &q0, nullptr);
+            cpu_build_dist(h_dft1, h_dv65k, rcfg, &q1, nullptr);
+            cpu_build_dist(h_tgt0, nullptr, rcfg, &p0, nullptr);
+            cpu_build_dist(h_tgt1, nullptr, rcfg, &p1, nullptr);
+            cpu_build_dist(h_tgt2, nullptr, rcfg, &p2, nullptr);
+
+            CHECK_HIP(hipMemcpy(d_dft, h_dft0.data(), kDraftVocab65KSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_dft + kDraftVocab65KSize, h_dft1.data(), kDraftVocab65KSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tgt, h_tgt0.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tgt + kVocabSize, h_tgt1.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tgt + 2ULL * kVocabSize, h_tgt2.data(), kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+
+            CHECK_HIP(gpu_sample_draft_step(d_dft, kDraftVocab65KSize, d_dv65k, 0U, rcfg, 0.25, ws, nullptr));
+            CHECK_HIP(gpu_sample_draft_step(d_dft + kDraftVocab65KSize, kDraftVocab65KSize, d_dv65k, 1U, rcfg, 0.65, ws, nullptr));
+            CHECK_HIP(gpu_build_filtered_dist(d_tgt, 3U, kVocabSize, nullptr, rcfg, ws, nullptr));
+            CHECK_HIP(gpu_materialize_residual_probs_debug(
+                d_tgt + kVocabSize, ws.d_descs + 1U,
+                d_dft + kDraftVocab65KSize, kDraftVocab65KSize, d_dv65k, ws.d_draft_descs + 1U,
+                /*used_suffix_copy=*/false, -1, d_q_scratch, ws, d_probs_out, nullptr));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(h_gpu_probs.data(), d_probs_out, kVocabSize * sizeof(float), hipMemcpyDeviceToHost));
+
+            std::vector<float> cpu_resid(kVocabSize, 0.0f);
+            double rsum = 0.0;
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                cpu_resid[v] = std::max(0.0f, p1[v] - q1[v]);
+                rsum += static_cast<double>(cpu_resid[v]);
+            }
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                cpu_resid[v] = static_cast<float>(cpu_resid[v] / rsum);
+                max_resid_err = std::max(max_resid_err, std::fabs(h_gpu_probs[v] - cpu_resid[v]));
+            }
+
+            // Suffix-copy conditional residual p(x)/(1-p(d)) excluding d = 248001
+            const int32_t excl_d = 248001;
+            CHECK_HIP(gpu_materialize_residual_probs_debug(
+                d_tgt + kVocabSize, ws.d_descs + 1U,
+                nullptr, 0U, nullptr, nullptr,
+                /*used_suffix_copy=*/true, excl_d, d_q_scratch, ws, d_probs_out, nullptr));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(h_gpu_probs.data(), d_probs_out, kVocabSize * sizeof(float), hipMemcpyDeviceToHost));
+
+            double ssum = 0.0;
+            std::vector<float> cpu_sresid(kVocabSize, 0.0f);
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                cpu_sresid[v] = (static_cast<int32_t>(v) == excl_d) ? 0.0f : p1[v];
+                ssum += static_cast<double>(cpu_sresid[v]);
+            }
+            for (uint32_t v = 0; v < kVocabSize; ++v) {
+                cpu_sresid[v] = static_cast<float>(cpu_sresid[v] / ssum);
+                max_suffix_resid_err = std::max(max_suffix_resid_err, std::fabs(h_gpu_probs[v] - cpu_sresid[v]));
+            }
+            REQUIRE_TRUE(h_gpu_probs[static_cast<uint32_t>(excl_d)] == 0.0f, "suffix_copy residual must zero excluded token");
+
+            // End-to-end gpu_verify_and_accept_stochastic parity (force accept step 0, reject step 1)
+            const int32_t tok0 = cpu_sample_u(q0, 0.25);
+            const int32_t tok1 = cpu_sample_u(q1, 0.65);
+            GpuVerifyRejectArgs vargs{};
+            vargs.s_act = 2U;
+            vargs.used_suffix_copy = 0U;
+            vargs.proposal_tokens[0] = tok0;
+            vargs.proposal_tokens[1] = tok1;
+            vargs.u_acc[0] = 0.0001;  // accept
+            vargs.u_acc[1] = 0.9999;  // reject (p1[tok1]/q1[tok1] < 0.9999 since peak moved to 248001)
+            vargs.u_bonus_at[0] = 0.5;
+            vargs.u_bonus_at[1] = 0.42;
+            vargs.u_bonus_at[2] = 0.5;
+            CHECK_HIP(gpu_verify_and_accept_stochastic(
+                d_tgt, d_dft, kDraftVocab65KSize, d_dv65k, d_q_scratch, rcfg, vargs, ws, nullptr));
+            CHECK_HIP(hipDeviceSynchronize());
+            GpuVerifyRejectResult vres{};
+            CHECK_HIP(hipMemcpy(&vres, ws.d_verify_out, sizeof(vres), hipMemcpyDeviceToHost));
+            const int32_t cpu_bonus = cpu_sample_u(cpu_resid, 0.42);
+            REQUIRE_TRUE(vres.needs_cpu_fallback == 0U && vres.num_accepted == 1U &&
+                         vres.emitted_tokens[0] == tok0 && vres.bonus_token == cpu_bonus,
+                         "gpu_verify_and_accept_stochastic mismatch vs CPU residual!");
+
+            // Suffix-copy 1 - p(d) < 1e-7 edge case -> must force-accept d!
+            std::vector<float> h_delta_tgt(2ULL * kVocabSize, -80.0f);
+            h_delta_tgt[42U] = 40.0f;
+            h_delta_tgt[kVocabSize + 77U] = 40.0f;
+            CHECK_HIP(hipMemcpy(d_tgt, h_delta_tgt.data(), 2ULL * kVocabSize * sizeof(float), hipMemcpyHostToDevice));
+            GpuVerifyRejectArgs sargs{};
+            sargs.s_act = 1U;
+            sargs.used_suffix_copy = 1U;
+            sargs.proposal_tokens[0] = 42;
+            sargs.u_acc[0] = 0.99999999;
+            sargs.u_bonus_at[0] = 0.5;
+            sargs.u_bonus_at[1] = 0.5;
+            CHECK_HIP(gpu_verify_and_accept_stochastic(
+                d_tgt, nullptr, 0U, nullptr, nullptr, GpuSamplingConfig{0.3f, 0U, 1.0f, 0.0f}, sargs, ws, nullptr));
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipMemcpy(&vres, ws.d_verify_out, sizeof(vres), hipMemcpyDeviceToHost));
+            REQUIRE_TRUE(vres.needs_cpu_fallback == 0U && vres.num_accepted == 1U &&
+                         vres.emitted_tokens[0] == 42 && vres.bonus_token == 77,
+                         "suffix_copy 1-p(d)<1e-7 edge case failed!");
+        }
+        std::printf("  [PASS] Leviathan residual max_err=%.2e | suffix_copy conditional max_err=%.2e (< 1e-5)\n",
+                    max_resid_err, max_suffix_resid_err);
+        REQUIRE_TRUE(max_resid_err < 1.0e-5f, "GPU Leviathan residual error >= 1e-5");
+        REQUIRE_TRUE(max_suffix_resid_err < 1.0e-5f, "GPU suffix_copy residual error >= 1e-5");
+        s_arena.release();
     }
 
     const auto final_gate = check_stability_gates();

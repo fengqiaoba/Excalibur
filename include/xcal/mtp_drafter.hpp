@@ -12,6 +12,7 @@
 
 #include "xcal/config.hpp"
 #include "xcal/cpu_pool.hpp"
+#include "xcal/gpu_sampler.hpp"
 #include "xcal/hip_ops.hpp"
 #include "xcal/memory_arena.hpp"
 #include "xcal/pack_format.hpp"
@@ -410,10 +411,13 @@ private:
     uint32_t* d_part_idx_ = nullptr;        // [kMaxVerifyTokens * 64]
     MoeRoutePartition* d_vram_part_ = nullptr;
     DraftHeadSummary* d_vram_summary_ = nullptr;
+    GpuSamplerWorkspace gpu_sampler_ws_{};
 
     // Pinned host staging + lightweight non-blocking H2D completion fence
     MoeRoutePartition* h_pinned_part_ = nullptr;
     DraftHeadSummary* h_pinned_summary_ = nullptr;
+    GpuSampleDraftResult* h_pinned_draft_res_ = nullptr;
+    GpuVerifyRejectResult* h_pinned_verify_res_ = nullptr;
     float* h_pinned_tok_embd_ = nullptr;
     float* h_pinned_cpu_x_ = nullptr;
     float* h_pinned_cpu_out_ = nullptr;
@@ -433,6 +437,8 @@ private:
     CatchupEntry unflushed_suffix_anchor_{};
 
     std::array<std::vector<float>, kMaxDraftSteps> draft_q_full_probs_{};
+    std::array<bool, kMaxDraftSteps> draft_step_on_gpu_{};
+    uint32_t draft_vocab_len_ = kDraftVocab65KSize;
     uint64_t internal_rng_state_ = 0x5843414C4D545031ULL;
 
     // Prefix N-gram suffix copy history & O(1) 4-way hash index

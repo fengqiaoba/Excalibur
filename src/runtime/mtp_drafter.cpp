@@ -779,7 +779,8 @@ void build_filtered_distribution(const float* logits,
                                  const uint32_t* row_map,
                                  const MtpSamplingParams& params,
                                  std::vector<float>* out_full_probs,
-                                 float* out_p_max_raw = nullptr) {
+                                 float* out_p_max_raw = nullptr,
+                                 float* out_p_max_temp = nullptr) {
     out_full_probs->assign(kVocabSize, 0.0f);
     if (n_logits == 0U) {
         return;
@@ -821,6 +822,9 @@ void build_filtered_distribution(const float* logits,
             sum += w;
         }
         const float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+        if (out_p_max_temp != nullptr) {
+            *out_p_max_temp = inv_s;
+        }
         for (uint32_t i = 0; i < n_logits; ++i) {
             const uint32_t tok = (row_map != nullptr) ? row_map[i] : i;
             (*out_full_probs)[tok] *= inv_s;
@@ -840,6 +844,9 @@ void build_filtered_distribution(const float* logits,
         sum += w;
     }
     const float inv_s = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+    if (out_p_max_temp != nullptr) {
+        *out_p_max_temp = inv_s;
+    }
     float p_top1 = 0.0f;
     for (auto& c : cands) {
         c.prob *= inv_s;
@@ -892,8 +899,7 @@ void build_filtered_distribution(const float* logits,
     }
 }
 
-int32_t sample_categorical(const float* probs, uint32_t n, uint64_t* rng) noexcept {
-    const double u = next_uniform01(rng);
+int32_t sample_categorical_u(const float* probs, uint32_t n, double u) noexcept {
     double cum = 0.0;
     int32_t last_nonzero = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -907,6 +913,10 @@ int32_t sample_categorical(const float* probs, uint32_t n, uint64_t* rng) noexce
         }
     }
     return last_nonzero;
+}
+
+int32_t sample_categorical(const float* probs, uint32_t n, uint64_t* rng) noexcept {
+    return sample_categorical_u(probs, n, next_uniform01(rng));
 }
 
 uint64_t hash_4gram(int32_t t0, int32_t t1, int32_t t2, int32_t t3) noexcept {
@@ -1016,9 +1026,13 @@ void MtpDrafter::release() noexcept {
     d_part_idx_ = nullptr;
     d_vram_part_ = nullptr;
     d_vram_summary_ = nullptr;
+    gpu_sampler_ws_ = GpuSamplerWorkspace{};
 
     h_pinned_part_ = nullptr;
     h_pinned_summary_ = nullptr;
+    h_pinned_draft_res_ = nullptr;
+    h_pinned_verify_res_ = nullptr;
+    draft_step_on_gpu_.fill(false);
     h_pinned_tok_embd_ = nullptr;
     h_pinned_cpu_x_ = nullptr;
     h_pinned_cpu_out_ = nullptr;
@@ -1353,11 +1367,15 @@ bool MtpDrafter::init(const PackLoader& pack,
     d_vram_part_ = static_cast<MoeRoutePartition*>(vram_arena_.suballoc(sizeof(MoeRoutePartition)));
     d_vram_summary_ = static_cast<DraftHeadSummary*>(
         vram_arena_.suballoc(static_cast<std::size_t>(kMaxVerifyTokens) * sizeof(DraftHeadSummary)));
+    const std::size_t gpu_sampler_bytes = GpuSamplerWorkspace::required_vram_bytes();
+    void* d_gpu_sampler_base = vram_arena_.suballoc(gpu_sampler_bytes, 256U);
+    const bool gpu_sampler_ok = gpu_sampler_ws_.bind_vram(d_gpu_sampler_base, gpu_sampler_bytes);
 
     if (!d_vram_slot_map_ || !d_tok_embd_buf_ || !d_h_prev_buf_ || !d_eh_concat_buf_ ||
         !d_res_hc_batch_ || !d_chain_h_pingpong_[0] || !d_chain_h_pingpong_[1] ||
         !d_result_norm_buf_ || !d_logits_buf_ || !d_exp_h_f32_ ||
-        !d_part_max_ || !d_part_sum_ || !d_part_idx_ || !d_vram_part_ || !d_vram_summary_) {
+        !d_part_max_ || !d_part_sum_ || !d_part_idx_ || !d_vram_part_ || !d_vram_summary_ ||
+        !gpu_sampler_ok) {
         release();
         return set_err(err_out, "Failed to suballocate MTP scratch buffers in VRAM");
     }
@@ -1389,6 +1407,18 @@ bool MtpDrafter::init(const PackLoader& pack,
         return set_err(err_out, "Failed to suballoc pinned DraftHeadSummary");
     }
     h_pinned_summary_ = static_cast<DraftHeadSummary*>(h_only);
+
+    if (!pinned_arena_.suballoc(sizeof(GpuSampleDraftResult), &h_only, nullptr, 128)) {
+        release();
+        return set_err(err_out, "Failed to suballoc pinned GpuSampleDraftResult");
+    }
+    h_pinned_draft_res_ = static_cast<GpuSampleDraftResult*>(h_only);
+
+    if (!pinned_arena_.suballoc(sizeof(GpuVerifyRejectResult), &h_only, nullptr, 128)) {
+        release();
+        return set_err(err_out, "Failed to suballoc pinned GpuVerifyRejectResult");
+    }
+    h_pinned_verify_res_ = static_cast<GpuVerifyRejectResult*>(h_only);
 
     (void)pinned_arena_.suballoc(static_cast<std::size_t>(max_b) * kHiddenDim * sizeof(float), &h_only, nullptr, 128);
     h_pinned_tok_embd_ = static_cast<float*>(h_only);
@@ -2600,8 +2630,9 @@ bool MtpDrafter::draft(int32_t anchor_token,
         }
     }
 
-    // 1. Optional < 2 us Prefix N-gram Suffix Copy Bypass (greedy mode)
-    if (cfg_.enable_suffix_copy && sampling.temperature <= 0.0f) {
+    // 1. Optional < 2 us Prefix N-gram Suffix Copy Bypass (greedy & lossless temp > 0 rejection!)
+    draft_step_on_gpu_.fill(false);
+    if (cfg_.enable_suffix_copy) {
         int32_t copied[kMaxDraftSteps]{};
         const uint32_t n_copied = match_suffix_copy(anchor_token, s_max, copied);
         if (n_copied > 0U) {
@@ -2732,24 +2763,54 @@ bool MtpDrafter::draft(int32_t anchor_token,
         }
     }
 
+    // Maps a T=1.0 confidence threshold `th` into exact temperature-scaled `p_max(T)` space
+    // under a K=4 tail competition model: th(T) = 1 / (1 + K * ((1-th)/(K*th))^(1/T)).
+    // Identity at T=1.0 (0.55->0.55); at T=0.3 maps 0.55->0.980 matching greedy draft length!
+    auto scale_min_p_for_temp = [](float th, float temp) noexcept -> float {
+        if (th <= 0.0f || th >= 1.0f || temp <= 0.0f) {
+            return th;
+        }
+        constexpr double kTailCompetitors = 4.0;
+        const double ratio = (1.0 - static_cast<double>(th)) /
+                             (kTailCompetitors * static_cast<double>(th));
+        const double scaled = kTailCompetitors * std::pow(ratio, 1.0 / static_cast<double>(temp));
+        return static_cast<float>(1.0 / (1.0 + scaled));
+    };
+
     // 3. Self-Chained Loop i = 0 .. s_max - 1 (with step >= 3 high-confidence adaptive gate)
+    draft_vocab_len_ = vocab_len;
+    const bool is_stochastic = (sampling.temperature > 0.0f);
+    const float eff_ext_prev_min_p = is_stochastic
+                                         ? scale_min_p_for_temp(cfg_.draft_ext_prev_min_p, sampling.temperature)
+                                         : cfg_.draft_ext_prev_min_p;
+    const float eff_base_min_p = is_stochastic
+                                     ? scale_min_p_for_temp(cfg_.draft_min_p_threshold, sampling.temperature)
+                                     : cfg_.draft_min_p_threshold;
+    const float eff_ext_min_p = is_stochastic
+                                    ? scale_min_p_for_temp(cfg_.draft_ext_min_p, sampling.temperature)
+                                    : cfg_.draft_ext_min_p;
+    const uint32_t* d_rmap = full_vocab ? nullptr : d_draft_vocab_65k_;
     float min_prior_p = 1.0f;
     for (uint32_t step = 0; step < s_max; ++step) {
-        if (step >= 3U && cfg_.draft_ext_prev_min_p > 0.0f &&
-            min_prior_p < cfg_.draft_ext_prev_min_p) {
+        if (step >= 3U && eff_ext_prev_min_p > 0.0f &&
+            min_prior_p < eff_ext_prev_min_p) {
             out_proposal->stopped_by_min_p = true;
             ++telemetry_.min_p_early_stops;
             break;
         }
         DraftHeadSummary sum{};
         float* d_h_out = d_chain_h_pingpong_[step & 1U];
+        float* d_step_logits = is_stochastic
+                                   ? (d_logits_buf_ + static_cast<std::size_t>(step) * vocab_len)
+                                   : d_logits_buf_;
+        DraftHeadSummary* opt_sum_ptr = is_stochastic ? nullptr : &sum;
 
         if (step == 0U) {
             const bool mirror_b0 = draft_crosses_wrap;
             if (forward_step(b0_tokens, d_h_prev_buf_, b0_start_pos, b0_count,
                              /*crop_to_last_before_ffn=*/(b0_count > 1U),
-                             full_vocab, d_h_out, d_result_norm_buf_, d_logits_buf_,
-                             &sum, nullptr, stream, mirror_b0) != hipSuccess) {
+                             full_vocab, d_h_out, d_result_norm_buf_, d_step_logits,
+                             opt_sum_ptr, nullptr, stream, mirror_b0) != hipSuccess) {
                 return false;
             }
             if (mirror_b0 && b0_count > 1U) {
@@ -2773,17 +2834,63 @@ bool MtpDrafter::draft(int32_t anchor_token,
             const float* d_prev_h_mtp = d_chain_h_pingpong_[(step - 1U) & 1U];
             if (forward_step(&prev_draft, d_prev_h_mtp, anchor_pos + step, 1U,
                              /*crop_to_last_before_ffn=*/false,
-                             full_vocab, d_h_out, d_result_norm_buf_, d_logits_buf_,
-                             &sum, nullptr, stream, /*mirror_host_kv=*/false) != hipSuccess) {
+                             full_vocab, d_h_out, d_result_norm_buf_, d_step_logits,
+                             opt_sum_ptr, nullptr, stream, /*mirror_host_kv=*/false) != hipSuccess) {
                 return false;
             }
         }
 
-        // Draft min-p confidence early stop (stricter threshold for extended step >= 3!)
+        int32_t chosen_tok = sum.token_id;
+        float chosen_q = 1.0f;
+        float step_p_max = sum.p_max;
+
+        if (is_stochastic) {
+            const double u_draw = next_uniform01(&internal_rng_state_);
+            GpuSamplingConfig gcfg{};
+            gcfg.temperature = sampling.temperature;
+            gcfg.top_k = sampling.top_k;
+            gcfg.top_p = sampling.top_p;
+            gcfg.min_p = sampling.min_p;
+
+            if (gpu_sample_draft_step(d_step_logits, vocab_len, d_rmap, step, gcfg, u_draw,
+                                      gpu_sampler_ws_, stream) != hipSuccess ||
+                hipMemcpyAsync(h_pinned_draft_res_, gpu_sampler_ws_.d_draft_out,
+                               sizeof(GpuSampleDraftResult), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return false;
+            }
+
+            if (h_pinned_draft_res_->needs_cpu_fallback == 0U) {
+                chosen_tok = h_pinned_draft_res_->token_id;
+                chosen_q = h_pinned_draft_res_->sampled_q;
+                step_p_max = h_pinned_draft_res_->p_max_t;
+                draft_step_on_gpu_[step] = true;
+            } else {
+                // Rare pathological bin fallback (>2048 items in 1 bin) -> exact CPU path
+                if (static_cast<std::size_t>(vocab_len) > pinned_draft_logits_cap_) {
+                    return false;
+                }
+                if (hipMemcpyAsync(h_pinned_draft_logits_, d_step_logits,
+                                   static_cast<std::size_t>(vocab_len) * sizeof(float),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return false;
+                }
+                float cpu_p_max_t = 0.0f;
+                build_filtered_distribution(h_pinned_draft_logits_, vocab_len, h_rmap,
+                                            sampling, &draft_q_full_probs_[step],
+                                            nullptr, &cpu_p_max_t);
+                chosen_tok = sample_categorical_u(draft_q_full_probs_[step].data(), kVocabSize, u_draw);
+                chosen_q = draft_q_full_probs_[step][static_cast<uint32_t>(chosen_tok)];
+                step_p_max = cpu_p_max_t;
+                draft_step_on_gpu_[step] = false;
+            }
+        }
+
+        // Draft min-p confidence early stop (temperature-calibrated p_max(T) for T > 0!)
         const float step_min_p =
-            (step >= 3U) ? std::max(cfg_.draft_min_p_threshold, cfg_.draft_ext_min_p)
-                         : cfg_.draft_min_p_threshold;
-        if (step_min_p > 0.0f && sum.p_max < step_min_p) {
+            (step >= 3U) ? std::max(eff_base_min_p, eff_ext_min_p) : eff_base_min_p;
+        if (step_min_p > 0.0f && step_p_max < step_min_p) {
             out_proposal->stopped_by_min_p = true;
             ++telemetry_.min_p_early_stops;
             if (mtp_spec_kv_len_ > mtp_true_kv_len_) {
@@ -2792,38 +2899,20 @@ bool MtpDrafter::draft(int32_t anchor_token,
             break;
         }
 
-        int32_t chosen_tok = sum.token_id;
-        float chosen_q = 1.0f;
-
-        if (sampling.temperature > 0.0f) {
-            if (static_cast<std::size_t>(vocab_len) > pinned_draft_logits_cap_) {
-                return false;
-            }
-            if (hipMemcpyAsync(h_pinned_draft_logits_, d_logits_buf_,
-                               static_cast<std::size_t>(vocab_len) * sizeof(float),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                return false;
-            }
-            build_filtered_distribution(h_pinned_draft_logits_, vocab_len, h_rmap,
-                                        sampling, &draft_q_full_probs_[step]);
-            chosen_tok = sample_categorical(draft_q_full_probs_[step].data(), kVocabSize,
-                                            &internal_rng_state_);
-            chosen_q = draft_q_full_probs_[step][static_cast<uint32_t>(chosen_tok)];
-        }
-
-        if (sum.p_max < min_prior_p) {
-            min_prior_p = sum.p_max;
+        if (step_p_max < min_prior_p) {
+            min_prior_p = step_p_max;
         }
         out_proposal->tokens[step] = chosen_tok;
-        out_proposal->top1_probs[step] = sum.p_max;
+        out_proposal->top1_probs[step] = step_p_max;
         out_proposal->sampled_q_probs[step] = chosen_q;
         out_proposal->num_drafts = step + 1U;
         ++telemetry_.total_drafts_proposed;
 
-        // Do not self-chain past EOS / EOT control tokens
+        // Do not self-chain past EOS / EOT control tokens, or off a low-prob stochastic draw
+        // (keeping `chosen_tok` itself preserves 100% lossless target distribution!).
         if (chosen_tok == static_cast<int32_t>(kEosTokenId) ||
-            chosen_tok == static_cast<int32_t>(kPleEosTokenId)) {
+            chosen_tok == static_cast<int32_t>(kPleEosTokenId) ||
+            (is_stochastic && step_min_p > 0.0f && chosen_q < 0.5f * step_min_p)) {
             break;
         }
     }
@@ -3059,61 +3148,173 @@ bool MtpDrafter::verify_and_accept(int32_t anchor_token,
             bonus_tok = target_top1[s_act];
         }
     } else {
-        std::vector<float> host_tgt_logits;
-        const float* tgt_logits_ptr = h_or_d_target_logits;
-        if (logits_on_device) {
-            host_tgt_logits.resize(static_cast<std::size_t>(k_verify) * kVocabSize);
-            if (hipMemcpyAsync(host_tgt_logits.data(), h_or_d_target_logits,
-                               host_tgt_logits.size() * sizeof(float),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        bool gpu_verify_done = false;
+        bool can_gpu_verify = logits_on_device;
+        if (can_gpu_verify && !proposal.used_suffix_copy) {
+            for (uint32_t i = 0U; i < s_act; ++i) {
+                if (!draft_step_on_gpu_[i]) {
+                    can_gpu_verify = false;
+                    break;
+                }
+            }
+        }
+
+        if (can_gpu_verify) {
+            GpuSamplingConfig gcfg{};
+            gcfg.temperature = sampling.temperature;
+            gcfg.top_k = sampling.top_k;
+            gcfg.top_p = sampling.top_p;
+            gcfg.min_p = sampling.min_p;
+
+            GpuVerifyRejectArgs vargs{};
+            vargs.s_act = s_act;
+            vargs.used_suffix_copy = proposal.used_suffix_copy ? 1U : 0U;
+            uint64_t tmp_rng = *rng;
+            for (uint32_t i = 0U; i < s_act; ++i) {
+                vargs.proposal_tokens[i] = proposal.tokens[i];
+                vargs.u_acc[i] = next_uniform01(&tmp_rng);
+                uint64_t tmp_b = tmp_rng;
+                vargs.u_bonus_at[i] = next_uniform01(&tmp_b);
+            }
+            vargs.u_bonus_at[s_act] = next_uniform01(&tmp_rng);
+
+            const uint32_t* d_draft_rmap =
+                (draft_vocab_len_ == kDraftVocab65KSize) ? d_draft_vocab_65k_ : nullptr;
+            float* d_q_full_scratch =
+                d_logits_buf_ + static_cast<std::size_t>(kMaxDraftSteps) * kVocabSize;
+
+            if (gpu_verify_and_accept_stochastic(h_or_d_target_logits,
+                                                 d_logits_buf_,
+                                                 draft_vocab_len_,
+                                                 d_draft_rmap,
+                                                 d_q_full_scratch,
+                                                 gcfg,
+                                                 vargs,
+                                                 gpu_sampler_ws_,
+                                                 stream) != hipSuccess ||
+                hipMemcpyAsync(h_pinned_verify_res_, gpu_sampler_ws_.d_verify_out,
+                               sizeof(GpuVerifyRejectResult), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess) {
                 return false;
             }
-            tgt_logits_ptr = host_tgt_logits.data();
-        }
 
-        std::vector<float> p_dist(kVocabSize);
-        std::vector<float> resid_dist(kVocabSize);
-
-        for (uint32_t i = 0; i < s_act; ++i) {
-            build_filtered_distribution(tgt_logits_ptr + static_cast<std::size_t>(i) * kVocabSize,
-                                        kVocabSize, nullptr, sampling, &p_dist);
-            const uint32_t x = static_cast<uint32_t>(proposal.tokens[i]);
-            const auto& q_dist = draft_q_full_probs_[i];
-            const double p_x = static_cast<double>(p_dist[x]);
-            const double q_x = (q_dist.size() == kVocabSize)
-                                   ? static_cast<double>(q_dist[x])
-                                   : static_cast<double>(proposal.sampled_q_probs[i]);
-            const double accept_prob = (q_x > 0.0) ? std::min(1.0, p_x / q_x) : 0.0;
-
-            if (next_uniform01(rng) < accept_prob) {
-                out_result->emitted_tokens[accepted] = static_cast<int32_t>(x);
-                ++accepted;
-            } else {
-                // Exact residual distribution r(v) = normalize(max(0, p(v) - q(v)))
-                double r_sum = 0.0;
-                for (uint32_t v = 0; v < kVocabSize; ++v) {
-                    const float q_v = (q_dist.size() == kVocabSize) ? q_dist[v] : 0.0f;
-                    const float diff = std::max(0.0f, p_dist[v] - q_v);
-                    resid_dist[v] = diff;
-                    r_sum += static_cast<double>(diff);
+            if (h_pinned_verify_res_->needs_cpu_fallback == 0U) {
+                accepted = h_pinned_verify_res_->num_accepted;
+                bonus_tok = h_pinned_verify_res_->bonus_token;
+                for (uint32_t i = 0U; i < accepted; ++i) {
+                    out_result->emitted_tokens[i] = h_pinned_verify_res_->emitted_tokens[i];
                 }
-                if (r_sum > 1.0e-12) {
-                    const float inv_r = static_cast<float>(1.0 / r_sum);
-                    for (uint32_t v = 0; v < kVocabSize; ++v) resid_dist[v] *= inv_r;
-                    bonus_tok = sample_categorical(resid_dist.data(), kVocabSize, rng);
-                } else {
-                    bonus_tok = sample_categorical(p_dist.data(), kVocabSize, rng);
+                const uint32_t rng_draws = (accepted < s_act) ? (accepted + 2U) : (s_act + 1U);
+                for (uint32_t d = 0U; d < rng_draws; ++d) {
+                    (void)next_uniform01(rng);
                 }
-                break;
+                gpu_verify_done = true;
             }
         }
 
-        if (accepted == s_act) {
-            build_filtered_distribution(
-                tgt_logits_ptr + static_cast<std::size_t>(s_act) * kVocabSize,
-                kVocabSize, nullptr, sampling, &p_dist);
-            bonus_tok = sample_categorical(p_dist.data(), kVocabSize, rng);
+        if (!gpu_verify_done) {
+            // Host-side logits or rare pathological bin fallback -> exact CPU path
+            if (!proposal.used_suffix_copy) {
+                const uint32_t* h_rmap =
+                    (draft_vocab_len_ == kDraftVocab65KSize) ? h_draft_vocab_65k_ : nullptr;
+                for (uint32_t i = 0U; i < s_act; ++i) {
+                    if (draft_step_on_gpu_[i]) {
+                        if (static_cast<std::size_t>(draft_vocab_len_) > pinned_draft_logits_cap_) {
+                            return false;
+                        }
+                        if (hipMemcpyAsync(h_pinned_draft_logits_,
+                                           d_logits_buf_ + static_cast<std::size_t>(i) * draft_vocab_len_,
+                                           static_cast<std::size_t>(draft_vocab_len_) * sizeof(float),
+                                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                            hipStreamSynchronize(stream) != hipSuccess) {
+                            return false;
+                        }
+                        build_filtered_distribution(h_pinned_draft_logits_, draft_vocab_len_, h_rmap,
+                                                    sampling, &draft_q_full_probs_[i]);
+                    }
+                }
+            }
+
+            std::vector<float> host_tgt_logits;
+            const float* tgt_logits_ptr = h_or_d_target_logits;
+            if (logits_on_device) {
+                host_tgt_logits.resize(static_cast<std::size_t>(k_verify) * kVocabSize);
+                if (hipMemcpyAsync(host_tgt_logits.data(), h_or_d_target_logits,
+                                   host_tgt_logits.size() * sizeof(float),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return false;
+                }
+                tgt_logits_ptr = host_tgt_logits.data();
+            }
+
+            std::vector<float> p_dist(kVocabSize);
+            std::vector<float> resid_dist(kVocabSize);
+
+            for (uint32_t i = 0; i < s_act; ++i) {
+                build_filtered_distribution(tgt_logits_ptr + static_cast<std::size_t>(i) * kVocabSize,
+                                            kVocabSize, nullptr, sampling, &p_dist);
+                const uint32_t x = static_cast<uint32_t>(proposal.tokens[i]);
+                const double p_x = static_cast<double>(p_dist[x]);
+
+                if (proposal.used_suffix_copy) {
+                    const double u_i = next_uniform01(rng);
+                    if ((1.0 - p_x) < 1.0e-7 || u_i < p_x) {
+                        out_result->emitted_tokens[accepted] = static_cast<int32_t>(x);
+                        ++accepted;
+                    } else {
+                        double r_sum = 0.0;
+                        for (uint32_t v = 0; v < kVocabSize; ++v) {
+                            const float rv = (v == x) ? 0.0f : p_dist[v];
+                            resid_dist[v] = rv;
+                            r_sum += static_cast<double>(rv);
+                        }
+                        if (r_sum > 1.0e-12) {
+                            const float inv_r = static_cast<float>(1.0 / r_sum);
+                            for (uint32_t v = 0; v < kVocabSize; ++v) resid_dist[v] *= inv_r;
+                            bonus_tok = sample_categorical(resid_dist.data(), kVocabSize, rng);
+                        } else {
+                            bonus_tok = sample_categorical(p_dist.data(), kVocabSize, rng);
+                        }
+                        break;
+                    }
+                } else {
+                    const auto& q_dist = draft_q_full_probs_[i];
+                    const double q_x = (q_dist.size() == kVocabSize)
+                                           ? static_cast<double>(q_dist[x])
+                                           : static_cast<double>(proposal.sampled_q_probs[i]);
+                    const double accept_prob = (q_x > 0.0) ? std::min(1.0, p_x / q_x) : 0.0;
+
+                    if (next_uniform01(rng) < accept_prob) {
+                        out_result->emitted_tokens[accepted] = static_cast<int32_t>(x);
+                        ++accepted;
+                    } else {
+                        // Exact residual distribution r(v) = normalize(max(0, p(v) - q(v)))
+                        double r_sum = 0.0;
+                        for (uint32_t v = 0; v < kVocabSize; ++v) {
+                            const float q_v = (q_dist.size() == kVocabSize) ? q_dist[v] : 0.0f;
+                            const float diff = std::max(0.0f, p_dist[v] - q_v);
+                            resid_dist[v] = diff;
+                            r_sum += static_cast<double>(diff);
+                        }
+                        if (r_sum > 1.0e-12) {
+                            const float inv_r = static_cast<float>(1.0 / r_sum);
+                            for (uint32_t v = 0; v < kVocabSize; ++v) resid_dist[v] *= inv_r;
+                            bonus_tok = sample_categorical(resid_dist.data(), kVocabSize, rng);
+                        } else {
+                            bonus_tok = sample_categorical(p_dist.data(), kVocabSize, rng);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (accepted == s_act) {
+                build_filtered_distribution(
+                    tgt_logits_ptr + static_cast<std::size_t>(s_act) * kVocabSize,
+                    kVocabSize, nullptr, sampling, &p_dist);
+                bonus_tok = sample_categorical(p_dist.data(), kVocabSize, rng);
+            }
         }
     }
 

@@ -164,6 +164,7 @@ foreach(_hip_src
     src/hip/gdn_decode.hip
     src/hip/qsa_decode.hip
     src/hip/vision_vit.hip
+    src/hip/gpu_sampler.hip
     src/hip/prefill/wmma_bf16_gemm.hip
     src/hip/prefill/wmma_iu8_moe.hip
     src/hip/prefill/gdn_chunk64.hip

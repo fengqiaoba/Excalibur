@@ -401,6 +401,10 @@ std::size_t PackLoader::file_mapped_size(PackFileKind kind) const noexcept {
     return mappings_[static_cast<std::size_t>(kind)].size;
 }
 
+int PackLoader::file_fd(PackFileKind kind) const noexcept {
+    return mappings_[static_cast<std::size_t>(kind)].fd;
+}
+
 const PackTensorDesc* PackLoader::find_tensor(std::string_view name) const noexcept {
     const auto it = tensor_map_.find(name);
     return (it != tensor_map_.end()) ? it->second : nullptr;

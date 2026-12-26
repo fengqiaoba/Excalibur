@@ -1,10 +1,18 @@
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "xcal/server_backend.hpp"
 #include "xcal/telemetry.hpp"
@@ -223,6 +231,150 @@ int main(int argc, char** argv) {
     cfg.engine.sched_mode = engine.active_sched_mode();
     print_banner(cfg, pstats.indexed_nvme_sessions);
 
+    // 4.5. Post-ready low-priority background sequential warmup for 20.27 GiB ple_ngram.gguf
+    //      First releases dead startup Page Cache from already-copied HugeTLB/VRAM/THP pack files
+    //      (~37.4 GiB) so Linux MGLRU keeps 100% of ple_ngram.gguf resident with zero eviction!
+    std::atomic<bool> stop_ple_warmup{false};
+    std::thread ple_warmup_thread;
+    {
+        const int ple_fd = engine.pack().file_fd(xcal::PackFileKind::kShard2Direct);
+        const uint8_t* ple_base = engine.pack().file_base(xcal::PackFileKind::kShard2Direct);
+        const std::size_t ple_size = engine.pack().file_mapped_size(xcal::PackFileKind::kShard2Direct);
+        const int trunk_fd = engine.pack().file_fd(xcal::PackFileKind::kExpertsTrunk);
+        const std::size_t trunk_sz = engine.pack().file_mapped_size(xcal::PackFileKind::kExpertsTrunk);
+        const int dense_fd = engine.pack().file_fd(xcal::PackFileKind::kDenseGpu);
+        const std::size_t dense_sz = engine.pack().file_mapped_size(xcal::PackFileKind::kDenseGpu);
+        const int mtp_fd = engine.pack().file_fd(xcal::PackFileKind::kExpertsMtp);
+        const std::size_t mtp_sz = engine.pack().file_mapped_size(xcal::PackFileKind::kExpertsMtp);
+        const bool trunk_in_hp = engine.config().load_hugepage_trunk_arena;
+        const bool mtp_in_thp = cfg.enable_mtp && cfg.mtp.stage_cpu_experts_thp;
+
+        const xcal::HostMemSnapshot hmem = xcal::read_host_mem();
+        const uint64_t avail_bytes = hmem.mem_available_kib * 1024ULL;
+        constexpr uint64_t kWarmupHeadroomBytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
+        if (ple_fd >= 0 && ple_base != nullptr && ple_size > 0U &&
+            avail_bytes > (static_cast<uint64_t>(ple_size) + kWarmupHeadroomBytes)) {
+            ple_warmup_thread = std::thread([ple_fd, ple_base, ple_size,
+                                             trunk_fd, trunk_sz, trunk_in_hp,
+                                             dense_fd, dense_sz,
+                                             mtp_fd, mtp_sz, mtp_in_thp,
+                                             &stop_ple_warmup]() noexcept {
+#if defined(SYS_gettid)
+                const long tid = ::syscall(SYS_gettid);
+                if (tid > 0) {
+                    (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), 10);
+                }
+#endif
+                const auto tw0 = std::chrono::steady_clock::now();
+                // Evict dead Page Cache of files already copied into HugeTLB / VRAM / THP
+                if (trunk_in_hp && trunk_fd >= 0 && trunk_sz > 0U) {
+                    (void)::posix_fadvise(trunk_fd, 0, static_cast<off_t>(trunk_sz), POSIX_FADV_DONTNEED);
+                }
+                if (dense_fd >= 0 && dense_sz > 0U) {
+                    (void)::posix_fadvise(dense_fd, 0, static_cast<off_t>(dense_sz), POSIX_FADV_DONTNEED);
+                }
+                if (mtp_in_thp && mtp_fd >= 0 && mtp_sz > 0U) {
+                    (void)::posix_fadvise(mtp_fd, 0, static_cast<off_t>(mtp_sz), POSIX_FADV_DONTNEED);
+                }
+
+                (void)::posix_fadvise(ple_fd, 0, static_cast<off_t>(ple_size), POSIX_FADV_SEQUENTIAL);
+
+                // 4-way low-priority parallel sequential scan (skips chunks already 100% resident!)
+                constexpr uint32_t kNumWarmupThreads = 4U;
+                constexpr std::size_t kReadChunk = 4ULL * 1024ULL * 1024ULL;
+                constexpr std::size_t kPagesPerChunk = kReadChunk / 4096ULL;
+                std::atomic<bool> aborted{false};
+                std::atomic<std::size_t> total_done{0U};
+
+                auto scan_stripe = [&](uint32_t wi) noexcept {
+#if defined(SYS_gettid)
+                    const long wtid = ::syscall(SYS_gettid);
+                    if (wtid > 0) {
+                        (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(wtid), 10);
+                    }
+#endif
+                    const std::size_t stripe_raw = (ple_size + kNumWarmupThreads - 1U) / kNumWarmupThreads;
+                    const std::size_t stripe = (stripe_raw + 4095ULL) & ~4095ULL;
+                    const std::size_t beg = static_cast<std::size_t>(wi) * stripe;
+                    const std::size_t end = std::min<std::size_t>(ple_size, beg + stripe);
+                    if (beg >= end) return;
+
+                    std::vector<uint8_t> buf(kReadChunk);
+                    std::vector<unsigned char> mc_vec(kPagesPerChunk + 1U, 0U);
+                    std::size_t off = beg;
+                    while (off < end) {
+                        if (stop_ple_warmup.load(std::memory_order_acquire) ||
+                            aborted.load(std::memory_order_acquire) ||
+                            g_shutdown_signal != 0) {
+                            aborted.store(true, std::memory_order_release);
+                            return;
+                        }
+                        const std::size_t to_read = std::min<std::size_t>(kReadChunk, end - off);
+                        bool all_resident = false;
+                        if (::mincore(const_cast<uint8_t*>(ple_base + off), to_read, mc_vec.data()) == 0) {
+                            const std::size_t npg = (to_read + 4095ULL) / 4096ULL;
+                            all_resident = true;
+                            for (std::size_t pg = 0U; pg < npg; ++pg) {
+                                if ((mc_vec[pg] & 1U) == 0U) {
+                                    all_resident = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (all_resident) {
+                            total_done.fetch_add(to_read, std::memory_order_relaxed);
+                            off += to_read;
+                            continue;
+                        }
+                        if (off + to_read < end) {
+                            const std::size_t next_ra = std::min<std::size_t>(kReadChunk, end - (off + to_read));
+                            (void)::readahead(ple_fd, static_cast<off64_t>(off + to_read), next_ra);
+                        }
+                        std::size_t done = 0U;
+                        while (done < to_read) {
+                            const ssize_t n = ::pread(ple_fd, buf.data() + done, to_read - done,
+                                                      static_cast<off_t>(off + done));
+                            if (n > 0) {
+                                done += static_cast<std::size_t>(n);
+                            } else if (n < 0 && errno == EINTR) {
+                                continue;
+                            } else {
+                                aborted.store(true, std::memory_order_release);
+                                return;
+                            }
+                        }
+                        total_done.fetch_add(done, std::memory_order_relaxed);
+                        off += done;
+                    }
+                };
+
+                std::thread workers[kNumWarmupThreads - 1U];
+                for (uint32_t w = 1U; w < kNumWarmupThreads; ++w) {
+                    workers[w - 1U] = std::thread(scan_stripe, w);
+                }
+                scan_stripe(0U);
+                for (auto& t : workers) {
+                    if (t.joinable()) t.join();
+                }
+
+                (void)::posix_fadvise(ple_fd, 0, static_cast<off_t>(ple_size), POSIX_FADV_RANDOM);
+                (void)::madvise(const_cast<uint8_t*>(ple_base), ple_size, MADV_RANDOM);
+                if (!aborted.load(std::memory_order_acquire)) {
+                    const double sec = std::chrono::duration<double>(
+                                           std::chrono::steady_clock::now() - tw0)
+                                           .count();
+                    const xcal::HostMemSnapshot h_after = xcal::read_host_mem();
+                    std::printf("[ple-warmup] warmed %.2f GiB in %.2fs (MemAvail=%.2f GiB)\n",
+                                static_cast<double>(total_done.load(std::memory_order_relaxed)) /
+                                    (1024.0 * 1024.0 * 1024.0),
+                                sec,
+                                static_cast<double>(h_after.mem_available_kib) / (1024.0 * 1024.0));
+                    std::fflush(stdout);
+                }
+            });
+        }
+    }
+
     // 5. Wait for SIGINT / SIGTERM
     while (g_shutdown_signal == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -231,6 +383,11 @@ int main(int argc, char** argv) {
     std::printf("\n[xcal-server] Signal %d received, shutting down gracefully...\n",
                 static_cast<int>(g_shutdown_signal));
     std::fflush(stdout);
+
+    stop_ple_warmup.store(true, std::memory_order_release);
+    if (ple_warmup_thread.joinable()) {
+        ple_warmup_thread.join();
+    }
 
     server.set_ready(false);
     server.stop();

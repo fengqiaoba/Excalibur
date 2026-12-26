@@ -334,6 +334,7 @@ public:
     void set_ready(bool ready) noexcept { ready_.store(ready, std::memory_order_release); }
     bool is_ready() const noexcept { return ready_.load(std::memory_order_acquire); }
     bool is_busy() const noexcept { return busy_.load(std::memory_order_acquire); }
+    uint32_t in_flight() const noexcept { return in_flight_.load(std::memory_order_acquire); }
     uint64_t completed_requests() const noexcept {
         return completed_reqs_.load(std::memory_order_relaxed);
     }
@@ -359,6 +360,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> ready_{false};
     std::atomic<bool> busy_{false};
+    std::atomic<uint32_t> in_flight_{0};
     std::atomic<uint64_t> req_seq_{0};
     std::atomic<uint64_t> completed_reqs_{0};
 

@@ -5,8 +5,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -2218,7 +2221,229 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
         std::printf("  [PASS] [Stage 9.5 4L] Streaming /v1/completions CJK UTF-8 codepoint boundary + multi-char stop verified!\n");
     }
 
-    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A regressions passed!\n");
+    // [4M] GET /v1/status & /status: loading 200, auth 401/200, idle 0, lock-free <100ms queued in_flight==2 -> 0
+    {
+        class BlockingStatusBackend final : public InferenceBackend {
+        public:
+            std::mutex mu;
+            std::condition_variable cv;
+            bool entered_first = false;
+            bool release_all = false;
+
+            bool generate(const ChatGenerationRequest& req,
+                          const StreamEmitSink& sink,
+                          GenerationTimings* timings_out,
+                          std::string* err_out) override {
+                (void)err_out;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    entered_first = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&]() { return release_all; });
+                }
+                if (sink.on_text_piece) {
+                    (void)sink.on_text_piece("ok");
+                }
+                if (sink.on_token_id) {
+                    (void)sink.on_token_id(1);
+                }
+                timings_out->prompt_n =
+                    req.prompt_tokens.empty() ? 4U : static_cast<uint32_t>(req.prompt_tokens.size());
+                timings_out->prompt_tokens_total = timings_out->prompt_n;
+                timings_out->predicted_n = 1U;
+                return true;
+            }
+        } block_be;
+
+        const std::string test_key = "xcal-unit-status-key";
+        HttpServerConfig hcfg{};
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.model_id = "qwen4-status-test";
+        hcfg.owned_by = "excalibur-unit";
+        hcfg.api_key = test_key;
+        hcfg.max_concurrent_connections = 8;
+        hcfg.log_requests_stderr = false;
+
+        HttpServer srv;
+        std::string herr;
+        TEST_ASSERT(srv.start(hcfg, &block_be, nullptr, /*initial_ready=*/false, &herr),
+                    "4M: HttpServer::start failed");
+        const uint16_t port = srv.bound_port();
+        TEST_ASSERT(port > 0 && port != 18080, "4M: expected ephemeral port != 18080");
+
+        auto raw_status_get = [&](const std::string& path,
+                                  const std::string& extra_hdr,
+                                  int* out_code,
+                                  std::string* out_headers,
+                                  std::string* out_body,
+                                  double* out_ms) -> bool {
+            std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+            req.append(extra_hdr);
+            req.append("Connection: close\r\n\r\n");
+            const uint64_t t0 = monotonic_raw_ns();
+            std::string raw;
+            if (!send_raw_http(port, req, out_code, &raw)) return false;
+            if (out_ms != nullptr) {
+                *out_ms = static_cast<double>(monotonic_raw_ns() - t0) * 1e-6;
+            }
+            const std::size_t sep = raw.find("\r\n\r\n");
+            if (sep == std::string::npos) return false;
+            if (out_headers != nullptr) *out_headers = raw.substr(0, sep);
+            if (out_body != nullptr) *out_body = raw.substr(sep + 4U);
+            return true;
+        };
+
+        auto raw_authed_post = [&](const std::string& path,
+                                   const std::string& body,
+                                   int* out_code) -> bool {
+            std::string req = "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                              "Authorization: Bearer " + test_key + "\r\n"
+                              "Content-Type: application/json\r\n"
+                              "Content-Length: " + std::to_string(body.size()) + "\r\n"
+                              "Connection: close\r\n\r\n" + body;
+            return send_raw_http(port, req, out_code, nullptr);
+        };
+
+        // (1) & (2) Auth enforcement (no key / wrong key -> 401) and loading state (loaded==false -> 200)
+        int code = 0;
+        std::string hdrs, body;
+        double ms = 0.0;
+        TEST_ASSERT(raw_status_get("/v1/status", "", &code, &hdrs, &body, &ms) && code == 401,
+                    "4M: GET /v1/status without API key must return 401!");
+        TEST_ASSERT(raw_status_get("/v1/status", "Authorization: Bearer wrong-key\r\n", &code, &hdrs, &body, &ms) &&
+                        code == 401,
+                    "4M: GET /v1/status with wrong API key must return 401!");
+        TEST_ASSERT(raw_status_get("/status", "", &code, &hdrs, &body, &ms) && code == 401,
+                    "4M: GET /status without API key must return 401!");
+
+        const std::string auth_hdr = "Authorization: Bearer " + test_key + "\r\n";
+        TEST_ASSERT(raw_status_get("/v1/status", auth_hdr, &code, &hdrs, &body, &ms) && code == 200,
+                    "4M: GET /v1/status while loading must return HTTP 200 (not 503)!");
+        TEST_ASSERT(hdrs.find("Cache-Control: no-store") != std::string::npos &&
+                        hdrs.find("Content-Type: application/json") != std::string::npos,
+                    "4M: GET /v1/status missing Cache-Control: no-store or Content-Type: application/json!");
+        JsonValue jv;
+        std::string jerr;
+        TEST_ASSERT(parse_json(body, &jv, &jerr), jerr.c_str());
+        const JsonValue* act = jv.find("activity");
+        TEST_ASSERT(jv.get_bool("loaded", true) == false &&
+                        jv.get_string("model") == "qwen4-status-test" &&
+                        jv.get_string("owned_by") == "excalibur-unit" &&
+                        act != nullptr && act->is_object() &&
+                        act->get_int("in_flight", -1) == 0 &&
+                        act->get_bool("is_processing", true) == false,
+                    "4M: loading /v1/status payload mismatch!");
+
+        // Alias /status with x-api-key header
+        TEST_ASSERT(raw_status_get("/status", "x-api-key: " + test_key + "\r\n", &code, &hdrs, &body, &ms) &&
+                        code == 200 && parse_json(body, &jv, &jerr) && jv.get_bool("loaded", true) == false,
+                    "4M: GET /status alias with x-api-key failed!");
+
+        // (3) Ready + idle state
+        srv.set_ready(true);
+        TEST_ASSERT(raw_status_get("/v1/status", auth_hdr, &code, &hdrs, &body, &ms) && code == 200 &&
+                        parse_json(body, &jv, &jerr),
+                    "4M: GET /v1/status when ready+idle failed!");
+        act = jv.find("activity");
+        TEST_ASSERT(jv.get_bool("loaded", false) == true && act != nullptr &&
+                        act->get_int("in_flight", -1) == 0 &&
+                        act->get_bool("is_processing", true) == false,
+                    "4M: ready+idle /v1/status payload mismatch!");
+
+        // (4) Blocking request 1 (/v1/chat/completions) + queued request 2 (/v1/completions)
+        //     Verify lock-free <100ms status returning in_flight==2, is_processing==true, then clean 0!
+        int req1_status = 0;
+        int req2_status = 0;
+        std::thread t1([&]() {
+            (void)raw_authed_post("/v1/chat/completions",
+                                  "{\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+                                  &req1_status);
+        });
+        {
+            std::unique_lock<std::mutex> lk(block_be.mu);
+            const bool entered = block_be.cv.wait_for(
+                lk, std::chrono::seconds(5), [&]() { return block_be.entered_first; });
+            if (!entered) {
+                block_be.release_all = true;
+                block_be.cv.notify_all();
+                lk.unlock();
+                t1.join();
+                srv.stop();
+                TEST_ASSERT(false, "4M: timed out waiting for req1 to enter mock backend");
+            }
+        }
+
+        // Single active request -> in_flight == 1, is_processing == true
+        TEST_ASSERT(raw_status_get("/v1/status", auth_hdr, &code, &hdrs, &body, &ms) && code == 200 &&
+                        ms < 100.0 && parse_json(body, &jv, &jerr),
+                    "4M: GET /v1/status during req1 failed or exceeded 100ms!");
+        act = jv.find("activity");
+        TEST_ASSERT(act != nullptr && act->get_int("in_flight", -1) == 1 &&
+                        act->get_bool("is_processing", false) == true,
+                    "4M: expected in_flight==1 and is_processing==true during req1!");
+
+        // Launch 2nd queued request on /v1/completions (will block on infer_mu_)
+        std::thread t2([&]() {
+            (void)raw_authed_post("/v1/completions",
+                                  "{\"stream\":false,\"prompt\":[1,2,3],\"max_tokens\":4}",
+                                  &req2_status);
+        });
+        bool reached_two = false;
+        for (int iter = 0; iter < 400; ++iter) {
+            if (srv.in_flight() == 2U) {
+                reached_two = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        // Invalid request while queued must return 400 and MUST NOT inflate in_flight
+        int bad_status = 0;
+        const bool bad_ok = raw_authed_post("/v1/chat/completions", "{invalid_json", &bad_status);
+
+        // Lock-free status check while req1 holds infer_mu_ and req2 waits on infer_mu_
+        double q_ms = 9999.0;
+        const bool q_ok = raw_status_get("/v1/status", auth_hdr, &code, &hdrs, &body, &q_ms);
+
+        // Always unblock mock backend before asserting so threads never deadlock on failure
+        {
+            std::lock_guard<std::mutex> lk(block_be.mu);
+            block_be.release_all = true;
+        }
+        block_be.cv.notify_all();
+        t1.join();
+        t2.join();
+
+        TEST_ASSERT(reached_two, "4M: timed out waiting for queued req2 to raise in_flight to 2!");
+        TEST_ASSERT(bad_ok && bad_status == 400, "4M: malformed request while busy must return 400!");
+        TEST_ASSERT(q_ok && code == 200 && q_ms < 100.0 && parse_json(body, &jv, &jerr),
+                    "4M: lock-free GET /v1/status with 2 in-flight requests failed or exceeded 100ms!");
+        act = jv.find("activity");
+        TEST_ASSERT(jv.get_bool("loaded", false) == true && act != nullptr &&
+                        act->get_int("in_flight", -1) == 2 &&
+                        act->get_bool("is_processing", false) == true,
+                    "4M: expected in_flight==2 and is_processing==true with 1 active + 1 queued!");
+        TEST_ASSERT(req1_status == 200 && req2_status == 200,
+                    "4M: both unblocked requests must complete with HTTP 200!");
+
+        // After completion, in_flight must return cleanly to 0 and is_processing == false
+        TEST_ASSERT(raw_status_get("/v1/status", auth_hdr, &code, &hdrs, &body, &ms) && code == 200 &&
+                        parse_json(body, &jv, &jerr),
+                    "4M: post-completion GET /v1/status failed!");
+        act = jv.find("activity");
+        TEST_ASSERT(act != nullptr && act->get_int("in_flight", -1) == 0 &&
+                        act->get_bool("is_processing", true) == false &&
+                        srv.in_flight() == 0U,
+                    "4M: in_flight did not return cleanly to 0 after requests finished!");
+
+        srv.stop();
+        TEST_ASSERT(srv.in_flight() == 0U, "4M: in_flight non-zero after srv.stop()!");
+        std::printf("  [PASS] [4M] GET /v1/status (loading 200, auth 401/200, lock-free %.2f ms in_flight 0->1->2->0) verified!\n",
+                    q_ms);
+    }
+
+    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A + 4M regressions passed!\n");
     return true;
 }
 

@@ -1151,23 +1151,48 @@ bool send_all_nosig(int fd, const void* data, std::size_t len) noexcept {
     return true;
 }
 
+class InFlightGuard {
+public:
+    explicit InFlightGuard(std::atomic<uint32_t>& counter) noexcept : counter_(counter) {
+        counter_.fetch_add(1U, std::memory_order_acq_rel);
+    }
+    ~InFlightGuard() noexcept { release(); }
+
+    void release() noexcept {
+        if (active_) {
+            active_ = false;
+            counter_.fetch_sub(1U, std::memory_order_acq_rel);
+        }
+    }
+
+    InFlightGuard(const InFlightGuard&) = delete;
+    InFlightGuard& operator=(const InFlightGuard&) = delete;
+
+private:
+    std::atomic<uint32_t>& counter_;
+    bool active_ = true;
+};
+
 bool send_json_response(int fd,
                         int status_code,
                         std::string_view status_text,
                         std::string_view json_body,
-                        bool keep_alive) noexcept {
+                        bool keep_alive,
+                        bool no_store = false) noexcept {
     char hdr[512];
     const int hlen = std::snprintf(
         hdr,
         sizeof(hdr),
         "HTTP/1.1 %d %.*s\r\n"
         "Content-Type: application/json; charset=utf-8\r\n"
+        "%s"
         "Content-Length: %zu\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Connection: %s\r\n\r\n",
         status_code,
         static_cast<int>(status_text.size()),
         status_text.data(),
+        no_store ? "Cache-Control: no-store\r\n" : "",
         json_body.size(),
         keep_alive ? "keep-alive" : "close");
     if (hlen <= 0 || !send_all_nosig(fd, hdr, static_cast<std::size_t>(hlen))) {
@@ -2137,6 +2162,8 @@ bool HttpServer::start(const HttpServerConfig& cfg,
     }
 
     listen_fd_.store(fd, std::memory_order_release);
+    busy_.store(false, std::memory_order_release);
+    in_flight_.store(0U, std::memory_order_release);
     ready_.store(initial_ready, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     try {
@@ -2202,6 +2229,8 @@ void HttpServer::stop() noexcept {
             w->th.join();
         }
     }
+    busy_.store(false, std::memory_order_release);
+    in_flight_.store(0U, std::memory_order_release);
     bound_port_ = 0;
 }
 
@@ -2405,6 +2434,31 @@ void HttpServer::handle_connection(int client_fd) {
         }
 
         if (raw_req.method == "GET" &&
+            (raw_req.path == "/v1/status" || raw_req.path == "/status")) {
+            const bool loaded = is_ready();
+            const uint32_t inflight = in_flight();
+            const bool processing = (inflight > 0U) || is_busy();
+            std::string body;
+            body.reserve(160U + cfg_.model_id.size() + cfg_.owned_by.size());
+            body.append("{\"loaded\":");
+            body.append(loaded ? "true" : "false");
+            body.append(",\"model\":\"");
+            json_escape_append(&body, cfg_.model_id);
+            body.append("\",\"owned_by\":\"");
+            json_escape_append(&body, cfg_.owned_by);
+            body.append("\",\"activity\":{\"in_flight\":");
+            body.append(std::to_string(inflight));
+            body.append(",\"is_processing\":");
+            body.append(processing ? "true" : "false");
+            body.append("}}");
+            if (!send_json_response(client_fd, 200, "OK", body, keep_alive, /*no_store=*/true)) {
+                break;
+            }
+            if (!keep_alive) break;
+            continue;
+        }
+
+        if (raw_req.method == "GET" &&
             (raw_req.path == "/v1/models" || raw_req.path == "/models")) {
             if (!is_ready()) {
                 (void)send_openai_error(client_fd,
@@ -2537,6 +2591,7 @@ void HttpServer::handle_connection(int client_fd) {
                 continue;
             }
 
+            InFlightGuard in_flight_guard(in_flight_);
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             const bool init_thinking = (chat_req.resolved_reasoning_effort != "off");
 
@@ -2654,6 +2709,7 @@ void HttpServer::handle_connection(int client_fd) {
                     }
                     (void)send_sse_event("", fin, nullptr);
                     (void)send_sse_event("", "", &timings);
+                    in_flight_guard.release();
                     static constexpr char kDone[] = "data: [DONE]\n\n";
                     (void)send_all_nosig(client_fd, kDone, sizeof(kDone) - 1U);
                     if (cfg_.log_requests_stderr) {
@@ -2693,6 +2749,7 @@ void HttpServer::handle_connection(int client_fd) {
                 busy_.store(false, std::memory_order_release);
             }
             if (!gen_ok) {
+                in_flight_guard.release();
                 (void)send_openai_error(client_fd,
                                         500,
                                         "Internal Server Error",
@@ -2765,6 +2822,7 @@ void HttpServer::handle_connection(int client_fd) {
                 std::fprintf(stderr, "[xcal-server] %s\n", line.c_str());
             }
             completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
+            in_flight_guard.release();
             if (!send_json_response(client_fd, 200, "OK", resp, keep_alive)) break;
             if (!keep_alive) break;
             continue;
@@ -2934,6 +2992,7 @@ void HttpServer::handle_connection(int client_fd) {
                 continue;
             }
 
+            InFlightGuard in_flight_guard(in_flight_);
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             auto is_stop_token_id = [&](int32_t tok) noexcept -> bool {
                 for (int32_t sid : comp_req.stop_token_ids) {
@@ -3074,6 +3133,7 @@ void HttpServer::handle_connection(int client_fd) {
                                           ? "length"
                                           : "stop";
                     (void)send_comp_sse("", fin, &timings);
+                    in_flight_guard.release();
                     const char done_msg[] = "data: [DONE]\n\n";
                     (void)send_all_nosig(client_fd, done_msg, sizeof(done_msg) - 1U);
                     completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
@@ -3135,6 +3195,7 @@ void HttpServer::handle_connection(int client_fd) {
                 busy_.store(false, std::memory_order_release);
             }
             if (!gen_ok) {
+                in_flight_guard.release();
                 (void)send_openai_error(client_fd,
                                         500,
                                         "Internal Server Error",
@@ -3168,6 +3229,7 @@ void HttpServer::handle_connection(int client_fd) {
             append_usage_and_timings_json(&resp, timings);
             resp.push_back('}');
             completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
+            in_flight_guard.release();
             if (!send_json_response(client_fd, 200, "OK", resp, keep_alive)) break;
             if (!keep_alive) break;
             continue;

@@ -559,3 +559,22 @@
 | **290K** (`288,534 tok`) | `52.2–59.4 tok/s`, `pf 87.4s`, `944.7 majflt/s` | `78,783.6 ms` (**`3,662.4`**, `-8.6s`) | **`70.87 tok/s`** (`+19–36%`) | **`0.1`** / **`3.4`** | **`0` (`0.00/s`)** |
 
 - **落盘证据路径**：`/data/Excalibur/logs/m10_2_temp_mtp_{g1_cmake,g1_build,g1_ldd,g1_kernels,g1_sha256,g2_foundations,g2_vision,g2_hydration_int8,g2_e2e_mtp,g3_r1_srv,g3_r1_ab,g3_r2_srv,g3_r2_ab,g4_srv,g4_v2_5tier}.log`。
+---
+
+### 2026-12-26 Excalibur 服务端补齐 `GET /v1/status` 与精确 `in_flight_` 排队计数（**ALL PASS & 现网平滑上线**）
+- **改动文件（零热路径侵入，未触碰任何 HIP 核 / Engine / MTP / PrefixCache / `ai_gateway.py`）**：
+  1. `include/xcal/http_server.hpp`：新增 `std::atomic<uint32_t> in_flight_{0}` 与 `uint32_t in_flight() const noexcept`（纯 `acquire` 原子读）。
+  2. `src/server/http_protocol.cpp`：
+     - 新增 RAII `InFlightGuard`（构造 `fetch_add(1U, acq_rel)`，完成/析构 `fetch_sub(1U, acq_rel)`，且在 `HttpServer::start()` / `stop()` 清零），挂接在 `POST /v1/chat/completions`（含 `/chat/completions`）与 `POST /v1/completions`（含 `/completions`）通过请求/上下文校验后、`infer_mu_` 加锁之前，精确覆盖「执行中 + 排队等锁」总请求数；
+     - 在 API Key 鉴权之后、未就绪 503 门禁之前新增 `GET /v1/status`（兼容 `GET /status`），无锁纯原子读（绝不碰 `infer_mu_`），无论 `is_ready()` 真假均返回 `HTTP 200 OK`、`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store` 与标准载荷 `{"loaded":<bool>,"model":"<model_id>","owned_by":"<owned_by>","activity":{"in_flight":<u32>,"is_processing":<bool>}}`。
+  3. `tests/test_server_hydration.cpp`：新增离线单测 **`Test 4M`**（临时端口 + Blocking Mock Backend），覆盖未就绪 `200 / loaded=false`、鉴权 `401/200`（含 `/status` 与 `Cache-Control: no-store`）、空闲 `in_flight=0`、阻塞 1 路 + 排队 1 路并发期间 `< 100 ms` 无锁返回 `in_flight=2 & is_processing=true`、畸形请求 `400` 不虚增及释放后精确归零 `0`。
+- **构建、硬件门禁与离线单测验证（100% PASS）**：
+  - **Gate 1**：ROCm 10.2 增量编译 **`WARN_OR_ERR = 0`**；`ldd build/xcal-server` 100% `/opt/rocm/core-10.2/`（`ROCM71_LEAKS = 0`）；`/tmp` 副本 ELF 扫描 15 个内嵌对象 **`352/352` 核 `ScratchSize == 0 & Spill == 0`**；新锁定 `build/xcal-server` SHA-256：`65eff9082f4eb0e9c22b36fcda0e9599e66b4c1acf4b4fbed82389a779396f22`。
+  - **离线回归**：`test_server_hydration --kv int8`（`RC = 0`，`4M` 锁竞争态 `/v1/status` 响应 `0.08 ms`，`GTT = 30.26 MiB`，`VmSwap = 0 kB`）与 `test_server_hydration --kv fp16`（`RC = 0`，`4M` 锁竞争态响应 `0.09 ms`，`GTT = 30.26 MiB`，`VmSwap = 0 kB`）全部 PASS。
+- **平滑切服与现网三路径实测（零凭据打印）**：
+  - `excalibur-qwen4-512k.service` 平滑重启就绪：`hot_experts = 3,274`、`[ple-warmup] warmed 20.27 GiB in 8.51s`、`GTT = 41.33 MiB (< 64 MiB)`、`VmSwap = 0 kB`，`excalibur-qwen4-512k` / `excalibur-media` / `ai-gateway` 三服务均 `active` + `enabled`；
+  - 174,917 tok 真实长推理期间实测三路径无锁 `0.2–2.4 ms` 精确报 `in_flight: 1, is_processing: true`，完成后精确归零：
+    - 本机 `http://127.0.0.1:18080/v1/status`：无 Key `401`，带 Key `200`（`0.1 ms`，`Cache-Control: no-store`，`loaded: true, in_flight: 0, is_processing: false`）；
+    - 局域网免 Key `http://192.168.50.104:8080/v1/status`：无 Key `200`（`1.4 ms`，`Cache-Control: no-store`，`loaded: true, in_flight: 0, is_processing: false`）；
+    - 公网 `https://ai.laonr.cn/v1/status`：无 Key `401`，带 Key `200`（`1156.4 ms`，`Cache-Control: no-store`，`loaded: true, in_flight: 0, is_processing: false`）。
+- **落盘证据路径**：`/data/Excalibur/logs/v1_status_{build,ldd,kernels,sha256,test_int8,test_fp16,verify}.log`。

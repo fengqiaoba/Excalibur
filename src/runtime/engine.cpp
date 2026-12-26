@@ -6430,7 +6430,9 @@ bool Engine::encode_image_rgb(const VisionRgbImage& rgb,
     }
 
     const uint32_t borrow_start = total_slots - need_slots;
+    const auto t_evict0 = std::chrono::steady_clock::now();
     (void)impl_->expert_cache_.evict_slots_at_or_above(borrow_start);
+    const auto t_evict1 = std::chrono::steady_clock::now();
     void* d_borrow_base =
         impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(borrow_start));
     const std::size_t d_borrow_bytes =
@@ -6441,16 +6443,21 @@ bool Engine::encode_image_rgb(const VisionRgbImage& rgb,
     const std::size_t h_bounce_bytes = impl_->shared_dma_ring_.capacity();
 
     const bool ok = impl_->vision_encoder_.encode_rgb_on_borrowed_vram(
-        rgb, d_borrow_base, d_borrow_bytes, h_bounce, h_bounce_bytes, stream, out, err_out);
+        rgb, d_borrow_base, d_borrow_bytes, h_bounce, h_bounce_bytes, stream, out, err_out,
+        impl_->expert_cache_.sdma_stream());
 
     (void)hipStreamSynchronize(stream);
     // Immediately restore all borrowed tail slots -> 0 permanent VRAM slots lost!
+    const auto t_refill0 = std::chrono::steady_clock::now();
     (void)impl_->expert_cache_.refill_evicted_tail_slots(
         &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
     (void)impl_->expert_cache_.acquire_coherence_on_stream(stream);
+    const auto t_refill1 = std::chrono::steady_clock::now();
 
     if (ok) {
         out->borrowed_vram_slots = need_slots;
+        out->refill_ms = std::chrono::duration<double, std::milli>(t_evict1 - t_evict0).count() +
+                         std::chrono::duration<double, std::milli>(t_refill1 - t_refill0).count();
     }
     return ok;
 }

@@ -7,7 +7,7 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`Stage 6 · R5-a（CachedTTFT4 极速优化 + 短侧请求防驱逐 + NVMe 30G LRU 磁盘配额）DONE`（`CachedTTFT4` 从 `0.158 s` 压降至 `0.110 s` [-30.4%，大幅反超 Strata `0.144 s` -23.6%]；`170K/290K T2` 命中 `pf_ms` 从 `634/586 ms` 降至 `558/542 ms` [-12.0%/-7.5%]、`290K T3` `418 → 392 ms`；冷态 4K/12K/32K/170K/290K Prefill `3,474/4,031/4,073/3,940/3,839 tok/s` 全线持平或更快；`PASS2_HOT SrvDec 100.28–100.40 tok/s` [逐 step `eng` 持平或快于 `ec78f2c`，`turn2_reuse +14.0 tok/s`]；新增 `<512 tok` 短侧请求防驱逐 `>=4096` 长会话护航与 `XCAL_MAX_NVME_CACHE_GB=30` / `--max-cache-disk-gb` `O_NOFOLLOW` 自动 LRU 清理；`test_server_hydration --kv int8/fp16` 全 `RC=0` [含 4A + 新增 4G/4H/4I]；`qwen4_ab_r2` 独立重启 10/10 跨重启逐比特 SHA 一致、`stress_dilution_cache.py` 5/5 PASS [`ALL_3_FACTS=True`]；0 槽损失 `3,274==3,274`、0 警告、0 ROCm 7.1 串库、`327/327` `gfx1101` 内核 `ScratchSize=0`、峰值 `GTT 41.33 MiB < 64 MiB`、`VmSwap=0 kB`、`16500/16500` 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
+- **当前活跃里程碑**：**`Stage 6 · R5-b（M8.1-Vision 视觉编码前向加速）DONE`（512×384 视觉编码耗时从 `346.79 ms` 压降至 `41.89 ms` [`8.28×` / `-87.9%`，`refill=3.51 ms`]，448×448 从 `361.03 ms` 压降至 `35.30 ms` [`10.23×` / `-90.2%`，`refill=3.31 ms`，距 PCIe 4.0 x16 857.6 MiB 物理极限 `32.6 ms` 仅 `2.7 ms`]；实现 Wave32 FP16-WMMA FlashAttention-2 `d_head=72` [`111.9 → 4.26 ms`, `26.3×`] + XOR-Swizzled Wave32 BF16-WMMA 融合 Epilogue GEMM [`107.4 → 21.59 ms`, `5.0×`] + 共享 sincos 2D Vision RoPE [`1.57 → 0.37 ms`, `4.2×`] + 2 MiB THP 权重池直通 SDMA 与复用原 `58.54 MiB` 借槽空间双缓冲零增量层间重叠 [`~124 ms` 串行搬运完全与 27 层 GPU 计算并行]；`--vision dynamic` 严守 0 常驻热专家槽损失 [`3,367 == 3,367`，借槽 `25` 槽 `77.90 MiB` 零增量]、对拍 Avalon CPU FP32 精度不降反升 [`Img1 cos=0.99995533, rel_L2=9.457e-3` / `Img2 cos=0.99996546, rel_L2=8.316e-3`] 且两图 E2E 与服务端 HTTP PNG/WebP 100% 精准识图；`test_server_hydration --kv int8` `RC=0`、0 编译警告、0 ROCm 7.1 串库、`333/333` `gfx1101` 内核 `ScratchSize=0 / Spill=0`、峰值 `GTT 41.33 MiB < 64 MiB`、`VmSwap=0 KiB`、`16500/16500` 巨页空闲）**（**M8.1 / 128 GB 扩容档暂缓搁置**）
 - **锁定硬件基线（唯一交付档位）**：**96 GB DDR4-2666**（`MemTotal = 91.873 GiB`，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`59.646 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=1`, 16 GiB ReBAR)** + **i5-14600KF (`6P+8E`)**
 - **目标主机与工具链**：`fengqiao@ssh.laonr.cn`（本机目录 `/data/Excalibur` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：`/data/Avalon-latest`（`llama.cpp` `qwen4exp`，commit `2d0c982a46b9`）
@@ -454,3 +454,30 @@
   - **Unit Tests（安全与回归）**：`./build/test_server_hydration --kv int8` 与 `--kv fp16` 全 **`RC=0`**（含 Stage 1 Test 4A 跨会话零污染、Stage 3.5 双精度过滤，及新增 R5-a Test **4G** 短侧请求防驱逐、**4H** NVMe LRU 清理与符号链接安全、**4I** 异步 Host KV 回填与屏障；`GTT=30.26 MiB`, `VmSwap=0 kB`）。
   - **Gate 2 & 3（服务态双基准）**：`qwen4_ab_r2` 独立重启 **20/20 PASS + 10/10 跨重启逐比特 SHA 一致**（`R1_vs_R3=10/10, R1_vs_R4=10/10, R3_vs_R4=10/10`）；`stress_dilution_cache.py` 170K/290K **5/5 PASS (`strict=True`, `ALL_3_FACTS=True`)**；停服清盘后 `HugePages_Free = 16500/16500`、`VmSwap = 0 kB`。
 - **落盘证据路径**：`logs/r5a_cache_ttft_gate1_{build,ldd,sha256,scratch}.log`、`logs/r5a_cache_ttft_unit_{int8,fp16}.log`、`logs/r5a_cache_ttft_ab_{r1,r3,r4}{,_srv}.log`、`logs/r5a_cache_ttft_stress{,_srv}.log`。
+
+### 3.13 Stage 6 · R5-b：M8.1-Vision 视觉编码前向加速（DONE）
+
+- **基线瓶颈拆解（`43cc84e`，`rocprofv3 --kernel-trace --memory-copy-trace --stats`，Img1 `512×384` `encode = 346.79 ms` / `preproc = 0.73 ms`）**：
+  1. **`k_vision_attn_fa2_d72_f32`（单 Query/Wave 逐 Key 标量在线 Softmax + `expf`）**：**`111.9 ms`**（`32.3%`，单层 `4.14 ms`，头号 GPU 瓶颈）；
+  2. **`k_vision_gemm_tiled<true,*>`（非 WMMA `64×64×16` 标量 FMA BF16 GEMM）**：**`107.4 ms`**（`31.0%`，覆盖 27 层 `QKV/AttnOut/FFN_up/FFN_down` 与 Merger `mm.0/mm.2`）；
+  3. **Host→VRAM `bounced_h2d` 857.6 MiB 串行单核 `memcpy` + 115 次 `hipStreamSynchronize`**：**`~124 ms`**（`35.8%`，与 GPU 计算零重叠）；
+  4. **RoPE (`1.57 ms`) + LayerNorm (`0.79 ms`) + Patch/PosEmb (`0.24 ms`) + CPU 预处理 (`0.73 ms`)**：仅 `3.3 ms`。
+- **核心工程优化（`include/xcal/vision.hpp`, `src/hip/vision_vit.hip`, `src/runtime/vision_encoder.cpp`, `src/runtime/engine.cpp`, `tests/test_vision_parity.cpp`）**：
+  1. **Wave32 FP16-WMMA FlashAttention-2 (`d_head=72`, `k_vision_attn_fa2_d72_wmma_f16`)**：`BM=64`（4 Waves/Block × 16Q/Wave）× `BN=32` Keys，72 维零填充至 80（`5×16` WMMA Tile），16-lane 子波蝴蝶规约 + 硬件 `exp2f` 整块在线 Softmax，无 Bank 冲突 LDS（`17.1 KiB`），FP32 Softmax/累加，**`VGPR=194, ScratchSize=0, Spill=0`** — 单图 FA-2 耗时 **`111.9 ms → 4.26 ms`（`26.3×`）**。
+  2. **XOR-Swizzled 双缓冲 Wave32 BF16-WMMA 融合 Epilogue GEMM (`k_vision_gemm_wmma_bf16`)**：`128×128×32`（大矩阵）与 `64×64×32`（小/窄矩阵）双模板，FP32 输入加载时 RNE 转 BF16、FP32 累加直出 + 融合 `bias / bias+GELU / bias+residual` Epilogue，原生支持 `K % 8 == 0`（含 `FFN_down K=4304`），**`ScratchSize=0, Spill=0`** — 单图 GEMM 总耗时 **`107.4 ms → 21.59 ms`（`5.0×`）**；同步优化 `k_vision_rope_2d_qkv_f32` 单次 `sincosf` + `exp2f` 复用跨全部 16 头与 Q/K（**`1.57 → 0.37 ms`, `4.2×`**）。
+  3. **2 MiB THP 权重池直通 SDMA + 零新增借槽双缓冲层间重叠**：
+     - `patch_blob` / 27 层 `layer_blobs` / `merger_blob` 使用普通可分页 `2 MiB` 对齐 + `MADV_HUGEPAGE`（`ThpHostBuffer`，0 静态巨页、0 额外 GTT），实测 `hipMemcpyAsync` 经 ROCm 10.2 既有 8 MiB 内环直达 **`27.62 GB/s`（`32.57 ms / 858 MiB`）**，消除 CPU `memcpy` 与 DDR4 3.5× 带宽放大；
+     - 利用原 `weight_slab_bytes() = 58.54 MiB`（`merger_blob`）天然容纳 `2 × 29.10 MiB = 58.19 MiB` 两层 ViT 权重块，通过 `ExpertCache::sdma_stream()` 与 `stream_compute_` 乒乓事件同步，实现 **Layer `L+1` H2D 与 Layer `L` GPU 计算 100% 重叠且借槽数 0 增长（仍为 `25` 槽 / `77.90 MiB`）**；并在 `VisionEncodedImage` 新增轻量 `refill_ms` 记录借还槽总开销（`3.31–3.51 ms`）。
+- **`43cc84e` 基线 vs `R5-b` 实测对照表（锁定二进制 `build/xcal-server` SHA-256 `08a6fd55d8dc0267`）**：
+
+| 指标项 | `43cc84e` 基线 | `R5-b` 实测 | 净变化 / 门禁结论 |
+|---|---:|---:|---|
+| **Img1 (`512×384`) `encode_ms` (`preproc` / `refill`)** | `346.79 ms` (`0.73 ms`) | **`41.89 ms`** (`0.78 ms` / **`3.51 ms`**) | **`8.28×` 加速（`-87.9%`，远超 `<150 ms` & `<80 ms`）** |
+| **Img2 (`448×448`) `encode_ms` (`preproc` / `refill`)** | `361.03 ms` (`0.75 ms`) | **`35.30 ms`** (`0.81 ms` / **`3.31 ms`**) | **`10.23×` 加速（`-90.2%`，距 PCIe 物理下限仅 `2.7 ms`）** |
+| **Img1 对拍 Avalon CPU FP32 (`cos` / `rel_L2`)** | `0.99993136` / `1.172e-2` | **`0.99995533` / `9.457e-3`** | 精度优于基线（`>= 0.9999` PASS） |
+| **Img2 对拍 Avalon CPU FP32 (`cos` / `rel_L2`)** | `0.99997255` / `7.421e-3` | **`0.99996546` / `8.316e-3`** | `>= 0.9999` & `<= 2e-2` PASS |
+| **常驻热专家槽位 (`Vision=OFF == Dynamic == Post`)** | `3,367 == 3,367` | **`3,367 == 3,367`** (`borrowed=25`, `77.90 MiB`) | **0 槽损失 / 0 额外借槽 PASS** |
+| **构建 / `ldd` / `ScratchSize` / 峰值 `GTT` / `VmSwap`** | 0 warn / 0 串库 / `327=0` / `41.33 MiB` / `0` | **0 warn / 0 串库 / `333/333=0` / `41.33 MiB` / `0 KiB`** | Gate 1 100% PASS |
+| **HTTP 多模态冒烟 (PNG + WebP) & 纯文本回归** | — | **HTTP 200 双图精准识字/颜色/象限 + `test_server_hydration --kv int8 RC=0`** | Gate 3 & 4 100% PASS，退出 `16500/16500` 巨页空闲 |
+
+- **落盘证据路径**：`logs/r5b_vision_accel_{baseline,build,ldd,kernels,sha,g2_base,g2_parity,g3_srv,g4_hydration_int8}.log`。

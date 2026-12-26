@@ -287,11 +287,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         const uint32_t active_after_enc = eng.expert_cache().active_resident_count();
-        std::printf("  [encode] resized=%ux%u grid=%ux%u n_tokens=%u borrowed_slots=%u peak_vram=%.2f MiB preproc=%.2f ms encode=%.2f ms | active_slots_after=%u\n",
+        std::printf("  [encode] resized=%ux%u grid=%ux%u n_tokens=%u borrowed_slots=%u peak_vram=%.2f MiB preproc=%.2f ms encode=%.2f ms refill=%.2f ms | active_slots_after=%u\n",
                     enc.resized_width, enc.resized_height, enc.grid_x, enc.grid_y, enc.n_tokens,
                     enc.borrowed_vram_slots,
                     static_cast<double>(enc.peak_vram_bytes) / (1024.0 * 1024.0),
-                    enc.preprocess_ms, enc.encode_ms, active_after_enc);
+                    enc.preprocess_ms, enc.encode_ms, enc.refill_ms, active_after_enc);
         if (active_after_enc != dyn_active_before) {
             std::fprintf(stderr, "FAIL: ExpertCache slots leaked after encode (%u != %u)\n",
                          active_after_enc, dyn_active_before);

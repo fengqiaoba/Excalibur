@@ -89,6 +89,7 @@ struct VisionEncodedImage {
     std::vector<float> embeddings;  // [n_tokens, proj_dim] FP32
     double preprocess_ms = 0.0;
     double encode_ms = 0.0;
+    double refill_ms = 0.0;
     uint32_t borrowed_vram_slots = 0;
     std::size_t peak_vram_bytes = 0;
 
@@ -188,6 +189,7 @@ public:
     // Encodes an RGB image using caller-supplied transient VRAM slice [d_vram_base, d_vram_bytes)
     // (borrowed from ExpertCache tail slots by Engine) and optional pinned bounce buffer
     // (shared_dma_ring_host_base) so zero hipMalloc and zero extra GTT occur.
+    // Optional `copy_stream` enables per-layer H2D/compute overlap on dedicated SDMA stream.
     bool encode_rgb_on_borrowed_vram(const VisionRgbImage& rgb,
                                      void* d_vram_base,
                                      std::size_t d_vram_bytes,
@@ -195,7 +197,8 @@ public:
                                      std::size_t h_pinned_bounce_bytes,
                                      hipStream_t stream,
                                      VisionEncodedImage* out,
-                                     std::string* err_out = nullptr) const;
+                                     std::string* err_out = nullptr,
+                                     hipStream_t copy_stream = nullptr) const;
 
 private:
     struct Impl;

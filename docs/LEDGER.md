@@ -578,3 +578,38 @@
     - 局域网免 Key `http://192.168.50.104:8080/v1/status`：无 Key `200`（`1.4 ms`，`Cache-Control: no-store`，`loaded: true, in_flight: 0, is_processing: false`）；
     - 公网 `https://ai.laonr.cn/v1/status`：无 Key `401`，带 Key `200`（`1156.4 ms`，`Cache-Control: no-store`，`loaded: true, in_flight: 0, is_processing: false`）。
 - **落盘证据路径**：`/data/Excalibur/logs/v1_status_{build,ldd,kernels,sha256,test_int8,test_fp16,verify}.log`。
+
+---
+
+### 3.18 M10.3：多轮 MTP 连续性修复、思考默认采样与原生 GPU 惩罚项（基线 `ac22d9b`，独立验收 **ALL PASS & 现网无缝上线**）
+
+- **改动范围（Commit `ac22d9b`，9 文件）**：
+  - `include/xcal/{gpu_sampler,mtp_drafter,server_backend}.hpp`、`src/hip/gpu_sampler.hip`、`src/runtime/mtp_drafter.cpp`、`src/server/{http_protocol,server_backend}.cpp`、`tests/{test_runtime_foundations,test_server_hydration}.cpp`；
+  - 核心修复：① 修复多轮 Fast Path 1 / Checkpoint 捕获前 `MtpDrafter::flush_catchup_kv()` 漏刷导致 Turn 2+ 掉回 `run_decode_no_mtp` 速度暴跌；② 对齐官方 Qwen4 模板默认 `preserve_thinking = false`（剥离跨轮历史 `<think>`，保留轮内工具思考），并在思考模式下省略 `temperature` 时自动填充 `T=0.6, top_p=0.95, top_k=20, presence_penalty=0.5`（显式 `temperature=0` 保持严格贪婪零回归）；③ 原生 GPU Wave32 `presence / frequency / repeat` 惩罚计数与采样/拒绝校验合入 MTP 管线（`allow_mtp_with_penalties=true`）。
+- **锁定二进制指纹（全程零重编、写测解耦校验一致）**：
+  - `build/xcal-server` SHA-256：`477a01f5541cb2e5060143f3434524fb5962af3ea714b2f7bc7c0d5b2201c85b`
+- **Gate 1–2（构建、硬件红线与 5 项核心 C++ 单测，100% PASS）**：
+  - **Gate 1**：`WARN_OR_ERR = 0`；`ldd build/xcal-server` 100% `/opt/rocm/core-10.2/`（`ROCM71_LEAKS = 0`）；15 个 AMDGPU ELF 共 **`353/353` `gfx1101` 内核 `ScratchSize == 0 & Spill == 0`**。
+  - **Gate 2（5/5 `RC = 0`）**：`test_runtime_foundations`（含 **M10.3 Gate E-Pen** `presence+freq+repeat` `dist_err=2.98e-08, resid_err=5.96e-08, suffix_err=5.96e-08 < 1e-5`，`GTT=41.32 MiB`, `VmSwap=0 kB`）、`test_server_hydration --kv int8` & `--kv fp16`（全 PASS 含 **4N / M10.3** `preserve_think=false` / 思考默认 vs `T=0` / 3 轮 Fast Path 1 MTP 连续性，`GTT=31.28 MiB`）、`test_vision_parity`（`active_slots=3367/3367`, Img1 `41.74 ms`, Img2 `35.23 ms`, `GTT=41.33 MiB`）、`test_e2e_mtp --kv int8`（`1280/1280` `20/20` 双模 + `1,000` 步 0 脏位回滚 `rn_rel_L2=0.000e+00`, `peak_GTT=41.33 MiB`, `VmSwap=0 kB`）。
+- **Gate 3（`qwen4_ab_r2` 连续 2 遍独立冷启停，`deploy/excalibur.conf`，100% PASS）**：
+  - **`R1 == R2` `10/10`（`20/20`）SHA-256 100% 逐比特一致，且与 `dc765d7` (`M10.2`) `10/10` 100% 逐比特一致**；`hot_experts = 3,274`、`eg = 0`、`peak_GTT = 41.33 MiB < 64 MiB`、`VmSwap = 0 kB`：
+    - **R1**：`PASS1 PF4 = 2980.31` (`4K=3473.93 / 12K=4030.05 / 32K=4073.33`), `SrvDec = 86.84`；`PASS2 CachedTTFT4 = 0.110 s`, **`SrvDec = 100.18 tok/s`** (`4K=102.26 / 12K=113.60 / 32K=89.95`)；
+    - **R2**：`PASS1 PF4 = 2976.37` (`4K=3462.63 / 12K=4027.49 / 32K=4068.66`), `SrvDec = 86.92`；`PASS2 CachedTTFT4 = 0.109 s`, **`SrvDec = 100.22 tok/s`** (`4K=102.17 / 12K=113.87 / 32K=90.07`)。
+- **Gate 4A（真实 5 轮多轮续聊 × 2 模式 + Fast Path 1 3 轮活 KV 续聊，100% PASS）**：
+  - 服务端日志核验：**Mode A (5/5) + Mode B (5/5) + Bonus FP1 (3/3) 全部 `13/13` 命中 `[mtp-prof]`（`0` 轮掉回 `run_decode_no_mtp`，`eg = 0`，`peak_GTT = 41.33 MiB`，`VmSwap = 0 kB`）**：
+
+| 模式 / 轮次 | `prompt_tokens` | `cached` | `gen` | MTP 状态 / 接受率 | Decode (`tok/s`) |
+|---|---:|---:|---:|---|---:|
+| **Mode A (`T=0.0`)** T1 / T2 / T3 / T4 / T5 | `128 / 447 / 752 / 1063 / 1359` | `0 / 0 / 440 / 748 / 1056` | `512 × 5` | **5/5 ON** (`58.6% / 65.1% / 70.6% / 61.1% / 67.2%`) | `68.50 / 88.40 / 87.40 / 84.80 / 85.10` |
+| **Mode B (M10.3 默认)** T1 / T2 / T3 / T4 / T5 | `130 / 449 / 755 / 1067 / 1362` | `0 / 0 / 444 / 748 / 1060` | `512 × 5` | **5/5 ON** (`57.2% / 62.1% / 71.0% / 58.2% / 60.3%`) | `80.80 / 80.90 / 85.90 / 81.50 / 76.00` |
+| **Bonus FP1 (`no-think, T=0`)** T1 / T2 / T3 | `112 / 497 / 869` | `0 / 431 / 816` | `320 × 3` | **3/3 ON** (`61.8% / 65.2% / 69.8%`) | `87.70 / 96.50 / 90.80` |
+
+- **Gate 4B（C36 同构多轮长 `<think>` 犹豫历史受控 A/B 对照，`max_tokens = 4096`，100% PASS）**：
+
+| 对照组 | `prompt_tokens` | `gen_tokens` | `<think>` 字符数 | `reconsider` | `finish_reason` | MTP / 接受率 | Decode (`tok/s`) / `wall` |
+|---|---:|---:|---:|---:|---|---|---:|
+| **A：旧默认** (`preserve_thinking=true, T=0, pp=0`) | `3,218` | `392` | `519` | `0` | `stop` | **ON** (`76.2%`) | `85.40` / `5.74 s` |
+| **B：M10.3 新默认** (省略参数，自动剥离历史+思考默认采样) | **`465` (`-85.5%`)** | **`344`** | **`279` (`-46.2%`)** | **`0`** | **`stop`** | **ON** (`73.8%`) | **`95.50` (`+11.8%`)** / **`4.45 s` (`-22.5%`)** |
+| **C：消融仅剥离** (`preserve_thinking=false, T=0, pp=0`) | `464` | `440` | `495` | `0` | `stop` | **ON** (`70.3%`) | `110.60` / `4.82 s` |
+
+- **落盘证据路径**：`/data/Excalibur/logs/m10_3_fix_g{1,2}_*.log`、`/data/Excalibur/logs/m10_3_verify_g3_r{1,2}{,_srv,_mon}.log`、`/data/Excalibur/logs/m10_3_verify_g4_{server,report,mon}.log`。

@@ -1014,21 +1014,27 @@ void PrefixCache::enforce_nvme_budget_locked(const std::string& protect_path) {
             break;
         }
         struct stat vst{};
-        if (::fstatat(dfd, victim->name.c_str(), &vst, AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISREG(vst.st_mode)) {
-            (void)::unlinkat(dfd, victim->name.c_str(), 0);
+        bool unlinked = false;
+        const int st_rc = ::fstatat(dfd, victim->name.c_str(), &vst, AT_SYMLINK_NOFOLLOW);
+        if (st_rc != 0) {
+            unlinked = (errno == ENOENT);
+        } else if (S_ISREG(vst.st_mode)) {
+            const int u_rc = ::unlinkat(dfd, victim->name.c_str(), 0);
+            unlinked = (u_rc == 0 || errno == ENOENT);
         }
-        total_disk_bytes =
-            (total_disk_bytes >= victim->bytes) ? (total_disk_bytes - victim->bytes) : 0U;
         const std::string vpath = victim->full_path;
+        const std::size_t vbytes = victim->bytes;
         disk_files.erase(victim);
-        for (auto nit = nvme_index_.begin(); nit != nvme_index_.end(); ++nit) {
-            if (nit->file_path == vpath) {
-                nvme_index_.erase(nit);
-                break;
+        if (unlinked) {
+            total_disk_bytes = (total_disk_bytes >= vbytes) ? (total_disk_bytes - vbytes) : 0U;
+            for (auto nit = nvme_index_.begin(); nit != nvme_index_.end(); ++nit) {
+                if (nit->file_path == vpath) {
+                    nvme_index_.erase(nit);
+                    break;
+                }
             }
+            ++stats_.nvme_evictions;
         }
-        ++stats_.nvme_evictions;
     }
     ::close(dfd);
 }
@@ -1056,6 +1062,14 @@ bool PrefixCache::discover_nvme_sessions(std::string* err_out) {
     struct dirent* ent = nullptr;
     while ((ent = ::readdir(dir)) != nullptr) {
         const std::string_view name(ent->d_name);
+        if (name.find(".xhyd.tmp.") != std::string_view::npos) {
+            const std::string tmp_path = cfg_.nvme_hydration_dir + "/" + std::string(name);
+            struct stat tst{};
+            if (::lstat(tmp_path.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+                (void)::unlink(tmp_path.c_str());
+            }
+            continue;
+        }
         if (name.size() < 6U || name.substr(name.size() - 5U) != ".xhyd") {
             continue;
         }
@@ -2031,6 +2045,9 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
                     std::lock_guard<std::mutex> blk(bg_kv_mu_);
                     bg_kv_go_ = false;
                 }
+                // D4-P0-1: Deferred backfill copies [0..valid_len), zeroes internal gap [valid_len..bg_seq_len),
+                // and only zeroes stale tail [protected_tail..bg_clear_to) where protected_tail skips any
+                // newly written tail [bg_seq_len..synced_now), then advances watermarks monotonically!
                 bg_kv_thread_ = std::thread(
                     [this, sm, bg_nq, bg_active_kv, bg_seq_len, bg_mtp_kv_len, bg_clear_to,
                      cell_bytes, layer_bytes, src_k, src_v,
@@ -2040,10 +2057,12 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
                             std::unique_lock<std::mutex> blk(bg_kv_mu_);
                             bg_kv_cv_.wait(blk, [this]() { return bg_kv_go_; });
                         }
+                        const uint32_t bb_prot = std::max(bg_seq_len, sm->host_kv_synced_len());
+                        const uint32_t mtp_prot = std::max(bg_seq_len, sm->host_kv_mtp_synced_len());
                         for (uint32_t q = 0; q < bg_nq; ++q) {
+                            const bool is_bb = (q < kNumBackboneQsaLayers);
                             const uint32_t valid_len =
-                                (q < kNumBackboneQsaLayers) ? bg_active_kv
-                                                            : std::min(bg_active_kv, bg_mtp_kv_len);
+                                is_bb ? bg_active_kv : std::min(bg_active_kv, bg_mtp_kv_len);
                             if (valid_len > 0U) {
                                 const std::size_t copy_bytes =
                                     static_cast<std::size_t>(valid_len) * cell_bytes;
@@ -2052,16 +2071,25 @@ bool PrefixCache::restore_ram_checkpoint(std::size_t slot_idx,
                                 std::memcpy(dv[q], src_v + static_cast<std::size_t>(q) * layer_bytes,
                                             copy_bytes);
                             }
-                            if (bg_clear_to > valid_len) {
-                                const std::size_t rem_b =
-                                    static_cast<std::size_t>(bg_clear_to - valid_len) * cell_bytes;
+                            if (bg_seq_len > valid_len) {
+                                const std::size_t gap_b =
+                                    static_cast<std::size_t>(bg_seq_len - valid_len) * cell_bytes;
                                 std::memset(dk[q] + static_cast<std::size_t>(valid_len) * cell_bytes,
-                                            0, rem_b);
+                                            0, gap_b);
                                 std::memset(dv[q] + static_cast<std::size_t>(valid_len) * cell_bytes,
+                                            0, gap_b);
+                            }
+                            const uint32_t prot_tail = is_bb ? bb_prot : mtp_prot;
+                            if (bg_clear_to > prot_tail) {
+                                const std::size_t rem_b =
+                                    static_cast<std::size_t>(bg_clear_to - prot_tail) * cell_bytes;
+                                std::memset(dk[q] + static_cast<std::size_t>(prot_tail) * cell_bytes,
+                                            0, rem_b);
+                                std::memset(dv[q] + static_cast<std::size_t>(prot_tail) * cell_bytes,
                                             0, rem_b);
                             }
                         }
-                        sm->mark_host_kv_synced(bg_seq_len, std::min(bg_seq_len, bg_mtp_kv_len));
+                        sm->complete_host_kv_backfill(bg_seq_len, std::min(bg_seq_len, bg_mtp_kv_len));
                     });
                 host_kv_backfill_deferred = true;
             } else {

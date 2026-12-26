@@ -129,7 +129,7 @@ XCAL_ALWAYS_INLINE void transpose_8x8_u16(const uint16_t* const row_ptrs[8],
     _mm_store_si128(reinterpret_cast<__m128i*>(out_8x8[7]), _mm_unpackhi_epi64(u3, u7));
 }
 
-XCAL_ALWAYS_INLINE void transpose_8x8_wsum128(const int16_t* const row_ptrs[8],
+[[maybe_unused]] XCAL_ALWAYS_INLINE void transpose_8x8_wsum128(const int16_t* const row_ptrs[8],
                                               uint32_t col_off,
                                               int32_t out_8x8[8][8]) noexcept {
     alignas(32) uint16_t tmp[8][8];
@@ -191,7 +191,7 @@ XCAL_ALWAYS_INLINE void dot_8rows_vnni(const int8_t* const qs_ptrs[8],
             }
         }
 
-        if constexpr (K_TOK > 1) {
+        if constexpr (K_TOK > 5) {
             if (has_wsum && pre_tiled_wsum == nullptr) {
                 uint32_t gw = 0;
                 for (; gw + 8 <= blk_cnt; gw += 8) {
@@ -368,21 +368,14 @@ bool TrunkExpertArena::load_from_pack(const PackLoader& pack,
 
     const std::size_t exp_bytes =
         static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts * kTrunkExpertStrideBytes;
-    const std::size_t wsum_bytes =
-        static_cast<std::size_t>(kNumBackboneLayers) * kNumExperts * kTrunkExpertWsumStrideBytes;
 
-    if (pack.file_mapped_size(PackFileKind::kExpertsTrunk) < exp_bytes ||
-        pack.file_mapped_size(PackFileKind::kWsum) < wsum_bytes) {
-        return set_err_msg(err_out, "Pack files smaller than trunk expert / wsum footprint");
+    if (pack.file_mapped_size(PackFileKind::kExpertsTrunk) < exp_bytes) {
+        return set_err_msg(err_out, "Pack file smaller than trunk expert footprint");
     }
 
     if (!experts_arena_.init(exp_bytes, strict_2m_hugetlb, /*prefault_pages=*/false)) {
         return set_err_msg(err_out,
                            "Failed to allocate 32,640 MiB static HugePageArena for experts_trunk.xcal");
-    }
-    if (!wsum_tiled_arena_.init(wsum_bytes, /*strict_hugetlb=*/false, /*prefault_pages=*/false)) {
-        experts_arena_.release();
-        return set_err_msg(err_out, "Failed to allocate 1,920 MiB arena for pre-tiled wsum");
     }
 
     copy_into_arena_dontneed(static_cast<uint8_t*>(experts_arena_.base()),
@@ -391,88 +384,23 @@ bool TrunkExpertArena::load_from_pack(const PackLoader& pack,
                              pool);
 
     experts_base_ = static_cast<const uint8_t*>(experts_arena_.base());
-    const uint8_t* raw_wsum_src = pack.file_base(PackFileKind::kWsum);
-    auto* tiled_dst_base = static_cast<uint8_t*>(wsum_tiled_arena_.base());
-
-    // Pre-transpose wsum directly from mmap into 8-lane SIMD tile layout ([sub8][block][8])
-    // in 2MiB THP RAM (eliminates redundant 1.875 GiB untiled wsum_arena_ on 96 GB DDR4).
-    const uint32_t total_experts = kNumBackboneLayers * kNumExperts;
-    auto pack_one_exp = [&](uint32_t idx) noexcept {
-        const auto* src_gu = reinterpret_cast<const int16_t*>(
-            raw_wsum_src + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes);
-        const auto* src_dn = reinterpret_cast<const int16_t*>(
-            raw_wsum_src + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes + kTrunkExpertGateUpWsumBytes);
-        auto* dst_gu = reinterpret_cast<int16_t*>(
-            tiled_dst_base + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes);
-        auto* dst_dn = reinterpret_cast<int16_t*>(
-            tiled_dst_base + static_cast<std::size_t>(idx) * kTrunkExpertWsumStrideBytes + kTrunkExpertGateUpWsumBytes);
-
-        for (uint32_t sub = 0; sub < 128U; ++sub) {
-            const uint32_t c0 = sub * 4U;
-            const uint32_t tile16 = c0 / kGateUpTileRows;
-            const uint32_t lane16 = c0 % kGateUpTileRows;
-            const uint32_t gr0 = tile16 * (2U * kGateUpTileRows) + lane16;
-            const uint32_t ur0 = gr0 + kGateUpTileRows;
-            for (uint32_t b = 0; b < 64U; ++b) {
-                int16_t* out8 = dst_gu + (sub * 64U + b) * 8U;
-                for (uint32_t k = 0; k < 4U; ++k) {
-                    out8[k] = src_gu[(gr0 + k) * 64U + b];
-                    out8[4U + k] = src_gu[(ur0 + k) * 64U + b];
-                }
-            }
-        }
-        for (uint32_t sub = 0; sub < 256U; ++sub) {
-            const uint32_t r0 = sub * 8U;
-            for (uint32_t b = 0; b < 16U; ++b) {
-                int16_t* out8 = dst_dn + (sub * 16U + b) * 8U;
-                for (uint32_t k = 0; k < 8U; ++k) {
-                    out8[k] = src_dn[(r0 + k) * 16U + b];
-                }
-            }
-        }
-    };
-
-    if (pool != nullptr && pool->is_running()) {
-        struct TiledWrap { decltype(pack_one_exp)* fn; } wrap{&pack_one_exp};
-        pool->run_tiles(
-            [](uint32_t tile, uint32_t, bool, void* p) { (*static_cast<TiledWrap*>(p)->fn)(tile); },
-            &wrap,
-            total_experts);
-    } else {
-        for (uint32_t idx = 0; idx < total_experts; ++idx) {
-            pack_one_exp(idx);
-        }
-    }
-
-    (void)::madvise(const_cast<uint8_t*>(raw_wsum_src), wsum_bytes, MADV_DONTNEED);
-    wsum_tiled_base_ = tiled_dst_base;
+    // wsum_tiled_arena_ (1.875 GiB) eliminated: all VNNI K_TOK in [1..5] compute 128*w_sum in-register!
     loaded_ = true;
     return true;
 }
 
 void TrunkExpertArena::release() noexcept {
     experts_arena_.release();
-    wsum_tiled_arena_.release();
     experts_base_ = nullptr;
-    wsum_tiled_base_ = nullptr;
     loaded_ = false;
 }
 
-const int16_t* TrunkExpertArena::gate_up_tiled_wsum(uint32_t layer, uint32_t expert_id) const noexcept {
-    if (wsum_tiled_base_ == nullptr) {
-        return nullptr;
-    }
-    const std::size_t idx = static_cast<std::size_t>(layer) * kNumExperts + expert_id;
-    return reinterpret_cast<const int16_t*>(wsum_tiled_base_ + idx * kTrunkExpertWsumStrideBytes);
+const int16_t* TrunkExpertArena::gate_up_tiled_wsum(uint32_t /*layer*/, uint32_t /*expert_id*/) const noexcept {
+    return nullptr;
 }
 
-const int16_t* TrunkExpertArena::down_tiled_wsum(uint32_t layer, uint32_t expert_id) const noexcept {
-    if (wsum_tiled_base_ == nullptr) {
-        return nullptr;
-    }
-    const std::size_t idx = static_cast<std::size_t>(layer) * kNumExperts + expert_id;
-    return reinterpret_cast<const int16_t*>(
-        wsum_tiled_base_ + idx * kTrunkExpertWsumStrideBytes + kTrunkExpertGateUpWsumBytes);
+const int16_t* TrunkExpertArena::down_tiled_wsum(uint32_t /*layer*/, uint32_t /*expert_id*/) const noexcept {
+    return nullptr;
 }
 
 const void* TrunkExpertArena::raw_expert_slot(uint32_t layer, uint32_t expert_id) const noexcept {
@@ -957,7 +885,8 @@ void run_vnni_q8_moe_impl(const ExpertViewPair* expert_views,
                           VnniMoEWorkspace& ws,
                           CpuThreadPool& pool,
                           bool accumulate_into_out) noexcept {
-    if (n_tokens == 0 || n_tokens > kMaxVerifyTokens) {
+    if (n_tokens == 0 || n_tokens > kMaxVerifyTokens ||
+        num_experts > VnniMoEWorkspace::kMaxUniqueExperts) {
         return;
     }
     const std::size_t total_out_floats = static_cast<std::size_t>(n_tokens) * kHiddenDim;

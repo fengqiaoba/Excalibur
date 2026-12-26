@@ -114,9 +114,9 @@ __global__ __launch_bounds__(256, 4) void k_swiglu_tile16_quant_q8(
 __global__ __launch_bounds__(256, 4) void k_shexp_gate_scale(
     const float* __restrict__ w_gate_f32,
     const float* __restrict__ x_f32,
-    const float* __restrict__ shexp_in,
+    const float* shexp_in,
     uint32_t hidden_dim,
-    float* __restrict__ shexp_out) {
+    float* shexp_out) {
 #if defined(__HIP_DEVICE_COMPILE__)
     __shared__ float s_wave_dot[8];
     const uint32_t t = blockIdx.x;

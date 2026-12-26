@@ -918,7 +918,9 @@ hipError_t add_pos_emb_bilinear_gpu(float* d_x,
                                     uint32_t n_embd,
                                     hipStream_t stream) noexcept {
     if (d_x == nullptr || d_pos_table == nullptr || grid_side == 0U ||
-        gx == 0U || gy == 0U || merge_size == 0U || n_embd == 0U) {
+        gx == 0U || gy == 0U || merge_size == 0U || n_embd == 0U ||
+        gx < merge_size || gy < merge_size ||
+        (gx % merge_size) != 0U || (gy % merge_size) != 0U) {
         return hipErrorInvalidValue;
     }
     const uint32_t n_tokens = gx * gy;

@@ -1856,7 +1856,7 @@ void launch_iu8_dense_arm(int arm,
     const uint32_t N = d_w.rows;
     const uint32_t K = d_w.cols;
     const int eff_arm =
-        (arm == 104) ? 104 :
+        (arm == 104) ? (((K % 512U) == 0U) ? 104 : (((K % 128U) == 0U) ? 4 : (((K % 64U) == 0U) ? 5 : 0))) :
         (((K % 128U) != 0U && arm == 4) ? 5 : (((K % 64U) != 0U && arm >= 1) ? 0 : arm));
     auto grid2d = [&](uint32_t bm, uint32_t bn) -> uint32_t {
         return ((M + bm - 1U) / bm) * ((N + bn - 1U) / bn);
@@ -2986,7 +2986,12 @@ hipError_t moe_wmma_iu8_prefill_gpu(PrefillBf16Context* bf16_ctx,
                 q8_scale_mode,
                 bf16_rounding,
                 stream_compute,
-                h_expert_counts_out_256));
+                h_expert_counts_out_256,
+                cpu_trunk_arena,
+                layer_idx,
+                cpu_pool,
+                pinned_bounce_4m,
+                pinned_bounce_bytes));
         }
         return hipSuccess;
     }

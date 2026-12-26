@@ -1408,6 +1408,9 @@ HttpReadStatus read_http_request(int fd,
     if (has_te && has_cl) {
         return HttpReadStatus::kBadRequest;
     }
+    if (has_cl && parsed_cl > max_body_bytes) {
+        return HttpReadStatus::kPayloadTooLarge;
+    }
 
     const std::string expect_hdr = to_lower_ascii(out->header("expect"));
     if (expect_hdr.find("100-continue") != std::string::npos) {
@@ -2361,7 +2364,17 @@ void HttpServer::handle_connection(int client_fd) {
                 tok = raw_req.header("x-api-key");
                 if (tok.empty()) tok = raw_req.header("api-key");
             }
-            if (tok != cfg_.api_key) {
+            auto constant_time_eq = [](std::string_view a, std::string_view b) noexcept -> bool {
+                const std::size_t max_len = std::max(a.size(), b.size());
+                unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+                for (std::size_t i = 0; i < max_len; ++i) {
+                    const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0U;
+                    const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0U;
+                    diff |= static_cast<unsigned char>(ca ^ cb);
+                }
+                return diff == 0U;
+            };
+            if (!constant_time_eq(tok, cfg_.api_key)) {
                 (void)send_openai_error(client_fd,
                                         401,
                                         "Unauthorized",
@@ -2511,6 +2524,19 @@ void HttpServer::handle_connection(int client_fd) {
                 }
             }
 
+            if (cfg_.n_ctx > 0U && chat_req.prompt_tokens.size() >= cfg_.n_ctx) {
+                (void)send_openai_error(
+                    client_fd,
+                    400,
+                    "Bad Request",
+                    "Prompt token count (" + std::to_string(chat_req.prompt_tokens.size()) +
+                        ") exceeds context limit (" + std::to_string(cfg_.n_ctx) + ")",
+                    "invalid_request_error",
+                    keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
+
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             const bool init_thinking = (chat_req.resolved_reasoning_effort != "off");
 
@@ -2649,9 +2675,11 @@ void HttpServer::handle_connection(int client_fd) {
                     : StreamingDetokenizer{};
             StreamEmitSink sink;
             sink.on_token_id = [&](int32_t tid) -> bool {
+                if (!running_.load(std::memory_order_acquire)) return false;
                 return machine.push_token(tid, tokenizer_, &detok, chat_req.stop_token_ids);
             };
             sink.on_text_piece = [&](std::string_view piece) -> bool {
+                if (!running_.load(std::memory_order_acquire)) return false;
                 return machine.push_text(piece);
             };
 
@@ -2893,8 +2921,30 @@ void HttpServer::handle_connection(int client_fd) {
                 if (!keep_alive) break;
                 continue;
             }
+            if (cfg_.n_ctx > 0U && comp_req.prompt_tokens.size() >= cfg_.n_ctx) {
+                (void)send_openai_error(
+                    client_fd,
+                    400,
+                    "Bad Request",
+                    "Prompt token count (" + std::to_string(comp_req.prompt_tokens.size()) +
+                        ") exceeds context limit (" + std::to_string(cfg_.n_ctx) + ")",
+                    "invalid_request_error",
+                    keep_alive);
+                if (!keep_alive) break;
+                continue;
+            }
 
             const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
+            auto is_stop_token_id = [&](int32_t tok) noexcept -> bool {
+                for (int32_t sid : comp_req.stop_token_ids) {
+                    if (tok == sid) return true;
+                }
+                return false;
+            };
+            std::size_t max_stop_len = 0U;
+            for (const auto& sseq : comp_req.stop_sequences) {
+                max_stop_len = std::max(max_stop_len, sseq.size());
+            }
 
             if (comp_req.stream) {
                 static constexpr char kSseHdr[] =
@@ -2944,28 +2994,49 @@ void HttpServer::handle_connection(int client_fd) {
                     return true;
                 };
 
+                StreamingDetokenizer detok =
+                    (tokenizer_ != nullptr && tokenizer_->is_initialized())
+                        ? tokenizer_->make_stream_decoder(/*skip_special_tokens=*/true)
+                        : StreamingDetokenizer{};
                 StreamEmitSink sink{};
                 sink.on_token_id = [&](int32_t tok) -> bool {
-                    if (!client_alive) return false;
-                    if (tokenizer_ != nullptr && tokenizer_->is_initialized() &&
-                        tokenizer_->is_eog_token(tok)) {
+                    if (!client_alive || !running_.load(std::memory_order_acquire)) return false;
+                    if (is_stop_token_id(tok) ||
+                        (tokenizer_ != nullptr && tokenizer_->is_initialized() &&
+                         tokenizer_->is_eog_token(tok))) {
                         stopped_eog = true;
                         return false;
                     }
-                    const std::string_view piece =
+                    const std::string piece =
                         (tokenizer_ != nullptr && tokenizer_->is_initialized())
-                            ? tokenizer_->token_raw_piece(tok, true)
-                            : std::string_view{};
+                            ? detok.push(tok)
+                            : std::string{};
                     if (!piece.empty()) {
                         acc_text.append(piece);
+                        std::size_t earliest_pos = std::string::npos;
                         for (const auto& sseq : comp_req.stop_sequences) {
-                            if (!sseq.empty() && acc_text.size() >= sseq.size() &&
-                                acc_text.compare(acc_text.size() - sseq.size(), sseq.size(), sseq) == 0) {
-                                stopped_seq = true;
-                                return false;
+                            if (sseq.empty()) continue;
+                            const std::size_t p = acc_text.find(sseq);
+                            if (p != std::string::npos && p < earliest_pos) {
+                                earliest_pos = p;
                             }
                         }
-                        if (!send_comp_sse(piece, "", nullptr)) return false;
+                        if (earliest_pos != std::string::npos) {
+                            if (earliest_pos > 0U) {
+                                (void)send_comp_sse(std::string_view(acc_text).substr(0, earliest_pos), "", nullptr);
+                            }
+                            acc_text.clear();
+                            stopped_seq = true;
+                            return false;
+                        }
+                        const std::size_t hold = (max_stop_len > 1U) ? (max_stop_len - 1U) : 0U;
+                        if (acc_text.size() > hold) {
+                            const std::size_t emit_n = acc_text.size() - hold;
+                            if (!send_comp_sse(std::string_view(acc_text).substr(0, emit_n), "", nullptr)) {
+                                return false;
+                            }
+                            acc_text.erase(0, emit_n);
+                        }
                     }
                     return true;
                 };
@@ -2980,6 +3051,16 @@ void HttpServer::handle_connection(int client_fd) {
                     busy_.store(false, std::memory_order_release);
                 }
                 if (gen_ok && client_alive) {
+                    if (!stopped_seq) {
+                        const std::string tail_utf8 = detok.flush();
+                        if (!tail_utf8.empty()) {
+                            acc_text.append(tail_utf8);
+                        }
+                        if (!acc_text.empty()) {
+                            (void)send_comp_sse(acc_text, "", nullptr);
+                            acc_text.clear();
+                        }
+                    }
                     normalize_timings(&timings, comp_req.prompt_tokens.size());
                     const char* fin = (timings.hit_max_tokens && !stopped_eog && !stopped_seq)
                                           ? "length"
@@ -2995,26 +3076,42 @@ void HttpServer::handle_connection(int client_fd) {
             std::string acc_text;
             bool stopped_eog = false;
             bool stopped_seq = false;
+            StreamingDetokenizer detok =
+                (tokenizer_ != nullptr && tokenizer_->is_initialized())
+                    ? tokenizer_->make_stream_decoder(/*skip_special_tokens=*/true)
+                    : StreamingDetokenizer{};
             StreamEmitSink sink{};
             sink.on_token_id = [&](int32_t tok) -> bool {
-                if (tokenizer_ != nullptr && tokenizer_->is_initialized() &&
-                    tokenizer_->is_eog_token(tok)) {
+                if (!running_.load(std::memory_order_acquire)) return false;
+                if (is_stop_token_id(tok) ||
+                    (tokenizer_ != nullptr && tokenizer_->is_initialized() &&
+                     tokenizer_->is_eog_token(tok))) {
                     stopped_eog = true;
                     return false;
                 }
-                const std::string_view piece =
+                const std::string piece =
                     (tokenizer_ != nullptr && tokenizer_->is_initialized())
-                        ? tokenizer_->token_raw_piece(tok, true)
-                        : std::string_view{};
+                        ? detok.push(tok)
+                        : std::string{};
                 if (!piece.empty()) {
+                    const std::size_t prev_sz = acc_text.size();
                     acc_text.append(piece);
+                    const std::size_t scan_from =
+                        (max_stop_len > 1U && prev_sz >= max_stop_len - 1U)
+                            ? (prev_sz - (max_stop_len - 1U))
+                            : 0U;
+                    std::size_t earliest_pos = std::string::npos;
                     for (const auto& sseq : comp_req.stop_sequences) {
-                        if (!sseq.empty() && acc_text.size() >= sseq.size() &&
-                            acc_text.compare(acc_text.size() - sseq.size(), sseq.size(), sseq) == 0) {
-                            acc_text.resize(acc_text.size() - sseq.size());
-                            stopped_seq = true;
-                            return false;
+                        if (sseq.empty()) continue;
+                        const std::size_t p = acc_text.find(sseq, scan_from);
+                        if (p != std::string::npos && p < earliest_pos) {
+                            earliest_pos = p;
                         }
+                    }
+                    if (earliest_pos != std::string::npos) {
+                        acc_text.resize(earliest_pos);
+                        stopped_seq = true;
+                        return false;
                     }
                 }
                 return true;
@@ -3038,6 +3135,12 @@ void HttpServer::handle_connection(int client_fd) {
                                         keep_alive);
                 if (!keep_alive) break;
                 continue;
+            }
+            if (!stopped_seq) {
+                const std::string tail_utf8 = detok.flush();
+                if (!tail_utf8.empty()) {
+                    acc_text.append(tail_utf8);
+                }
             }
             normalize_timings(&timings, comp_req.prompt_tokens.size());
             const char* fin = (timings.hit_max_tokens && !stopped_eog && !stopped_seq)

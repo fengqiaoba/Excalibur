@@ -293,6 +293,8 @@ private:
     std::vector<SlotOwner> slot_owners_;
     std::vector<int32_t> free_active_slots_;
     std::vector<int32_t> spare_pool_;
+    std::vector<int32_t> borrowed_tail_slots_;
+    std::vector<int32_t> borrowed_spare_slots_;
     std::vector<std::pair<uint16_t, uint16_t>> evicted_tail_owners_;
 
     struct PendingBatchOp {

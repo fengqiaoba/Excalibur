@@ -212,6 +212,9 @@ void ExpertCache::release() noexcept {
     slot_owners_.clear();
     free_active_slots_.clear();
     spare_pool_.clear();
+    borrowed_tail_slots_.clear();
+    borrowed_spare_slots_.clear();
+    evicted_tail_owners_.clear();
     pending_ = PendingSwap{};
     stats_ = ExpertCacheStats{};
 }
@@ -243,6 +246,9 @@ bool ExpertCache::clear_mappings() noexcept {
     }
 
     spare_pool_.clear();
+    borrowed_tail_slots_.clear();
+    borrowed_spare_slots_.clear();
+    evicted_tail_owners_.clear();
     for (uint32_t s = max_active_slots_; s < total_slots_; ++s) {
         spare_pool_.push_back(static_cast<int32_t>(s));
     }
@@ -838,7 +844,8 @@ bool ExpertCache::step_maintenance(const PackLoader* pack,
     }
 
     bool swapped = false;
-    if (!pending_.active && !spare_pool_.empty() && active_count_ > 0U) {
+    if (!pending_.active && batch_state_.load(std::memory_order_acquire) == 0 &&
+        !batch_is_overlapped_adapt_ && !spare_pool_.empty() && active_count_ > 0U) {
         int32_t best_new_l = -1;
         int32_t best_new_e = -1;
         int32_t best_vic_l = -1;
@@ -943,7 +950,34 @@ uint32_t ExpertCache::evict_slots_at_or_above(uint32_t start_slot) noexcept {
         return 0U;
     }
     (void)flush_async_replacement();
-    evicted_tail_owners_.clear();
+
+    // Quarantine any spare_pool_ or free_active_slots_ entries >= start_slot so LFU/allocators
+    // can never touch borrowed VRAM while prefill/vision owns [start_slot .. total_slots_).
+    {
+        std::vector<int32_t> kept_spares;
+        kept_spares.reserve(spare_pool_.size());
+        for (int32_t s : spare_pool_) {
+            if (s >= 0 && static_cast<uint32_t>(s) >= start_slot) {
+                borrowed_spare_slots_.push_back(s);
+            } else {
+                kept_spares.push_back(s);
+            }
+        }
+        spare_pool_.swap(kept_spares);
+    }
+    {
+        std::vector<int32_t> kept_free;
+        kept_free.reserve(free_active_slots_.size());
+        for (int32_t s : free_active_slots_) {
+            if (s >= 0 && static_cast<uint32_t>(s) >= start_slot) {
+                borrowed_tail_slots_.push_back(s);
+            } else {
+                kept_free.push_back(s);
+            }
+        }
+        free_active_slots_.swap(kept_free);
+    }
+
     uint32_t evicted = 0U;
     for (uint32_t s = start_slot; s < total_slots_; ++s) {
         const SlotOwner ow = slot_owners_[s];
@@ -959,7 +993,7 @@ uint32_t ExpertCache::evict_slots_at_or_above(uint32_t start_slot) noexcept {
                 --active_count_;
             }
             slot_owners_[s] = SlotOwner{-1, -1, 0ULL, step_clock_};
-            free_active_slots_.push_back(static_cast<int32_t>(s));
+            borrowed_tail_slots_.push_back(static_cast<int32_t>(s));
             ++evicted;
         }
     }
@@ -971,11 +1005,27 @@ uint32_t ExpertCache::evict_slots_at_or_above(uint32_t start_slot) noexcept {
 
 uint32_t ExpertCache::refill_evicted_tail_slots(const PackLoader* pack,
                                                 const TrunkExpertArena* arena) noexcept {
-    if (!is_initialized() || free_active_slots_.empty()) {
+    if (!is_initialized()) {
         evicted_tail_owners_.clear();
+        borrowed_tail_slots_.clear();
+        borrowed_spare_slots_.clear();
         return 0U;
     }
     (void)flush_async_replacement();
+    // Return quarantined spare slots back to spare_pool_ and borrowed tail slots to free_active_slots_
+    for (int32_t s : borrowed_spare_slots_) {
+        spare_pool_.push_back(s);
+    }
+    borrowed_spare_slots_.clear();
+    for (int32_t s : borrowed_tail_slots_) {
+        free_active_slots_.push_back(s);
+    }
+    borrowed_tail_slots_.clear();
+
+    if (free_active_slots_.empty()) {
+        evicted_tail_owners_.clear();
+        return 0U;
+    }
     const bool direct_htlb = (arena != nullptr && arena->is_loaded());
     uint32_t done = 0U;
     for (const auto& [l, e] : evicted_tail_owners_) {
@@ -1268,32 +1318,49 @@ bool ExpertCache::enqueue_batch_from_ema_locked(const PackLoader* pack,
     std::vector<SwapOp> ops;
     ops.reserve(k_lim);
     std::array<uint16_t, kNumBackboneLayers> sim_counts = layer_resident_counts_;
-    std::size_t vi = 0;
-    for (std::size_t ci = 0; ci < k_lim && vi < v_sort; ++ci) {
+    std::vector<uint8_t> vic_used(v_sort, 0U);
+    for (std::size_t ci = 0; ci < k_lim; ++ci) {
         const Cand& cold = colds[ci];
-        while (vi < v_sort) {
+        std::size_t chosen_vi = v_sort;
+        for (std::size_t vi = 0; vi < v_sort; ++vi) {
+            if (vic_used[vi] != 0U) continue;
             const Cand& vic = vics[vi];
+            if (cold.freq < vic.freq + eff_hyst) {
+                break;  // vics is sorted ascending by freq: no later victim can qualify
+            }
             if (vic.l != cold.l && sim_counts[vic.l] <= cfg_.min_quota_per_layer) {
-                ++vi;
                 continue;
             }
             if (cfg_.preserve_layer_quotas_online && vic.l != cold.l) {
-                ++vi;
                 continue;
             }
+            if (h_expert_to_slot_[vic.l][vic.e] < 0) {
+                vic_used[vi] = 1U;
+                continue;
+            }
+            chosen_vi = vi;
             break;
         }
-        if (vi >= v_sort) break;
-        const Cand& vic = vics[vi];
-        if (cold.freq < vic.freq + eff_hyst) {
-            break;
+        if (chosen_vi >= v_sort) {
+            if (!cfg_.preserve_layer_quotas_online) {
+                // Check if even the coldest remaining victim fails hysteresis
+                bool any_hyst = false;
+                for (std::size_t vi = 0; vi < v_sort; ++vi) {
+                    if (vic_used[vi] == 0U) {
+                        any_hyst = (cold.freq >= vics[vi].freq + eff_hyst);
+                        break;
+                    }
+                }
+                if (!any_hyst) break;
+            }
+            continue;
         }
+        const Cand& vic = vics[chosen_vi];
         const int16_t slot = h_expert_to_slot_[vic.l][vic.e];
-        if (slot < 0) { ++vi; continue; }
+        vic_used[chosen_vi] = 1U;
         ops.push_back(SwapOp{cold.l, cold.e, vic.l, vic.e, slot});
         --sim_counts[vic.l];
         ++sim_counts[cold.l];
-        ++vi;
     }
     if (ops.empty()) {
         return false;
@@ -1352,10 +1419,18 @@ uint32_t ExpertCache::adapt_from_counts(const uint32_t* counts_40x256,
                                         uint32_t max_swaps,
                                         uint32_t min_delta) noexcept {
     if (!is_initialized() || counts_40x256 == nullptr ||
-        (active_count_ == 0U && free_active_slots_.empty())) {
+        (active_count_ == 0U && free_active_slots_.empty() && borrowed_tail_slots_.empty())) {
         return 0U;
     }
     (void)flush_async_replacement();
+    for (int32_t s : borrowed_spare_slots_) {
+        spare_pool_.push_back(s);
+    }
+    borrowed_spare_slots_.clear();
+    for (int32_t s : borrowed_tail_slots_) {
+        free_active_slots_.push_back(s);
+    }
+    borrowed_tail_slots_.clear();
     uint32_t max_c = 1U;
     for (uint32_t i = 0; i < kTotalTrunkExperts; ++i) {
         if (counts_40x256[i] > max_c) max_c = counts_40x256[i];

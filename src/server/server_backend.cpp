@@ -1104,6 +1104,17 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                                                      std::string* err_out) {
     const auto t0 = std::chrono::steady_clock::now();
     pending_phase2_swaps_ = 0U;
+    struct PrefillOverlapCleanup {
+        Engine* eng = nullptr;
+        uint32_t* pending_p2 = nullptr;
+        bool armed = true;
+        ~PrefillOverlapCleanup() noexcept {
+            if (armed) {
+                if (pending_p2 != nullptr) *pending_p2 = 0U;
+                if (eng != nullptr) (void)eng->finish_overlapped_expert_adapt();
+            }
+        }
+    } pf_ovl_cleanup{engine_, &pending_phase2_swaps_, true};
     const bool prof_pf = (std::getenv("XCAL_PROF_PREFILL") != nullptr);
     double pf_restore_ms = 0.0, pf_adapt_rest_ms = 0.0, pf_reset_ms = 0.0;
     double pf_evict_ms = 0.0, pf_eng_ms = 0.0, pf_mtp_ms = 0.0, pf_end_ms = 0.0, pf_ckpt_ms = 0.0;
@@ -1157,6 +1168,10 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                                                       &cache_err,
                                                       /*defer_host_kv_backfill=*/true)) {
                 if (!engine_->sync_state_from_state_manager()) {
+                    pending_phase2_swaps_ = 0U;
+                    if (adapt_overlapped) {
+                        (void)engine_->finish_overlapped_expert_adapt();
+                    }
                     return set_err(err_out, "Engine::sync_state_from_state_manager failed after restore");
                 }
                 const auto tr1 = std::chrono::steady_clock::now();
@@ -1186,6 +1201,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
                         prompt_tokens.data(), cache_n, kv_ok) && kv_ok;
                 }
             } else if (adapt_overlapped) {
+                pending_phase2_swaps_ = 0U;
                 (void)engine_->finish_overlapped_expert_adapt();
             }
         }
@@ -1374,10 +1390,12 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
         }
     }
 
-    if (carry_prev_h_nextn.size() == kHcTotalWidth) {
+    if (feed_mtp && carry_prev_h_nextn.size() == kHcTotalWidth) {
         active_last_h_nextn_ = std::move(carry_prev_h_nextn);
-    } else if (out_last != nullptr && out_last->d_h_nextn != nullptr) {
+    } else if (feed_mtp && out_last != nullptr && out_last->d_h_nextn != nullptr) {
         (void)copy_h_nextn_d2h(out_last->d_h_nextn, &active_last_h_nextn_, nullptr);
+    } else if (!feed_mtp) {
+        active_last_h_nextn_.clear();
     }
     active_session_tokens_.assign(prompt_tokens.begin(), prompt_tokens.end());
 
@@ -1400,6 +1418,7 @@ bool ExcaliburBackend::run_prefill_with_prefix_cache(const std::vector<int32_t>&
     if (prefix_cache_ != nullptr) {
         prefix_cache_->release_deferred_bg_copy();
     }
+    pf_ovl_cleanup.armed = false;
     return true;
 }
 
@@ -2245,26 +2264,37 @@ bool ExcaliburBackend::generate(const ChatGenerationRequest& req,
     tm.prompt_n = prompt_n;
     tm.prompt_ms = prompt_ms;
 
+    struct OverlappedRequestGuard {
+        Engine* eng = nullptr;
+        PrefixCache* pcache = nullptr;
+        uint32_t* pending_p2 = nullptr;
+        ~OverlappedRequestGuard() noexcept {
+            if (pending_p2 != nullptr) *pending_p2 = 0U;
+            if (eng != nullptr) (void)eng->finish_overlapped_expert_adapt();
+            if (pcache != nullptr) pcache->release_deferred_bg_copy();
+        }
+    } req_cleanup_guard{engine_, prefix_cache_, &pending_phase2_swaps_};
+
     std::vector<int32_t> all_tokens = prompt_tokens;
     const int32_t max_new = std::max<int32_t>(0, req.max_tokens);
 
-    const bool init_thinking = (req.resolved_reasoning_effort != "off");
+    // D4-P1-2: Only enter thinking mode when resolved_reasoning_effort is non-empty and != "off"
+    // so /v1/completions (empty effort) never force-injects </think> at max_tokens >= 512!
+    const bool init_thinking =
+        !req.resolved_reasoning_effort.empty() && (req.resolved_reasoning_effort != "off");
     const bool ok = (use_mtp && mtp_kv_synced)
                         ? run_decode_with_mtp(sp, prompt_tokens, prefill_out.d_logits,
                                               prefill_out.d_h_nextn, max_new, init_thinking, sink,
                                               &all_tokens, &rng_state, &tm, err_out)
                         : run_decode_no_mtp(sp, prompt_tokens, prefill_out.d_logits,
                                             max_new, init_thinking, sink, &all_tokens, &rng_state, &tm, err_out);
-    if (!ok) {
-        (void)engine_->finish_overlapped_expert_adapt();
-        if (prefix_cache_ != nullptr) {
-            prefix_cache_->release_deferred_bg_copy();
-        }
-        return false;
-    }
+    pending_phase2_swaps_ = 0U;
     (void)engine_->finish_overlapped_expert_adapt();
     if (prefix_cache_ != nullptr) {
         prefix_cache_->release_deferred_bg_copy();
+    }
+    if (!ok) {
+        return false;
     }
 
     if (!engine_->session_has_vision() &&

@@ -2449,8 +2449,8 @@ __global__ __launch_bounds__(256, 2) void k_eng_qsa_topk_512_dev(
             const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
             #pragma unroll
             for (uint32_t k = 0; k < 4U; ++k) {
-                const uint32_t u = us[k];
-                const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+                const uint32_t u = (us[k] & 0x80000000U) ? 0U : us[k];
+                const uint32_t b = (u >> 20U) & 0x7ffU;
                 if (b > chosen_bin) {
                     const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
                     if (idx < kIndexerTopKBlocks) s_out[idx] = p0 + k;
@@ -2464,8 +2464,9 @@ __global__ __launch_bounds__(256, 2) void k_eng_qsa_topk_512_dev(
             }
         }
         for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
-            const uint32_t u = __float_as_uint(row[p]);
-            const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+            const uint32_t raw_u = __float_as_uint(row[p]);
+            const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
+            const uint32_t b = (u >> 20U) & 0x7ffU;
             if (b > chosen_bin) {
                 const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
                 if (idx < kIndexerTopKBlocks) s_out[idx] = p;
@@ -2572,11 +2573,13 @@ __global__ __launch_bounds__(256, 2) void k_eng_qsa_topk_512_dev(
                 const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
                 #pragma unroll
                 for (uint32_t k = 0; k < 4U; ++k) {
-                    if ((us[k] & mask) == prefix) atomicAdd(&s_hist[(us[k] >> shift) & 0x3ffU], 1U);
+                    const uint32_t u = (us[k] & 0x80000000U) ? 0U : us[k];
+                    if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
                 }
             }
             for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
-                const uint32_t u = __float_as_uint(row[p]);
+                const uint32_t raw_u = __float_as_uint(row[p]);
+                const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
                 if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
             }
             __syncthreads();
@@ -2603,7 +2606,8 @@ __global__ __launch_bounds__(256, 2) void k_eng_qsa_topk_512_dev(
             const uint32_t p = p_base + tid;
             bool is_gt = false, is_eq = false;
             if (p < n_pool_vis) {
-                const uint32_t u = __float_as_uint(row[p]);
+                const uint32_t raw_u = __float_as_uint(row[p]);
+                const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
                 is_gt = (u > thresh_u);
                 is_eq = (u == thresh_u);
             }
@@ -3663,6 +3667,8 @@ struct Engine::Impl {
             return true;
         }
         state_mgr_.flush_host_kv_backfill();
+        host_kv_synced_len_ = std::max(host_kv_synced_len_, state_mgr_.host_kv_synced_len());
+        mtp_host_kv_synced_len_ = std::max(mtp_host_kv_synced_len_, state_mgr_.host_kv_mtp_synced_len());
         const uint32_t total_qsa = state_mgr_.num_qsa_layers();
         const uint32_t backbone_qsa = std::min<uint32_t>(kNumBackboneQsaLayers, total_qsa);
         const uint32_t win = state_mgr_.vram_kv_window();
@@ -3893,6 +3899,17 @@ struct Engine::Impl {
         session_has_vision_ = false;
         host_kv_synced_len_ = 0U;
         mtp_host_kv_synced_len_ = 0U;
+        last_prefill_h_nextn_dev_ = nullptr;
+        d_decode_cold_kv_slab_ = nullptr;
+        decode_cold_kv_slab_bytes_ = 0U;
+        streamer_alias_slots_ = 0U;
+        prefill_alias_start_slot_ = 0U;
+        prefill_cold_alias_start_slot_ = 0U;
+        in_prefill_session_ = false;
+        prefill_session_need_cold_kv_ = false;
+        prefill_session_has_counts_ = false;
+        prefill_session_expert_counts_.fill(0U);
+        active_evict_start_slot_ = 0xffffffffU;
         prefill_views_ = PrefillEngineViews{};
         last_prefill_timing_ = PrefillTimingBreakdown{};
 
@@ -5143,6 +5160,21 @@ struct Engine::Impl {
             return false;
         }
         (void)expert_cache_.flush_async_replacement();
+        if (in_prefill_session_ || active_evict_start_slot_ != 0xffffffffU) {
+            in_prefill_session_ = false;
+            prefill_session_need_cold_kv_ = false;
+            prefill_session_has_counts_ = false;
+            prefill_session_expert_counts_.fill(0U);
+            if (active_evict_start_slot_ != 0xffffffffU) {
+                (void)expert_cache_.refill_evicted_tail_slots(
+                    &pack_, trunk_arena_.is_loaded() ? &trunk_arena_ : nullptr);
+                active_evict_start_slot_ = 0xffffffffU;
+            }
+        }
+        last_prefill_h_nextn_dev_ = nullptr;
+        if (prefill_pipeline_.is_initialized()) {
+            prefill_pipeline_.bind_external_cold_kv_slab(nullptr, 0U, nullptr);
+        }
         if (!state_mgr_.reset(stream_compute_)) {
             return false;
         }
@@ -6101,15 +6133,16 @@ struct Engine::Impl {
             }
         }
 
+        if (hipStreamSynchronize(stream_compute_) != hipSuccess) {
+            return set_err(err_out, "hipStreamSynchronize failed at end of Zero-Sync step");
+        }
+        // Read non-coherent kCachedDma h_pinned_topk_ids_ strictly AFTER stream_compute_ sync
+        // so GPU GL2 writes for all 40 layers are 100% flushed to host RAM (fixes Gate 2 race).
         for (uint32_t il = 0; il < kNumBackboneLayers; ++il) {
             const int32_t* tk_il =
                 h_pinned_topk_ids_ +
                 static_cast<std::size_t>(il) * (kMaxVerifyTokens * kNumExpertsUsed);
             expert_cache_.record_routing(il, tk_il, n_tokens * kNumExpertsUsed);
-        }
-
-        if (hipStreamSynchronize(stream_compute_) != hipSuccess) {
-            return set_err(err_out, "hipStreamSynchronize failed at end of Zero-Sync step");
         }
         if (!state_mgr_.advance(n_tokens, tokens, defer_gdn_commit ? n_tokens : 0U)) {
             return set_err(err_out, "StateManager::advance failed");
@@ -6158,8 +6191,17 @@ struct Engine::Impl {
                 }
                 return true;
             }
-            uint8_t* bounce = static_cast<uint8_t*>(shared_dma_ring_.host_base());
-            const std::size_t bcap = kTrunkExpertStrideBytes;
+            uint8_t* dma_base = static_cast<uint8_t*>(shared_dma_ring_.host_base());
+            const std::size_t ring_cap = shared_dma_ring_.capacity();
+            uint8_t* bounce = dma_base;
+            std::size_t bcap = kTrunkExpertStrideBytes;
+            if (ring_cap >= kTrunkExpertStrideBytes + 65536ULL) {
+                // Disjoint upper slice [3.25 MiB .. ring_cap): zero overlap with ExpertCache LFU slot 0
+                bounce = dma_base + kTrunkExpertStrideBytes;
+                bcap = std::min<std::size_t>(kTrunkExpertStrideBytes, ring_cap - kTrunkExpertStrideBytes);
+            } else {
+                (void)expert_cache_.flush_async_replacement();
+            }
             auto* dst_b = static_cast<uint8_t*>(h_dst);
             const auto* src_b = static_cast<const uint8_t*>(d_src);
             std::size_t off = 0U;
@@ -6279,6 +6321,8 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
     impl_->prefill_session_has_counts_ = false;
     impl_->prefill_session_expert_counts_.fill(0U);
     impl_->active_evict_start_slot_ = 0xffffffffU;
+    (void)impl_->expert_cache_.flush_async_replacement();
+    impl_->prefill_pipeline_.bind_external_cold_kv_slab(nullptr, 0U, nullptr);
     if (impl_->streamer_alias_slots_ > 0U &&
         impl_->prefill_pipeline_.config().defer_streamer_vram_bind &&
         impl_->prefill_pipeline_.config().defer_scratch_vram_bind) {
@@ -6313,22 +6357,29 @@ void Engine::begin_prefill_session(bool need_cold_kv, uint32_t span_len) noexcep
         const uint32_t need_sc = static_cast<uint32_t>(
             (sc_need_b + kTrunkExpertStrideBytes - 1ULL) / kTrunkExpertStrideBytes);
         uint32_t cursor = total_ec;
-        if (cursor > need_st + need_sc + 64U) {
+        bool dyn_ok = (cursor > need_st + need_sc + 64U);
+        if (dyn_ok) {
             if (need_st > 0U) {
                 cursor -= need_st;
                 auto* st_base = static_cast<uint8_t*>(
                     impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
-                (void)impl_->prefill_pipeline_.bind_external_streamer_vram(
-                    st_base, static_cast<std::size_t>(need_st) * kTrunkExpertStrideBytes, epv);
+                if (!impl_->prefill_pipeline_.bind_external_streamer_vram(
+                        st_base, static_cast<std::size_t>(need_st) * kTrunkExpertStrideBytes, epv)) {
+                    dyn_ok = false;
+                }
             }
-
-            cursor -= need_sc;
-            auto* sc_base = static_cast<uint8_t*>(
-                impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
-            (void)impl_->prefill_pipeline_.bind_external_scratch_vram(
-                sc_base, static_cast<std::size_t>(need_sc) * kTrunkExpertStrideBytes,
-                eff_macro, eff_chunk, eff_ctx);
-
+            if (dyn_ok) {
+                cursor -= need_sc;
+                auto* sc_base = static_cast<uint8_t*>(
+                    impl_->expert_cache_.slot_raw_device_ptr(static_cast<int32_t>(cursor)));
+                if (!impl_->prefill_pipeline_.bind_external_scratch_vram(
+                        sc_base, static_cast<std::size_t>(need_sc) * kTrunkExpertStrideBytes,
+                        eff_macro, eff_chunk, eff_ctx)) {
+                    dyn_ok = false;
+                }
+            }
+        }
+        if (dyn_ok) {
             if (need_cold_kv && impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr && cursor > 512U) {
                 const uint32_t want_cold = (eff_span <= 256U) ? 16U : ((eff_span <= pfc.max_chunk_tokens) ? 24U : 168U);
                 const uint32_t cold_slots = std::min<uint32_t>(want_cold, cursor - 512U);
@@ -6376,6 +6427,10 @@ void Engine::end_prefill_session(bool adapt_experts) noexcept {
     }
     impl_->active_evict_start_slot_ = 0xffffffffU;
     impl_->prefill_session_has_counts_ = false;
+    impl_->last_prefill_h_nextn_dev_ = nullptr;
+    if (impl_->prefill_pipeline_.is_initialized()) {
+        impl_->prefill_pipeline_.bind_external_cold_kv_slab(nullptr, 0U, nullptr);
+    }
 }
 
 bool Engine::vision_enabled() const noexcept {
@@ -6428,6 +6483,11 @@ bool Engine::encode_image_rgb(const VisionRgbImage& rgb,
     if (hipStreamSynchronize(stream) != hipSuccess) {
         return set_err(err_out, "encode_image_rgb: stream sync before borrow failed");
     }
+    (void)impl_->expert_cache_.flush_async_replacement();
+    if (impl_->expert_cache_.sdma_stream() != nullptr &&
+        hipStreamSynchronize(impl_->expert_cache_.sdma_stream()) != hipSuccess) {
+        return set_err(err_out, "encode_image_rgb: sdma_stream sync before borrow failed");
+    }
 
     const uint32_t borrow_start = total_slots - need_slots;
     const auto t_evict0 = std::chrono::steady_clock::now();
@@ -6446,14 +6506,21 @@ bool Engine::encode_image_rgb(const VisionRgbImage& rgb,
         rgb, d_borrow_base, d_borrow_bytes, h_bounce, h_bounce_bytes, stream, out, err_out,
         impl_->expert_cache_.sdma_stream());
 
-    (void)hipStreamSynchronize(stream);
+    const hipError_t sync_comp = hipStreamSynchronize(stream);
+    const hipError_t sync_sdma =
+        (impl_->expert_cache_.sdma_stream() != nullptr)
+            ? hipStreamSynchronize(impl_->expert_cache_.sdma_stream())
+            : hipSuccess;
     // Immediately restore all borrowed tail slots -> 0 permanent VRAM slots lost!
     const auto t_refill0 = std::chrono::steady_clock::now();
     (void)impl_->expert_cache_.refill_evicted_tail_slots(
         &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
-    (void)impl_->expert_cache_.acquire_coherence_on_stream(stream);
+    const hipError_t coh_err = impl_->expert_cache_.acquire_coherence_on_stream(stream);
     const auto t_refill1 = std::chrono::steady_clock::now();
 
+    if (sync_comp != hipSuccess || sync_sdma != hipSuccess || coh_err != hipSuccess) {
+        return set_err(err_out, "encode_image_rgb: stream sync or ExpertCache coherence acquire failed");
+    }
     if (ok) {
         out->borrowed_vram_slots = need_slots;
         out->refill_ms = std::chrono::duration<double, std::milli>(t_evict1 - t_evict0).count() +
@@ -6501,13 +6568,18 @@ bool Engine::prefill_multimodal(const MultimodalPromptPlan& plan,
         return set_err(err_out, "prefill_multimodal: invalid MultimodalPromptPlan");
     }
 
-    g_active_mm_plan = &plan;
+    struct MmPlanGuard {
+        const MultimodalPromptPlan* prev;
+        explicit MmPlanGuard(const MultimodalPromptPlan* p) noexcept : prev(g_active_mm_plan) {
+            g_active_mm_plan = p;
+        }
+        ~MmPlanGuard() noexcept { g_active_mm_plan = prev; }
+    } mm_guard(&plan);
     const bool ok = prefill_tokens(plan.tokens.data(),
                                    static_cast<uint32_t>(plan.tokens.size()),
                                    last_token_out,
                                    h_all_nextn_out,
                                    err_out);
-    g_active_mm_plan = nullptr;
     if (ok) {
         impl_->rope_pos_delta_ += plan.rope_pos_delta;
         if (!plan.image_spans.empty()) {
@@ -6631,8 +6703,12 @@ bool Engine::prefill_tokens(const int32_t* tokens,
             has_host_kv_pf && (need_cold_slab || (impl_->in_prefill_session_ && impl_->prefill_session_need_cold_kv_));
         if (need_cold_slab || req.force_host_kv_mirror) {
             impl_->state_mgr_.flush_host_kv_backfill();
+            impl_->host_kv_synced_len_ =
+                std::max(impl_->host_kv_synced_len_, impl_->state_mgr_.host_kv_synced_len());
+            impl_->mtp_host_kv_synced_len_ =
+                std::max(impl_->mtp_host_kv_synced_len_, impl_->state_mgr_.host_kv_mtp_synced_len());
         }
-        if (need_cold_slab && impl_->host_kv_synced_len_ < pos_start) {
+        if ((need_cold_slab || req.force_host_kv_mirror) && impl_->host_kv_synced_len_ < pos_start) {
             if (!impl_->mirror_host_kv_up_to(pos_start, /*include_mtp=*/false)) {
                 return set_err(err_out, "prefill_tokens: lazy pre-wrap host KV mirror failed");
             }
@@ -6640,6 +6716,11 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         const bool own_temp_session = !impl_->in_prefill_session_;
         if (own_temp_session && impl_->streamer_alias_slots_ > 0U) {
             begin_prefill_session(need_cold_slab, n_tokens);
+        } else if (!own_temp_session && need_cold_slab && !impl_->prefill_session_need_cold_kv_ &&
+                   impl_->streamer_alias_slots_ > 0U) {
+            // Session was opened without cold KV slab but now crosses 32K: safely upgrade eviction!
+            end_prefill_session(/*adapt_experts=*/false);
+            begin_prefill_session(/*need_cold_kv=*/true, n_tokens);
         }
         if (impl_->expert_cache_.acquire_coherence_on_stream(stream) != hipSuccess) {
             if (own_temp_session && impl_->in_prefill_session_) {
@@ -6686,6 +6767,79 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                 (used_macro && n_tokens <= sc.max_macro_tokens) ? sc.d_res_hc_macro
                 : ((n_tokens <= sc.max_chunk_tokens) ? sc.d_res_hc : nullptr);
         }
+        // Sync Prefill conv rings & final-token outputs BEFORE returning/refilling aliased ExpertCache
+        // tail slots (pf_res.d_last_res_hc / pf_res.d_last_norm alias borrowed tail VRAM!).
+        for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
+            auto& gs = impl_->gdn_states_[s];
+            const float* ring6 = impl_->prefill_gdn_conv_ring6_[s];
+            float* bank0 = gs.d_conv_banks[0];
+            const uint32_t copy_slots = std::min<uint32_t>(gs.num_slots(), 4U);
+            for (uint32_t slot = 0; slot < copy_slots; ++slot) {
+                const uint32_t src_row = 3U - slot;  // slot 0 -> rows[3..5], slot 1 -> rows[2..4], ...
+                if (hipMemcpyAsync(bank0 + static_cast<std::size_t>(slot) * kGdnConvHistory * kGdnConvChannels,
+                                   ring6 + static_cast<std::size_t>(src_row) * kGdnConvChannels,
+                                   static_cast<std::size_t>(kGdnConvHistory) * kGdnConvChannels * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    if (own_temp_session && impl_->in_prefill_session_) {
+                        end_prefill_session(/*adapt_experts=*/false);
+                    }
+                    return set_err(err_out, "prefill_tokens: failed syncing GDN prefill ring -> decode bank");
+                }
+            }
+            gs.conv_bank = 0U;
+            gs.conv_read_slot = 0U;
+            gs.replay_pending = 0U;
+        }
+        {
+            const float* ring16 = impl_->prefill_ple_conv_ring16_;
+            float* bank0 = impl_->ple_state_.d_conv_banks[0];
+            const uint32_t copy_slots = std::min<uint32_t>(impl_->ple_state_.num_slots(), 8U);
+            for (uint32_t slot = 0; slot < copy_slots; ++slot) {
+                const uint32_t src_row = 7U - slot;  // slot 0 -> rows[7..15], slot 1 -> rows[6..14], ...
+                if (hipMemcpyAsync(bank0 + static_cast<std::size_t>(slot) * kPleConvHistory * kHcTotalWidth,
+                                   ring16 + static_cast<std::size_t>(src_row) * kHcTotalWidth,
+                                   static_cast<std::size_t>(kPleConvHistory) * kHcTotalWidth * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                    if (own_temp_session && impl_->in_prefill_session_) {
+                        end_prefill_session(/*adapt_experts=*/false);
+                    }
+                    return set_err(err_out, "prefill_tokens: failed syncing PLE prefill ring -> decode bank");
+                }
+            }
+            impl_->ple_state_.conv_bank = 0U;
+            impl_->ple_state_.conv_read_slot = 0U;
+        }
+
+        // Copy final-token h_nextn & result_norm into Engine's canonical device output slots FIRST
+        if (pf_res.d_last_res_hc != nullptr) {
+            if (hipMemcpyAsync(impl_->d_res_ping_[0],
+                               pf_res.d_last_res_hc,
+                               kHcTotalWidth * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                if (own_temp_session && impl_->in_prefill_session_) {
+                    end_prefill_session(/*adapt_experts=*/false);
+                }
+                return set_err(err_out, "prefill_tokens: failed copying d_last_res_hc");
+            }
+        }
+        if (last_token_out != nullptr && pf_res.d_last_norm != nullptr) {
+            if (hipMemcpyAsync(impl_->d_result_norm_,
+                               pf_res.d_last_norm,
+                               kHiddenDim * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                if (own_temp_session && impl_->in_prefill_session_) {
+                    end_prefill_session(/*adapt_experts=*/false);
+                }
+                return set_err(err_out, "prefill_tokens: failed copying d_last_norm");
+            }
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            if (own_temp_session && impl_->in_prefill_session_) {
+                end_prefill_session(/*adapt_experts=*/false);
+            }
+            return set_err(err_out, "prefill_tokens: hipStreamSynchronize failed");
+        }
+
         if (impl_->in_prefill_session_) {
             if (impl_->prefill_pipeline_.has_last_expert_counts()) {
                 const uint32_t* cnt = impl_->prefill_pipeline_.last_expert_counts();
@@ -6705,68 +6859,12 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                 impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr,
                 400U);
             impl_->active_evict_start_slot_ = 0xffffffffU;
+            impl_->last_prefill_h_nextn_dev_ = nullptr;
         } else if (impl_->streamer_alias_slots_ > 0U) {
             (void)impl_->expert_cache_.refill_evicted_tail_slots(
                 &impl_->pack_, impl_->trunk_arena_.is_loaded() ? &impl_->trunk_arena_ : nullptr);
             impl_->active_evict_start_slot_ = 0xffffffffU;
-        }
-
-        // Sync Prefill conv rings -> Engine decode conv banks (bank 0, slots 0..3 / 0..4)
-        // preserving exact n_rs_seq+1 rollback slots across both GDN (30L) and PLE (blk.1)!
-        for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
-            auto& gs = impl_->gdn_states_[s];
-            const float* ring6 = impl_->prefill_gdn_conv_ring6_[s];
-            float* bank0 = gs.d_conv_banks[0];
-            const uint32_t copy_slots = std::min<uint32_t>(gs.num_slots(), 4U);
-            for (uint32_t slot = 0; slot < copy_slots; ++slot) {
-                const uint32_t src_row = 3U - slot;  // slot 0 -> rows[3..5], slot 1 -> rows[2..4], ...
-                if (hipMemcpyAsync(bank0 + static_cast<std::size_t>(slot) * kGdnConvHistory * kGdnConvChannels,
-                                   ring6 + static_cast<std::size_t>(src_row) * kGdnConvChannels,
-                                   static_cast<std::size_t>(kGdnConvHistory) * kGdnConvChannels * sizeof(float),
-                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                    return set_err(err_out, "prefill_tokens: failed syncing GDN prefill ring -> decode bank");
-                }
-            }
-            gs.conv_bank = 0U;
-            gs.conv_read_slot = 0U;
-            gs.replay_pending = 0U;
-        }
-        {
-            const float* ring16 = impl_->prefill_ple_conv_ring16_;
-            float* bank0 = impl_->ple_state_.d_conv_banks[0];
-            const uint32_t copy_slots = std::min<uint32_t>(impl_->ple_state_.num_slots(), 8U);
-            for (uint32_t slot = 0; slot < copy_slots; ++slot) {
-                const uint32_t src_row = 7U - slot;  // slot 0 -> rows[7..15], slot 1 -> rows[6..14], ...
-                if (hipMemcpyAsync(bank0 + static_cast<std::size_t>(slot) * kPleConvHistory * kHcTotalWidth,
-                                   ring16 + static_cast<std::size_t>(src_row) * kHcTotalWidth,
-                                   static_cast<std::size_t>(kPleConvHistory) * kHcTotalWidth * sizeof(float),
-                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                    return set_err(err_out, "prefill_tokens: failed syncing PLE prefill ring -> decode bank");
-                }
-            }
-            impl_->ple_state_.conv_bank = 0U;
-            impl_->ple_state_.conv_read_slot = 0U;
-        }
-
-        // Copy final-token h_nextn & result_norm into Engine's canonical device output slots
-        if (pf_res.d_last_res_hc != nullptr) {
-            if (hipMemcpyAsync(impl_->d_res_ping_[0],
-                               pf_res.d_last_res_hc,
-                               kHcTotalWidth * sizeof(float),
-                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                return set_err(err_out, "prefill_tokens: failed copying d_last_res_hc");
-            }
-        }
-        if (last_token_out != nullptr && pf_res.d_last_norm != nullptr) {
-            if (hipMemcpyAsync(impl_->d_result_norm_,
-                               pf_res.d_last_norm,
-                               kHiddenDim * sizeof(float),
-                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                return set_err(err_out, "prefill_tokens: failed copying d_last_norm");
-            }
-        }
-        if (hipStreamSynchronize(stream) != hipSuccess) {
-            return set_err(err_out, "prefill_tokens: hipStreamSynchronize failed");
+            impl_->last_prefill_h_nextn_dev_ = nullptr;
         }
 
         if (!impl_->state_mgr_.advance(n_tokens, tokens, /*gdn_replay_added=*/0U)) {
@@ -6807,6 +6905,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                    : ((n_tokens < 512U) ? PrefillGemmMode::kLlamaBf16HpaGt32
                                         : PrefillGemmMode::kLlamaDenseF16));
 
+    impl_->prefill_rb1_valid_ = false;
     const bool use_zs = (impl_->active_mode_ != SchedMode::kSync) && !impl_->in_prefill_session_;
     const bool has_host_kv = (impl_->state_mgr_.host_kv_k_by_slot(0) != nullptr &&
                               impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
@@ -6827,9 +6926,14 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         DecodeOutputs* chunk_out = is_last_chunk ? last_token_out : nullptr;
 
         const bool need_cold_kv_short = has_host_kv && ((cur_pos + kt) > kv_cap);
-        if (need_cold_kv_short && impl_->host_kv_synced_len_ < cur_pos) {
-            if (!impl_->mirror_host_kv_up_to(cur_pos, /*include_mtp=*/false)) {
-                return set_err(err_out, "prefill_tokens: short pre-wrap host KV mirror failed");
+        if (need_cold_kv_short) {
+            impl_->state_mgr_.flush_host_kv_backfill();
+            impl_->host_kv_synced_len_ =
+                std::max(impl_->host_kv_synced_len_, impl_->state_mgr_.host_kv_synced_len());
+            if (impl_->host_kv_synced_len_ < cur_pos) {
+                if (!impl_->mirror_host_kv_up_to(cur_pos, /*include_mtp=*/false)) {
+                    return set_err(err_out, "prefill_tokens: short pre-wrap host KV mirror failed");
+                }
             }
         }
         if (impl_->expert_cache_.acquire_coherence_on_stream(impl_->stream_compute_) != hipSuccess) {
@@ -6892,6 +6996,8 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                     }
                 }
                 impl_->host_kv_synced_len_ = cur_pos + kt;
+                impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
+                                                      impl_->mtp_host_kv_synced_len_);
             }
         } else {
             if (!impl_->forward_step_sync(
@@ -6907,6 +7013,8 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                     }
                 }
                 impl_->host_kv_synced_len_ = cur_pos + kt;
+                impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
+                                                      impl_->mtp_host_kv_synced_len_);
             }
         }
 
@@ -6946,9 +7054,14 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
                               impl_->state_mgr_.host_kv_v_by_slot(0) != nullptr);
     const bool need_cold_kv_sync =
         has_host_kv && ((step_start_pos + n_tokens) > impl_->state_mgr_.vram_kv_window());
-    if (need_cold_kv_sync && impl_->host_kv_synced_len_ < step_start_pos) {
-        if (!impl_->mirror_host_kv_up_to(step_start_pos, /*include_mtp=*/false)) {
-            return set_err(err_out, "forward_decode_tokens: lazy pre-wrap host KV mirror failed");
+    if (need_cold_kv_sync) {
+        impl_->state_mgr_.flush_host_kv_backfill();
+        impl_->host_kv_synced_len_ =
+            std::max(impl_->host_kv_synced_len_, impl_->state_mgr_.host_kv_synced_len());
+        if (impl_->host_kv_synced_len_ < step_start_pos) {
+            if (!impl_->mirror_host_kv_up_to(step_start_pos, /*include_mtp=*/false)) {
+                return set_err(err_out, "forward_decode_tokens: lazy pre-wrap host KV mirror failed");
+            }
         }
     }
     const bool use_defer = defer_gdn_commit || (n_tokens > 1U);
@@ -6968,10 +7081,18 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
     if (ok && has_host_kv && (step_start_pos + n_tokens) > impl_->state_mgr_.vram_kv_window()) {
         const uint32_t kv_cap = impl_->state_mgr_.vram_kv_window();
         const std::size_t cell_bytes = impl_->state_mgr_.kv_cell_bytes();
-        uint8_t* bounce = static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
+        uint8_t* dma_base = static_cast<uint8_t*>(impl_->shared_dma_ring_.host_base());
+        const std::size_t ring_cap = impl_->shared_dma_ring_.capacity();
+        uint8_t* bounce = nullptr;
+        std::size_t bounce_cap = 0U;
+        if (dma_base != nullptr && ring_cap >= kTrunkExpertStrideBytes + 65536ULL) {
+            // Disjoint upper slice [3.25 MiB .. ring_cap): zero overlap with ExpertCache LFU slot 0
+            bounce = dma_base + kTrunkExpertStrideBytes;
+            bounce_cap = ring_cap - kTrunkExpertStrideBytes;
+        }
         const std::size_t stride_bytes = static_cast<std::size_t>(n_tokens) * cell_bytes;
         // Batch all 10 QSA layers (K+V = <=100 KiB << 4 MiB) with ONE single stream sync!
-        if (bounce != nullptr && (20ULL * stride_bytes <= kTrunkExpertStrideBytes)) {
+        if (bounce != nullptr && (20ULL * stride_bytes <= bounce_cap)) {
             for (uint32_t q = 0; q < kNumBackboneQsaLayers; ++q) {
                 const auto& ekv = impl_->qsa_kv_views_[q];
                 const auto* dk_b = reinterpret_cast<const uint8_t*>(ekv.d_k_cache);
@@ -7015,6 +7136,8 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
             }
         }
         impl_->host_kv_synced_len_ = step_start_pos + n_tokens;
+        impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
+                                              impl_->mtp_host_kv_synced_len_);
     }
     return ok;
 }
@@ -7577,8 +7700,8 @@ bool Engine::sync_state_from_state_manager() noexcept {
     impl_->prefill_rb1_valid_ = false;
     impl_->rope_pos_delta_ = 0;
     impl_->session_has_vision_ = false;
-    impl_->host_kv_synced_len_ = impl_->state_mgr_.seq_len();
-    impl_->mtp_host_kv_synced_len_ = impl_->state_mgr_.mtp_kv_len();
+    impl_->host_kv_synced_len_ = impl_->state_mgr_.host_kv_synced_len();
+    impl_->mtp_host_kv_synced_len_ = impl_->state_mgr_.host_kv_mtp_synced_len();
     const hipStream_t stream = impl_->stream_compute_;
     for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
         auto& gs = impl_->gdn_states_[s];

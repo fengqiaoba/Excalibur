@@ -872,8 +872,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
             const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
             #pragma unroll
             for (uint32_t k = 0; k < 4U; ++k) {
-                const uint32_t u = us[k];
-                const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+                const uint32_t u = (us[k] & 0x80000000U) ? 0U : us[k];
+                const uint32_t b = (u >> 20U) & 0x7ffU;
                 if (b > chosen_bin) {
                     const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
                     if (idx < kIndexerTopKBlocks) {
@@ -889,8 +889,9 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
             }
         }
         for (uint32_t p = (n_vec << 2U) + tid; p < n_vis_pools; p += 256U) {
-            const uint32_t u = __float_as_uint(row[p]);
-            const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+            const uint32_t raw_u = __float_as_uint(row[p]);
+            const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
+            const uint32_t b = (u >> 20U) & 0x7ffU;
             if (b > chosen_bin) {
                 const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
                 if (idx < kIndexerTopKBlocks) {
@@ -1043,13 +1044,15 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
             const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
             #pragma unroll
             for (uint32_t k = 0; k < 4U; ++k) {
-                if ((us[k] & mask) == prefix) {
-                    atomicAdd(&s_hist[(us[k] >> shift) & 0x3ffU], 1U);
+                const uint32_t u = (us[k] & 0x80000000U) ? 0U : us[k];
+                if ((u & mask) == prefix) {
+                    atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
                 }
             }
         }
         for (uint32_t p = (n_vec << 2U) + tid; p < n_vis_pools; p += 256U) {
-            const uint32_t u = __float_as_uint(row[p]);
+            const uint32_t raw_u = __float_as_uint(row[p]);
+            const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
             if ((u & mask) == prefix) {
                 atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
             }
@@ -1088,7 +1091,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_select_top512(
         bool is_gt = false;
         bool is_eq = false;
         if (p < n_vis_pools) {
-            const uint32_t u = __float_as_uint(row[p]);
+            const uint32_t raw_u = __float_as_uint(row[p]);
+            const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
             is_gt = (u > thresh_u);
             is_eq = (u == thresh_u);
         }
@@ -1372,7 +1376,13 @@ __global__ __launch_bounds__(128, 2) void k_qsa_prefill_fa2_w32(
                 if constexpr (HasColdKv) {
                     if (cell < evict_cutoff) {
                         const int32_t cb = d_pool_to_cold[cell >> 2U];
-                        encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                        if (cb < 0) {
+                            v0 = 0U;
+                            v1 = 0U;
+                            encoded_slot = 0;
+                        } else {
+                            encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                        }
                     } else {
                         encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
                     }
@@ -1866,7 +1876,12 @@ __global__ __launch_bounds__(256, 1) void k_qsa_prefill_fa2_w32_q4(
                 if constexpr (HasColdKv) {
                     if (cell < evict_cutoff) {
                         const int32_t cb = d_pool_to_cold[cell >> 2U];
-                        encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                        if (cb < 0) {
+                            vm = 0U;
+                            encoded_slot = 0;
+                        } else {
+                            encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                        }
                     } else {
                         encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
                     }
@@ -2399,7 +2414,12 @@ __global__ __launch_bounds__(256, 2) void k_qsa_prefill_fa2_w32_q4_regq(
                 if constexpr (HasColdKv) {
                     if (cell < evict_cutoff) {
                         const int32_t cb = d_pool_to_cold[cell >> 2U];
-                        encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                        if (cb < 0) {
+                            vm = 0U;
+                            encoded_slot = 0;
+                        } else {
+                            encoded_slot = -1 - static_cast<int32_t>((static_cast<uint32_t>(cb) << 2U) + (cell & 3U));
+                        }
                     } else {
                         encoded_slot = static_cast<int32_t>(kv_cache_slot(cell, ring_cap));
                     }
@@ -3134,7 +3154,8 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
                                         ? dbg->score_stride
                                         : n_pools_pad;
         const uint32_t max_pad = std::max(n_pools_pad, dbg_stride);
-        if (n_pools_pad > ws.max_pools_padded) {
+        if (max_pad > ws.max_pools_padded ||
+            (dbg != nullptr && dbg->score_stride > 0U && dbg->score_stride < n_pools_pad)) {
             return hipErrorInvalidValue;
         }
 
@@ -3572,7 +3593,7 @@ hipError_t qsa_prefill_fa2_gpu(uint32_t pos_start,
 
     // 6. Optional output projection W_o [4096 -> 2048]
     if (d_out_attn_output != nullptr) {
-        if (weights.w_out_bf16 == nullptr) {
+        if (weights.w_out_bf16 == nullptr || d_out_bf16_direct != nullptr) {
             return hipErrorInvalidValue;
         }
         XCAL_HIP_RETURN_IF_ERR(launch_qsa_bf16_proj(
@@ -3782,8 +3803,18 @@ hipError_t qsa_prefill_cold_stage_and_fa2_gpu(uint32_t pos_start,
     const uint32_t evict_cutoff = pos_end - kv_cache.vram_ring_capacity;
     const std::size_t kBlockKvBytes =
         static_cast<std::size_t>(kIndexerPoolStride) * kv_cell_bytes(kv_cache.kv_precision);
+    if (kv_cache.h_k_host_kv == nullptr || kv_cache.h_v_host_kv == nullptr ||
+        kv_cache.h_spill_bounce_pinned == nullptr ||
+        kv_cache.spill_bounce_bytes < (2ULL * kBlockKvBytes) ||
+        cold_ctx.d_ext_cold_slab == nullptr ||
+        cold_ctx.dma_ev[0] == nullptr || cold_ctx.dma_ev[1] == nullptr) {
+        return hipErrorInvalidValue;
+    }
     const uint32_t cold_cap_blocks =
         static_cast<uint32_t>(cold_ctx.ext_cold_slab_bytes / (2ULL * kBlockKvBytes));
+    if (cold_cap_blocks == 0U) {
+        return hipErrorInvalidValue;
+    }
     auto* d_cold_slab = static_cast<uint8_t*>(cold_ctx.d_ext_cold_slab);
     fp16_t* d_cold_k = reinterpret_cast<fp16_t*>(d_cold_slab);
     fp16_t* d_cold_v = reinterpret_cast<fp16_t*>(
@@ -3814,6 +3845,8 @@ hipError_t qsa_prefill_cold_stage_and_fa2_gpu(uint32_t pos_start,
     const auto* h_u32 = reinterpret_cast<const uint32_t*>(kv_cache.h_spill_bounce_pinned);
     const uint32_t new_cnt = h_u32[0];
     if (new_cnt > max_new_cap) {
+        cold_ctx.gpu_p2s_ready = false;
+        cold_ctx.n_staged = 0U;
         return hipErrorOutOfMemory;
     }
 

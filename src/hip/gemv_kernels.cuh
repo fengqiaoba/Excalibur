@@ -356,15 +356,7 @@ __global__ __launch_bounds__(256, 4) void k_gemv_bf16_sk_w32(
     const uint32_t row_in_wg = wave_id / static_cast<uint32_t>(SplitK);
     const uint32_t sk = wave_id % static_cast<uint32_t>(SplitK);
     const uint32_t r0 = blockIdx.x * kRowsPerWg + row_in_wg;
-    if (r0 >= out_rows) {
-        return;
-    }
-
-    const uint32_t phys = (row_map != nullptr) ? row_map[r0] : r0;
-    const uint32_t chunk = cols / static_cast<uint32_t>(SplitK);
-    const uint32_t k_beg = sk * chunk;
-    const uint32_t k_end = k_beg + chunk;
-    const bf16_t* wr = w_bf16 + static_cast<std::size_t>(phys) * cols;
+    const bool valid_row = (r0 < out_rows);
 
     float acc[NTok];
     #pragma unroll
@@ -372,48 +364,56 @@ __global__ __launch_bounds__(256, 4) void k_gemv_bf16_sk_w32(
         acc[t] = 0.0f;
     }
 
-    auto dot8_exact = [](uint4 w, const float* xt, uint32_t c) noexcept -> float {
-        const float4 x0 = *reinterpret_cast<const float4*>(xt + c);
-        const float4 x1 = *reinterpret_cast<const float4*>(xt + c + 4U);
-        float wf[8];
-        unpack_bf16x8(w, wf);
-        float p = 0.0f;
-        p += wf[0] * x0.x; p += wf[1] * x0.y; p += wf[2] * x0.z; p += wf[3] * x0.w;
-        p += wf[4] * x1.x; p += wf[5] * x1.y; p += wf[6] * x1.z; p += wf[7] * x1.w;
-        return p;
-    };
+    if (valid_row) {
+        const uint32_t phys = (row_map != nullptr) ? row_map[r0] : r0;
+        const uint32_t chunk = cols / static_cast<uint32_t>(SplitK);
+        const uint32_t k_beg = sk * chunk;
+        const uint32_t k_end = k_beg + chunk;
+        const bf16_t* wr = w_bf16 + static_cast<std::size_t>(phys) * cols;
 
-    uint32_t k0 = k_beg;
-    for (; k0 + 512U <= k_end; k0 += 512U) {
-        const uint32_t c0 = k0 + lane * 8U;
-        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
-        const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+        auto dot8_exact = [](uint4 w, const float* xt, uint32_t c) noexcept -> float {
+            const float4 x0 = *reinterpret_cast<const float4*>(xt + c);
+            const float4 x1 = *reinterpret_cast<const float4*>(xt + c + 4U);
+            float wf[8];
+            unpack_bf16x8(w, wf);
+            float p = 0.0f;
+            p += wf[0] * x0.x; p += wf[1] * x0.y; p += wf[2] * x0.z; p += wf[3] * x0.w;
+            p += wf[4] * x1.x; p += wf[5] * x1.y; p += wf[6] * x1.z; p += wf[7] * x1.w;
+            return p;
+        };
+
+        uint32_t k0 = k_beg;
+        for (; k0 + 512U <= k_end; k0 += 512U) {
+            const uint32_t c0 = k0 + lane * 8U;
+            const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+            const uint4 w1 = *reinterpret_cast<const uint4*>(wr + c0 + 256U);
+            #pragma unroll
+            for (int t = 0; t < NTok; ++t) {
+                const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+                acc[t] += dot8_exact(w0, xt, c0);
+                acc[t] += dot8_exact(w1, xt, c0 + 256U);
+            }
+        }
+        for (; k0 < k_end; k0 += 256U) {
+            const uint32_t c0 = k0 + lane * 8U;
+            const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
+            #pragma unroll
+            for (int t = 0; t < NTok; ++t) {
+                const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
+                acc[t] += dot8_exact(w0, xt, c0);
+            }
+        }
+
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
-            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
-            acc[t] += dot8_exact(w0, xt, c0);
-            acc[t] += dot8_exact(w1, xt, c0 + 256U);
-        }
-    }
-    for (; k0 < k_end; k0 += 256U) {
-        const uint32_t c0 = k0 + lane * 8U;
-        const uint4 w0 = *reinterpret_cast<const uint4*>(wr + c0);
-        #pragma unroll
-        for (int t = 0; t < NTok; ++t) {
-            const float* xt = x_f32 + static_cast<std::size_t>(t) * cols;
-            acc[t] += dot8_exact(w0, xt, c0);
-        }
-    }
-
-    #pragma unroll
-    for (int t = 0; t < NTok; ++t) {
-        const float s = wave32_sum_f32(acc[t]);
-        if (lane == 0U) {
-            s_part[row_in_wg][sk][t] = s;
+            const float s = wave32_sum_f32(acc[t]);
+            if (lane == 0U) {
+                s_part[row_in_wg][sk][t] = s;
+            }
         }
     }
     __syncthreads();
-    if (sk == 0U && lane == 0U) {
+    if (valid_row && sk == 0U && lane == 0U) {
         #pragma unroll
         for (int t = 0; t < NTok; ++t) {
             float tot = 0.0f;

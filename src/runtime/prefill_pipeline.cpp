@@ -792,7 +792,11 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
     if (!initialized_) {
         return set_err(err_out, "PrefillPipeline: not initialized");
     }
-    if (h_chunk_tokens == nullptr || n_tokens == 0U || n_tokens > cfg_.max_chunk_tokens) {
+    const uint32_t eff_max_chunk =
+        (scratch_.max_chunk_tokens > 0U)
+            ? std::min<uint32_t>(cfg_.max_chunk_tokens, scratch_.max_chunk_tokens)
+            : cfg_.max_chunk_tokens;
+    if (h_chunk_tokens == nullptr || n_tokens == 0U || n_tokens > eff_max_chunk) {
         return set_err(err_out, "PrefillPipeline::prefill_single_chunk: invalid chunk length");
     }
     const uint32_t pos_end = pos_start + n_tokens;
@@ -1141,6 +1145,7 @@ bool PrefillPipeline::prefill_single_chunk(PrefillEngineViews& views,
             float* direct_attn_out =
                 cfg_.use_m61_dual_track_bf16_proj ? nullptr : scratch_.d_sublayer_out;
             cold_kv_ctx_.defer_host_kv_mirror =
+                !opts.force_host_kv_mirror &&
                 (kv_local.vram_ring_capacity > 0U && pos_end <= kv_local.vram_ring_capacity);
             cold_kv_ctx_.persistent_layer_mode = false;
             if (!check_hip_err(qsa_prefill_fa2_gpu(pos_start,
@@ -1638,7 +1643,7 @@ bool PrefillPipeline::prefill_macro_batch(PrefillEngineViews& views,
             }
             const int32_t qslot = qsa_slot_index(il);
             const auto& qkv = views.qsa_kv[qslot];
-            cold_kv_ctx_.defer_host_kv_mirror = true;
+            cold_kv_ctx_.defer_host_kv_mirror = !opts.force_host_kv_mirror;
             if (qkv.vram_ring_capacity > 0U && (pos_start + n_tokens) > qkv.vram_ring_capacity) {
                 const uint32_t max_evict = (pos_start + n_tokens) - qkv.vram_ring_capacity;
                 const uint32_t max_ep = (max_evict + kIndexerPoolStride - 1U) / kIndexerPoolStride;
@@ -2356,6 +2361,7 @@ bool PrefillPipeline::prefill_sequence(PrefillEngineViews& views,
         const bool is_final = (off + chunk_n == n_tokens);
 
         PrefillRequestOptions chunk_opts{};
+        chunk_opts.force_host_kv_mirror = opts.force_host_kv_mirror;
         chunk_opts.d_inp_pos_4d = opts.d_inp_pos_4d
                                       ? (opts.d_inp_pos_4d + static_cast<std::size_t>(off) * 4U)
                                       : nullptr;

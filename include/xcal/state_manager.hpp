@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -298,11 +299,26 @@ public:
 
     // Host KV ownership/sync watermark & optional deferred async backfill barrier
     using HostKvFlushFn = void (*)(void*) noexcept;
-    uint32_t host_kv_synced_len() const noexcept { return host_kv_synced_len_; }
-    uint32_t host_kv_mtp_synced_len() const noexcept { return host_kv_mtp_synced_len_; }
+    uint32_t host_kv_synced_len() const noexcept {
+        return host_kv_synced_len_.load(std::memory_order_acquire);
+    }
+    uint32_t host_kv_mtp_synced_len() const noexcept {
+        return host_kv_mtp_synced_len_.load(std::memory_order_acquire);
+    }
     void mark_host_kv_synced(uint32_t bb_len, uint32_t mtp_len) noexcept {
-        host_kv_synced_len_ = bb_len;
-        host_kv_mtp_synced_len_ = mtp_len;
+        host_kv_synced_len_.store(bb_len, std::memory_order_release);
+        host_kv_mtp_synced_len_.store(mtp_len, std::memory_order_release);
+    }
+    // Monotonic atomic completion for background host-KV backfill (never rewinds main-thread progress!)
+    void complete_host_kv_backfill(uint32_t bb_len, uint32_t mtp_len) noexcept {
+        uint32_t cur = host_kv_synced_len_.load(std::memory_order_acquire);
+        while (cur < bb_len &&
+               !host_kv_synced_len_.compare_exchange_weak(
+                   cur, bb_len, std::memory_order_release, std::memory_order_acquire)) {}
+        uint32_t cur_m = host_kv_mtp_synced_len_.load(std::memory_order_acquire);
+        while (cur_m < mtp_len &&
+               !host_kv_mtp_synced_len_.compare_exchange_weak(
+                   cur_m, mtp_len, std::memory_order_release, std::memory_order_acquire)) {}
     }
     void set_host_kv_backfill_barrier(HostKvFlushFn fn, void* ctx) noexcept {
         host_kv_flush_fn_ = fn;
@@ -355,8 +371,8 @@ private:
 
     uint8_t* h_kv_k_ = nullptr;
     uint8_t* h_kv_v_ = nullptr;
-    uint32_t host_kv_synced_len_ = 0;
-    uint32_t host_kv_mtp_synced_len_ = 0;
+    std::atomic<uint32_t> host_kv_synced_len_{0};
+    std::atomic<uint32_t> host_kv_mtp_synced_len_{0};
     mutable HostKvFlushFn host_kv_flush_fn_ = nullptr;
     mutable void* host_kv_flush_ctx_ = nullptr;
 

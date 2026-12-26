@@ -416,21 +416,16 @@ bool StateManager::rollback_to(uint32_t target_pos,
         return true;
     }
 
+    // Unconditionally drain any deferred host KV backfill before rolling back state or touching host_kv!
+    flush_host_kv_backfill();
+
     const uint32_t old_pos = seq_len_;
     const uint32_t rejected = old_pos - target_pos;
 
-    // 1. O(1) cursor rewind for token history, GDN replay pending count, and MTP refresh queue
-    token_history_.resize(target_pos);
-    gdn_replay_pending_ = (gdn_replay_pending_ >= rejected) ? (gdn_replay_pending_ - rejected) : 0U;
-    if (mtp_kv_len_ > target_pos) {
-        mtp_kv_len_ = target_pos;
-    }
-    while (!mtp_pending_.empty() && mtp_pending_.back().pos >= target_pos) {
-        mtp_pending_.pop_back();
-    }
-
-    // 2. Restore exact pre-speculative GDN S & conv ring checkpoint if captured at target_pos
-    if (checkpoint_valid_ && checkpoint_pos_ == target_pos && cfg_.allocate_gdn_s_checkpoint) {
+    // 1. Restore exact pre-speculative GDN S & conv ring checkpoint FIRST (before mutating metadata)
+    const bool restored_ckpt =
+        (checkpoint_valid_ && checkpoint_pos_ == target_pos && cfg_.allocate_gdn_s_checkpoint);
+    if (restored_ckpt) {
         if (hipMemcpyAsync(d_gdn_s_, d_gdn_s_ckpt_, budget_.gdn_s_committed_bytes,
                            hipMemcpyDeviceToDevice, stream) != hipSuccess ||
             hipMemcpyAsync(d_gdn_conv_, d_gdn_conv_ckpt_, budget_.gdn_conv_ring_bytes,
@@ -441,8 +436,6 @@ bool StateManager::rollback_to(uint32_t target_pos,
                            hipMemcpyDeviceToDevice, stream) != hipSuccess) {
             return false;
         }
-        mtp_kv_len_ = checkpoint_mtp_kv_len_;
-        gdn_replay_pending_ = checkpoint_replay_pending_;
     }
 
     // 3. Clean rejected QSA KV & invalidated 4-token pooled indexer blocks across all 11 layers.
@@ -523,7 +516,29 @@ bool StateManager::rollback_to(uint32_t target_pos,
         }
     }
 
+    // Commit host metadata only after all HIP rollback operations succeeded
+    token_history_.resize(target_pos);
+    if (restored_ckpt) {
+        mtp_kv_len_ = checkpoint_mtp_kv_len_;
+        gdn_replay_pending_ = checkpoint_replay_pending_;
+    } else {
+        gdn_replay_pending_ =
+            (gdn_replay_pending_ >= rejected) ? (gdn_replay_pending_ - rejected) : 0U;
+        if (mtp_kv_len_ > target_pos) {
+            mtp_kv_len_ = target_pos;
+        }
+    }
+    while (!mtp_pending_.empty() && mtp_pending_.back().pos >= target_pos) {
+        mtp_pending_.pop_back();
+    }
+    if (checkpoint_valid_ && target_pos < checkpoint_pos_) {
+        checkpoint_valid_ = false;
+    }
     seq_len_ = target_pos;
+    if (host_kv_synced_len() > target_pos || host_kv_mtp_synced_len() > mtp_kv_len_) {
+        mark_host_kv_synced(std::min(host_kv_synced_len(), target_pos),
+                            std::min(host_kv_mtp_synced_len(), mtp_kv_len_));
+    }
     return true;
 }
 
@@ -785,6 +800,8 @@ bool StateManager::import_snapshot(const StateSnapshot& snap, hipStream_t stream
             }
         }
         mark_host_kv_synced(snap.seq_len, std::min(snap.seq_len, snap.mtp_kv_len));
+    } else if (snap.seq_len > cfg_.vram_kv_window) {
+        mark_host_kv_synced(0U, 0U);
     }
 
     if (stream != nullptr) {

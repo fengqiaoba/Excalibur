@@ -405,13 +405,13 @@ __global__ __launch_bounds__(256, 2) void k_ple_gate_and_norm(
 }
 
 __global__ __launch_bounds__(256, 2) void k_ple_dilated_conv_add(
-    const float* XCAL_RESTRICT d_res_hc_in,   // [C, 8192]
+    const float* d_res_hc_in,                 // [C, 8192] (may alias d_res_hc_out)
     const float* XCAL_RESTRICT d_gated,       // [C, 8192]
     const float* XCAL_RESTRICT d_norm_conv,   // [C, 8192]
     const float* XCAL_RESTRICT d_ring16,      // [16, 8192]
     const float* XCAL_RESTRICT w_conv1d,      // [8192 * 4]
     uint32_t n_tokens,
-    float* XCAL_RESTRICT d_res_hc_out,        // [C, 8192]
+    float* d_res_hc_out,                      // [C, 8192]
     float* XCAL_RESTRICT d_dbg_conv_out) {    // optional [C, 8192]
 #if defined(__HIP_DEVICE_COMPILE__)
     const uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;

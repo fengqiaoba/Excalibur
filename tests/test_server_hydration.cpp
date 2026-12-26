@@ -1944,9 +1944,128 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
             }
         }
         std::printf("  [PASS] [R5-a 4I] Deferred async Host KV backfill + StateManager barrier verified!\n");
+
+        // [Stage 8A 4J / D4-P0-1] A->B->A deferred backfill + new tail write BEFORE bg thread wakes:
+        // verifies new tail [len_a .. len_a + 16) is NOT zeroed, stale [len_a + 16 .. len_b) IS zeroed,
+        // and host_kv_synced_len is NOT rewound backwards from len_a + 16 to len_a!
+        sm.reset(nullptr);
+        std::vector<int32_t> tok_b2(len_b);
+        for (uint32_t i = 0; i < len_b; ++i) tok_b2[i] = 3000 + static_cast<int32_t>(i);
+        TEST_ASSERT(sm.advance(len_b, tok_b2.data(), 0U), "Stage 8A 4J: advance B failed");
+        for (uint32_t q = 0; q < nq; ++q) {
+            std::memset(sm.host_kv_k_raw_by_slot(q, 0), 0xEE, len_b * cell_b);
+            std::memset(sm.host_kv_v_raw_by_slot(q, 0), 0xDD, len_b * cell_b);
+        }
+        sm.set_mtp_kv_len(len_b);
+        sm.mark_host_kv_synced(len_b, len_b);
+
+        HydrationStats hyd2{};
+        TEST_ASSERT(pc.restore_longest_prefix(qa, &sm, 1U, nullptr, &hyd2, &err,
+                                              /*defer_host_kv_backfill=*/true) &&
+                        hyd2.matched_tokens == len_a,
+                    "Stage 8A 4J: deferred restore A over B failed");
+        // Simulate new tail written into [len_a .. new_len) while bg_kv_thread_ is still paused
+        const uint32_t tail_new = 16U;
+        const uint32_t new_len = len_a + tail_new;
+        for (uint32_t q = 0; q < nq; ++q) {
+            std::memset(sm.host_kv_k_raw_by_slot(q, len_a), 0x5A, tail_new * cell_b);
+            std::memset(sm.host_kv_v_raw_by_slot(q, len_a), 0xA5, tail_new * cell_b);
+        }
+        sm.mark_host_kv_synced(new_len, new_len);
+        pc.release_deferred_bg_copy();
+        sm.flush_host_kv_backfill();
+
+        TEST_ASSERT(sm.host_kv_synced_len() == new_len && sm.host_kv_mtp_synced_len() == new_len,
+                    "Stage 8A 4J: bg_kv_thread_ rewound host_kv_synced_len backwards!");
+        for (uint32_t q = 0; q < nq; ++q) {
+            const uint8_t* hk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, 0));
+            const uint8_t* hv = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, 0));
+            TEST_ASSERT(std::memcmp(hk, pat_a_k.data(), pat_a_k.size()) == 0 &&
+                            std::memcmp(hv, pat_a_v.data(), pat_a_v.size()) == 0,
+                        "Stage 8A 4J: Prefix A region corrupted!");
+            const uint8_t* nk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, len_a));
+            const uint8_t* nv = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, len_a));
+            for (std::size_t i = 0; i < tail_new * cell_b; ++i) {
+                TEST_ASSERT(nk[i] == 0x5AU && nv[i] == 0xA5U,
+                            "Stage 8A 4J: Newly written tail [len_a..new_len) was zeroed by bg_kv_thread_!");
+            }
+            const uint8_t* sk = static_cast<const uint8_t*>(sm.host_kv_k_raw_by_slot(q, new_len));
+            const uint8_t* sv = static_cast<const uint8_t*>(sm.host_kv_v_raw_by_slot(q, new_len));
+            for (std::size_t i = 0; i < (len_b - new_len) * cell_b; ++i) {
+                TEST_ASSERT(sk[i] == 0U && sv[i] == 0U,
+                            "Stage 8A 4J: Stale B remainder [new_len..len_b) not zeroed!");
+            }
+        }
+        std::printf("  [PASS] [Stage 8A 4J] A->B->A deferred backfill preserves new tail & monotonic synced_len!\n");
     }
 
-    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a regressions passed!\n");
+    // [Stage 8A 4K / D4-P1-2] /v1/completions max_tokens>=512 must NOT force thinking & must honor stop_token_ids
+    {
+        class CompTokenBackend final : public InferenceBackend {
+        public:
+            std::string last_effort = "SENTINEL";
+            int32_t last_max_tokens = 0;
+            uint32_t emitted_before_stop = 0;
+            bool generate(const ChatGenerationRequest& req,
+                          const StreamEmitSink& sink,
+                          GenerationTimings* timings_out,
+                          std::string* err_out) override {
+                (void)err_out;
+                last_effort = req.resolved_reasoning_effort;
+                last_max_tokens = req.max_tokens;
+                // Emit 3 normal token IDs then stop_token_id=42 then an extra token 99 that must NOT emit
+                const int32_t toks[5] = {10, 11, 12, 42, 99};
+                emitted_before_stop = 0U;
+                for (int32_t t : toks) {
+                    if (!sink.on_token_id(t)) break;
+                    ++emitted_before_stop;
+                }
+                timings_out->prompt_n = static_cast<uint32_t>(req.prompt_tokens.size());
+                timings_out->prompt_tokens_total = timings_out->prompt_n;
+                timings_out->predicted_n = emitted_before_stop;
+                return true;
+            }
+        } comp_be;
+
+        HttpServerConfig hcfg{};
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.n_ctx = 4096;
+        hcfg.log_requests_stderr = false;
+        HttpServer srv;
+        std::string herr;
+        TEST_ASSERT(srv.start(hcfg, &comp_be, nullptr, /*initial_ready=*/true, &herr),
+                    "Stage 8A 4K: HttpServer::start failed");
+        const uint16_t port = srv.bound_port();
+        HttpRawResp r{};
+        TEST_ASSERT(loopback_http_call(
+                        port, "POST", "/v1/completions",
+                        "{\"prompt\":[1,2,3],\"max_tokens\":512,\"stop_token_ids\":[42],\"stream\":false}",
+                        false, &r) && r.status == 200,
+                    "Stage 8A 4K: /v1/completions returned non-200");
+        TEST_ASSERT(comp_be.last_effort.empty() && comp_be.last_max_tokens == 512,
+                    "Stage 8A 4K: /v1/completions must keep resolved_reasoning_effort empty for max_tokens>=512!");
+        TEST_ASSERT(comp_be.emitted_before_stop == 3U,
+                    "Stage 8A 4K: /v1/completions failed to stop on stop_token_ids=[42]!");
+        TEST_ASSERT(r.body.find("</think>") == std::string::npos,
+                    "Stage 8A 4K: /v1/completions must never inject </think>!");
+
+        // Also test prompt_tokens >= n_ctx rejection BEFORE 200 SSE headers
+        std::string big_arr = "{\"prompt\":[";
+        for (uint32_t i = 0; i < 4096U; ++i) {
+            if (i) big_arr.push_back(',');
+            big_arr.push_back('1');
+        }
+        big_arr.append("],\"max_tokens\":8,\"stream\":true}");
+        HttpRawResp r_ctx{};
+        TEST_ASSERT(loopback_http_call(port, "POST", "/v1/completions", big_arr, false, &r_ctx) &&
+                        r_ctx.status == 400,
+                    "Stage 8A 4K: prompt_tokens >= n_ctx must return 400 before SSE 200!");
+        srv.stop();
+        std::printf("  [PASS] [Stage 8A 4K] /v1/completions empty effort (no </think>), stop_token_ids & n_ctx pre-SSE check verified!\n");
+    }
+
+    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A regressions passed!\n");
     return true;
 }
 

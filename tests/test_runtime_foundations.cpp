@@ -1002,6 +1002,63 @@ int main(int argc, char** argv) {
     run_gate_b_expert_cache(pack, profile_path);
     run_gate_c_state_and_doorbell();
 
+    // [Stage 8A Gate D / D1-P1-1] Verify k_gemv_bf16_sk_w32 with non-multiple odd out_rows (no barrier deadlock + exact parity)
+    {
+        std::printf("\n=== [Stage 8A Gate D] k_gemv_bf16_sk_w32 Non-Multiple Odd out_rows ===\n");
+        const uint32_t test_cols[3] = {512U, 2048U, 4096U};
+        const uint32_t test_rows[4] = {1U, 3U, 5U, 13U};
+        const uint32_t test_toks[3] = {1U, 3U, 5U};
+        float worst_err = 0.0f;
+        for (uint32_t cols : test_cols) {
+            for (uint32_t rows : test_rows) {
+                std::vector<bf16_t> h_w(static_cast<std::size_t>(rows) * cols);
+                for (std::size_t i = 0; i < h_w.size(); ++i) {
+                    const float v = static_cast<float>((static_cast<int>(i % 29U) - 14)) * 0.03125f;
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &v, sizeof(bits));
+                    h_w[i].bits = static_cast<uint16_t>(bits >> 16U);
+                }
+                bf16_t* d_w = nullptr;
+                CHECK_HIP(hipMalloc(&d_w, h_w.size() * sizeof(bf16_t)));
+                CHECK_HIP(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(bf16_t), hipMemcpyHostToDevice));
+                for (uint32_t ntok : test_toks) {
+                    std::vector<float> h_x(static_cast<std::size_t>(ntok) * cols);
+                    for (std::size_t i = 0; i < h_x.size(); ++i) {
+                        h_x[i] = static_cast<float>((static_cast<int>(i % 19U) - 9)) * 0.0625f;
+                    }
+                    float* d_x = nullptr;
+                    float* d_y = nullptr;
+                    CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+                    CHECK_HIP(hipMalloc(&d_y, static_cast<std::size_t>(ntok) * rows * sizeof(float)));
+                    CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+                    CHECK_HIP(gemv_bf16_decode_gpu(d_w, rows, cols, d_x, ntok, d_y, nullptr, 0U, nullptr));
+                    CHECK_HIP(hipDeviceSynchronize());
+                    std::vector<float> h_y(static_cast<std::size_t>(ntok) * rows, 0.0f);
+                    CHECK_HIP(hipMemcpy(h_y.data(), d_y, h_y.size() * sizeof(float), hipMemcpyDeviceToHost));
+                    for (uint32_t t = 0; t < ntok; ++t) {
+                        for (uint32_t r = 0; r < rows; ++r) {
+                            double ref = 0.0;
+                            for (uint32_t c = 0; c < cols; ++c) {
+                                uint32_t wbits = static_cast<uint32_t>(h_w[static_cast<std::size_t>(r) * cols + c].bits) << 16U;
+                                float wf = 0.0f;
+                                std::memcpy(&wf, &wbits, sizeof(wf));
+                                ref += static_cast<double>(wf) * static_cast<double>(h_x[static_cast<std::size_t>(t) * cols + c]);
+                            }
+                            const float err_v = std::fabs(h_y[static_cast<std::size_t>(t) * rows + r] - static_cast<float>(ref));
+                            if (err_v > worst_err) worst_err = err_v;
+                        }
+                    }
+                    CHECK_HIP(hipFree(d_x));
+                    CHECK_HIP(hipFree(d_y));
+                }
+                CHECK_HIP(hipFree(d_w));
+            }
+        }
+        std::printf("  [PASS] k_gemv_bf16_sk_w32 odd out_rows (1,3,5,13) x cols (512,2048,4096) x ntok (1,3,5): max_abs_err=%.2e\n",
+                    worst_err);
+        REQUIRE_TRUE(worst_err < 1e-4f, "k_gemv_bf16_sk_w32 odd out_rows numerical error exceeded 1e-4!");
+    }
+
     const auto final_gate = check_stability_gates();
     std::printf(
         "\n=== [ALL GATES PASSED] Stability: %s (%s) ===\n",

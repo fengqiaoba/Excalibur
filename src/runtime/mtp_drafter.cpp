@@ -1063,7 +1063,7 @@ bool MtpDrafter::init(const PackLoader& pack,
     }
 
     cfg_ = cfg;
-    cfg_.max_batch_tokens = std::max<uint32_t>(cfg_.max_batch_tokens, kMaxVerifyTokens + 4U);
+    cfg_.max_batch_tokens = std::clamp<uint32_t>(cfg_.max_batch_tokens, kMaxVerifyTokens + 4U, 64U);
     if (ext_state_mgr != nullptr) {
         cfg_.max_seq_len = ext_state_mgr->max_seq_len();
         cfg_.vram_kv_window = ext_state_mgr->vram_kv_window();
@@ -1592,6 +1592,9 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
             }
         }
         if (has_host_kv && target_kv_len + kv_clear > kv_cache_.vram_kv_cap) {
+            if (ext_state_mgr_ != nullptr) {
+                ext_state_mgr_->flush_host_kv_backfill();
+            }
             const uint32_t win = kv_cache_.vram_kv_cap;
             const uint32_t restore_beg = std::max(target_kv_len, win);
             const uint32_t restore_cnt = (target_kv_len + kv_clear) - restore_beg;
@@ -1697,10 +1700,18 @@ bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
         return false;
     }
     if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
-        kv_cache_.vram_kv_cap > 0U && base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap &&
-        (base_pos + n_tokens) > kv_cache_.vram_kv_cap) {
-        if (mirror_qsa_kv_range_to_host(kv_cache_, 0U, base_pos, stream) != hipSuccess) {
-            return false;
+        kv_cache_.vram_kv_cap > 0U && (base_pos + n_tokens) > kv_cache_.vram_kv_cap) {
+        if (ext_state_mgr_ != nullptr) {
+            ext_state_mgr_->flush_host_kv_backfill();
+        }
+        if (base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap) {
+            const uint32_t synced_mtp =
+                (ext_state_mgr_ != nullptr) ? ext_state_mgr_->host_kv_mtp_synced_len() : 0U;
+            if (synced_mtp < base_pos) {
+                if (mirror_qsa_kv_range_to_host(kv_cache_, synced_mtp, base_pos - synced_mtp, stream) != hipSuccess) {
+                    return false;
+                }
+            }
         }
     }
     if (base_pos > 0U && opt_prev_h_nextn == nullptr) {
@@ -1814,11 +1825,21 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
     if (base_pos > 0U && opt_h_prev_h_nextn == nullptr) {
         return false;
     }
-    if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
-        kv_cache_.vram_kv_cap > 0U && base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap &&
-        (base_pos + n_tokens) > kv_cache_.vram_kv_cap) {
-        if (mirror_qsa_kv_range_to_host(kv_cache_, 0U, base_pos, stream) != hipSuccess) {
-            return false;
+    const bool mtp_crosses_wrap =
+        (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
+         (kv_cache_.vram_kv_cap == 0U || (base_pos + n_tokens) > kv_cache_.vram_kv_cap));
+    if (mtp_crosses_wrap) {
+        if (ext_state_mgr_ != nullptr) {
+            ext_state_mgr_->flush_host_kv_backfill();
+        }
+        if (kv_cache_.vram_kv_cap > 0U && base_pos > 0U && base_pos <= kv_cache_.vram_kv_cap) {
+            const uint32_t synced_mtp =
+                (ext_state_mgr_ != nullptr) ? ext_state_mgr_->host_kv_mtp_synced_len() : 0U;
+            if (synced_mtp < base_pos) {
+                if (mirror_qsa_kv_range_to_host(kv_cache_, synced_mtp, base_pos - synced_mtp, stream) != hipSuccess) {
+                    return false;
+                }
+            }
         }
     }
     // Use up to 1024-token sub-chunks when max_chunk >= 2048 ([1024*4, 4096] = 64 MiB fits in d_q_gate_proj!)
@@ -1935,13 +1956,7 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
                                         scratch.qsa_ws.d_v_proj,
                                         scratch.qsa_ws.d_idx_k_proj,
                                         base_pos + t0, ct, qsa_w_.attn, kv_cache_,
-                                        kRmsNormEps, stream, /*mirror_host_kv=*/false) != hipSuccess) {
-            return false;
-        }
-    }
-    if (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
-        (kv_cache_.vram_kv_cap == 0U || (base_pos + n_tokens) > kv_cache_.vram_kv_cap)) {
-        if (mirror_qsa_kv_range_to_host(kv_cache_, base_pos, n_tokens, stream) != hipSuccess) {
+                                        kRmsNormEps, stream, /*mirror_host_kv=*/mtp_crosses_wrap) != hipSuccess) {
             return false;
         }
     }
@@ -1952,6 +1967,9 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
     mtp_spec_kv_len_ = mtp_true_kv_len_;
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        if (mtp_crosses_wrap) {
+            ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+        }
     }
     record_accepted_tokens(chunk_tokens, n_tokens);
     return true;
@@ -2561,8 +2579,14 @@ bool MtpDrafter::draft(int32_t anchor_token,
         return false;
     }
     *out_proposal = MtpDraftProposal{};
+    if (anchor_pos >= kv_cache_.max_seq) {
+        return true;
+    }
+    const uint32_t rem_seq = kv_cache_.max_seq - anchor_pos;
     const uint32_t s_max = std::min<uint32_t>(
-        (max_steps_override > 0U) ? max_steps_override : cfg_.max_draft_steps, kMaxDraftSteps);
+        std::min<uint32_t>((max_steps_override > 0U) ? max_steps_override : cfg_.max_draft_steps,
+                           kMaxDraftSteps),
+        rem_seq);
     ++telemetry_.draft_rounds;
 
     if (s_max == 0U) {
@@ -2654,6 +2678,9 @@ bool MtpDrafter::draft(int32_t anchor_token,
 
     const uint32_t n_catchup = static_cast<uint32_t>(catchup_queue_.size());
     const uint32_t b0_count = n_catchup + 1U;
+    if (b0_count > 64U || b0_count > cfg_.max_batch_tokens) {
+        return false;
+    }
     const uint32_t b0_start_pos = (n_catchup > 0U) ? catchup_queue_[0].pos : anchor_pos;
 
     int32_t b0_tokens[64]{};
@@ -2679,6 +2706,32 @@ bool MtpDrafter::draft(int32_t anchor_token,
     const uint32_t vocab_len = full_vocab ? kVocabSize : kDraftVocab65KSize;
     const uint32_t* h_rmap = full_vocab ? nullptr : h_draft_vocab_65k_;
 
+    // D3-P1-1 (A): If speculative steps will cross vram_kv_cap and wrap onto VRAM slots 0..k,
+    // ensure historical blk.40 KV is mirrored to host_kv once BEFORE overwriting VRAM slots!
+    const bool draft_crosses_wrap =
+        (kv_cache_.h_k_host_kv != nullptr && kv_cache_.h_v_host_kv != nullptr &&
+         kv_cache_.vram_kv_cap > 0U && (anchor_pos + s_max) > kv_cache_.vram_kv_cap);
+    if (draft_crosses_wrap) {
+        if (ext_state_mgr_ != nullptr) {
+            ext_state_mgr_->flush_host_kv_backfill();
+        }
+        const uint32_t synced_mtp =
+            (ext_state_mgr_ != nullptr) ? ext_state_mgr_->host_kv_mtp_synced_len() : 0U;
+        if (b0_start_pos > synced_mtp) {
+            const uint32_t win = kv_cache_.vram_kv_cap;
+            const uint32_t min_live = (b0_start_pos > win) ? (b0_start_pos - win) : 0U;
+            const uint32_t m_from = std::max(synced_mtp, min_live);
+            if (m_from < b0_start_pos) {
+                if (mirror_qsa_kv_range_to_host(kv_cache_, m_from, b0_start_pos - m_from, stream) != hipSuccess) {
+                    return false;
+                }
+            }
+            if (ext_state_mgr_ != nullptr) {
+                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), b0_start_pos);
+            }
+        }
+    }
+
     // 3. Self-Chained Loop i = 0 .. s_max - 1 (with step >= 3 high-confidence adaptive gate)
     float min_prior_p = 1.0f;
     for (uint32_t step = 0; step < s_max; ++step) {
@@ -2692,11 +2745,17 @@ bool MtpDrafter::draft(int32_t anchor_token,
         float* d_h_out = d_chain_h_pingpong_[step & 1U];
 
         if (step == 0U) {
+            const bool mirror_b0 = draft_crosses_wrap;
             if (forward_step(b0_tokens, d_h_prev_buf_, b0_start_pos, b0_count,
                              /*crop_to_last_before_ffn=*/(b0_count > 1U),
                              full_vocab, d_h_out, d_result_norm_buf_, d_logits_buf_,
-                             &sum, nullptr, stream) != hipSuccess) {
+                             &sum, nullptr, stream, mirror_b0) != hipSuccess) {
                 return false;
+            }
+            if (mirror_b0 && b0_count > 1U) {
+                if (mirror_qsa_kv_range_to_host(kv_cache_, b0_start_pos, b0_count - 1U, stream) != hipSuccess) {
+                    return false;
+                }
             }
             catchup_queue_.clear();
             has_unflushed_suffix_anchor_ = false;
@@ -2705,6 +2764,9 @@ bool MtpDrafter::draft(int32_t anchor_token,
             mtp_true_kv_len_ = anchor_pos + 1U;
             if (ext_state_mgr_ != nullptr) {
                 ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+                if (mirror_b0) {
+                    ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+                }
             }
         } else {
             const int32_t prev_draft = out_proposal->tokens[step - 1U];

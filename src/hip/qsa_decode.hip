@@ -1134,8 +1134,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_topk_512_fast(
             const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
             #pragma unroll
             for (uint32_t k = 0; k < 4U; ++k) {
-                const uint32_t u = us[k];
-                const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+                const uint32_t u = (us[k] & 0x80000000U) ? 0U : us[k];
+                const uint32_t b = (u >> 20U) & 0x7ffU;
                 if (b > chosen_bin) {
                     const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
                     if (idx < kIndexerTopKBlocks) s_out[idx] = p0 + k;
@@ -1149,8 +1149,9 @@ __global__ __launch_bounds__(256, 2) void k_qsa_topk_512_fast(
             }
         }
         for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
-            const uint32_t u = __float_as_uint(row[p]);
-            const uint32_t b = (u & 0x80000000U) ? 0U : ((u >> 20U) & 0x7ffU);
+            const uint32_t raw_u = __float_as_uint(row[p]);
+            const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
+            const uint32_t b = (u >> 20U) & 0x7ffU;
             if (b > chosen_bin) {
                 const uint32_t idx = atomicAdd(&s_ctrl[4], 1U);
                 if (idx < kIndexerTopKBlocks) s_out[idx] = p;
@@ -1257,11 +1258,13 @@ __global__ __launch_bounds__(256, 2) void k_qsa_topk_512_fast(
                 const uint32_t us[4] = {qv.x, qv.y, qv.z, qv.w};
                 #pragma unroll
                 for (uint32_t k = 0; k < 4U; ++k) {
-                    if ((us[k] & mask) == prefix) atomicAdd(&s_hist[(us[k] >> shift) & 0x3ffU], 1U);
+                    const uint32_t u = (us[k] & 0x80000000U) ? 0U : us[k];
+                    if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
                 }
             }
             for (uint32_t p = (n_vec << 2U) + tid; p < n_pool_vis; p += 256U) {
-                const uint32_t u = __float_as_uint(row[p]);
+                const uint32_t raw_u = __float_as_uint(row[p]);
+                const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
                 if ((u & mask) == prefix) atomicAdd(&s_hist[(u >> shift) & 0x3ffU], 1U);
             }
             __syncthreads();
@@ -1288,7 +1291,8 @@ __global__ __launch_bounds__(256, 2) void k_qsa_topk_512_fast(
             const uint32_t p = p_base + tid;
             bool is_gt = false, is_eq = false;
             if (p < n_pool_vis) {
-                const uint32_t u = __float_as_uint(row[p]);
+                const uint32_t raw_u = __float_as_uint(row[p]);
+                const uint32_t u = (raw_u & 0x80000000U) ? 0U : raw_u;
                 is_gt = (u > thresh_u);
                 is_eq = (u == thresh_u);
             }
@@ -2568,7 +2572,7 @@ hipError_t qsa_attention_decode_gpu(const float* d_cur_mixed,
             dbg->d_attn_output, d_out_attn,
             static_cast<std::size_t>(n_tokens) * kHiddenDim * sizeof(float), stream));
     }
-    if (mirror_host_kv && (start_pos + n_tokens) > kv_cache.vram_kv_cap) {
+    if (mirror_host_kv && kv_cache.h_k_host_kv != nullptr && kv_cache.h_v_host_kv != nullptr) {
         XCAL_HIP_RETURN_IF_ERR(mirror_qsa_kv_range_to_host(kv_cache, start_pos, n_tokens, stream));
     }
     return hipSuccess;

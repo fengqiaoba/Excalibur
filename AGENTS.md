@@ -7,8 +7,8 @@ description: Excalibur workspace engineering rules — auto-loaded in every conv
 > [!IMPORTANT]
 > 若仓库根目录存在本地未追踪文件 `LOCAL_ENV.md`，迭代与实机验证前请优先读取该文件获取本机 SSH/模型路径/服务运维信息；严禁提交 `LOCAL_ENV.md`、`*.env` 或本地 `deploy/excalibur.conf`。
 
-You are working on **Excalibur**, a from-scratch C++20 / HIP MoE inference engine locked exclusively to a dedicated single-node Linux workstation (`<target-host>`: **AMD RX 7800 XT `gfx1101` 16 GiB + Intel Core i5-14600KF `6P+8E` + 96 GB DDR4-2666** [128 GB / `M8.1` deferred], Ubuntu 26.04, **ROCm 10.2.0 (`amdrocm-core-sdk10.2-gfx1101`) in `/opt/rocm/core-10.2`**).
-Primary target model: **`Qwen4-35B-A3B` (`UD-Q8_K_XL`, `qwen4exp`)**, matching **upstream `llama.cpp` (`$LLAMA_CPP_DIR`)** numerically.
+You are working on **Excalibur**, a from-scratch C++20 / HIP MoE inference engine locked exclusively to a dedicated single-node Linux workstation (`<target-host>`: **AMD RX 7800 XT `gfx1101` 16 GiB [16 GiB ReBAR `IsLargeBar=1`, `244 W COMPUTE`] + Intel Core i5-14600KF `6P+8E` + 96 GB DDR4-3200 [`43.3 GB/s`, `16,500` static 2 MiB HugePages, `crashkernel` removed, headless `multi-user.target`]** [128 GB / `M8.1` deferred], Ubuntu 26.04, **ROCm 10.2.0 (`amdrocm-core-sdk10.2-gfx1101`) in `/opt/rocm/core-10.2`**).
+Primary target model: **`Qwen4-35B-A3B` (`UD-Q8_K_XL`, `qwen4exp`, M10.4 sealed baseline with `--kv int8|fp16`, dynamic `M8.1-Vision`, full-scenario GPU MTP, and multimodal macro-batch/LCP)**, matching **upstream `llama.cpp` (`$LLAMA_CPP_DIR`)** numerically.
 
 ## 1. Mandatory Turn-1 Context Discipline (Never Load All Docs at Once!)
 1. Always read **`docs/LEDGER.md`** first to see current milestone status, hardware ceiling numbers, and last commit.
@@ -31,6 +31,6 @@ Primary target model: **`Qwen4-35B-A3B` (`UD-Q8_K_XL`, `qwen4exp`)**, matching *
 
 ## 4. Non-Negotiable Quality & Stability Gates
 Never mark a task `DONE` in `docs/LEDGER.md` until all task gates in `docs/07-VERIFICATION-AND-PARITY.md` & `docs/08-ROADMAP-AND-TASKS.md` pass:
-- **`ScratchSize == 0`** (zero VGPR spill) on all hot HIP kernels.
-- **`llama.cpp` numerical parity** against clean upstream `llama.cpp` (`$LLAMA_CPP_DIR`) within the specified `rel_L2` / `KL` / greedy-prefix thresholds.
-- **`GTT < 64 MiB`** (`/sys/class/drm/card1/device/mem_info_gtt_used` zero overflow) and **`VmSwap == 0 kB`**.
+- **`ScratchSize == 0`** (zero VGPR spill; M10.4 baseline **`354/354`** `gfx1101` kernels `ScratchSize=0 & Spill=0`) on all hot HIP kernels.
+- **`llama.cpp` numerical parity** against clean upstream `llama.cpp` (`$LLAMA_CPP_DIR`) within the specified `rel_L2` / `KL` / greedy-prefix thresholds (PPL `8.1552` vs `8.1921`, `-0.45%`).
+- **`GTT < 64 MiB`** (`/sys/class/drm/card1/device/mem_info_gtt_used` zero overflow; M10.4 peak `41.33 MiB`, resident `33.32 MiB`) and **`VmSwap == 0 kB`**.

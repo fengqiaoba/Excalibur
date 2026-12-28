@@ -1,6 +1,6 @@
 # 01 — 硬件拓扑、工具链与目标主机环境基线
 
-> 本文档基于 **2026-12-16 实机只读巡检** 生成，所有路径、频率、核心编号与编译器参数均为实测值，无需猜测。Excalibur **仅针对这一台机器编译与调优**，不为任何其他硬件保留兼容分支。
+> 本文档基于 **实机只读巡检** 生成并持续同步至 **M10.4 生产硬件基线（96 GB DDR4-3200 `43.3 GB/s` + 16 GiB ReBAR `IsLargeBar=1` + `crashkernel` 移除 + 无桌面 `multi-user.target` + ROCm 10.2.0）**，所有路径、频率、核心编号与编译器参数均为实测值。Excalibur **仅针对这一台机器编译与调优**，不为任何其他硬件保留兼容分支。
 
 ---
 
@@ -10,11 +10,12 @@
 |---|---|---|
 | 主机 / OS | `<target-host>` · Ubuntu 26.04.1 LTS (`Resolute Raccoon`) | 双栈零冲突并存：`/usr` 保留系统 ROCm 7.1 供旧版参考运行时与 `upstream llama.cpp`，Excalibur 独立绑定 **`/opt/rocm/core-10.2` (ROCm 10.2.0)** |
 | 内核 | `Linux 7.0.0-48-generic x86_64` (`PREEMPT_DYNAMIC`) | 支持 2 MiB / 1 GiB 静态大页、mTHP、`WaitPKG` |
-| 内核启动参数 | `iommu=pt pcie_aspm=off crashkernel=...` | **IOMMU 直通零 DMA 转换开销**，PCIe 禁用节能休眠 |
-| NUMA 拓扑 | 单节点 `Node 0`（CPUs `0..19`，`91.87 GiB` OS 可见内存） | 无跨 Socket NUMA 惩罚，统一内存控制器 |
-| 锁页限制 | `ulimit -l` = **`unlimited`**，`vm.swappiness = 1` | 可直接 `mlock` / `hipHostMalloc` 大块锁页缓冲 |
-| 工作目录磁盘 | NVMe 2TB 数据盘（可用空间 `> 1 TiB`） | 源码、构建产物、`.xcal` 权重包与对拍张量统一放 **`$XCAL_ROOT`** |
-| 权限约束 | 普通非特权用户运行（无需常驻 root，静态 2 MiB 巨页由管理员预配） | `M0.1` 前一次性执行 `sudo apt install` 装入 `/opt/rocm/core-10.2`；日常构建与运行零 `sudo` 依赖 |
+| 内核启动参数 | `iommu=pt pcie_aspm=off`（`crashkernel` 已移除） | **IOMMU 直通零 DMA 转换开销**，PCIe 禁用节能休眠，释放原 `2 GiB` 预留内存 |
+| 运行级别 | **`multi-user.target`（无桌面纯命令行模式）** | 彻底消除 `gdm3`/`sway` 等图形栈的显存与主存常驻占用 |
+| NUMA 拓扑 | 单节点 `Node 0`（CPUs `0..19`，**`94.12 GiB`** [`98,694,992 kB`] OS 可见内存） | 无跨 Socket NUMA 惩罚，统一内存控制器（96 GB DDR4-3200，实测 `43.3 GB/s`） |
+| 锁页限制 | `ulimit -l` = **`unlimited`**，`vm.swappiness = 1`，生产强制 `MemorySwapMax=0` | 可直接 `mlock` / `hipHostMalloc` 大块锁页缓冲，全程 `VmSwap = 0 kB` |
+| 工作目录磁盘 | NVMe 2TB 数据盘（可用空间 `> 1 TiB`） | 源码、构建产物、`.xcal` 权重包、NVMe `.xhyd` 会话缓存与日志统一放 **`$XCAL_ROOT`** |
+| 权限约束 | 普通非特权用户运行（静态 2 MiB 巨页 `16,500` 页预配） | `/opt/rocm/core-10.2` 已装妥；日常构建与运行零 `sudo` 依赖 |
 
 ---
 
@@ -28,10 +29,10 @@
 | 矩阵指令（WMMA） | RDNA3 Wave32 `16×16×16`：`f16→f32`、`bf16→f32`、**`iu8→i32`**、`iu4→i32`（**无 FP8**） | Prefill 主力采用 **`int8 × int8 → int32` (`iu8`)** 与 **`bf16/f16 → f32`** WMMA |
 | 共享内存（LDS） | 每 Workgroup 最大可分配 **64 KiB**（每 WGP 物理 128 KiB） | 若每 CU 驻留 ≥2 Workgroups 隐藏延迟，单 WG LDS 宜控制在 **≤ 32 KiB** |
 | 缓存层级 | L0 Vector `32 KiB/CU`（128 B 行）→ L2 **`4 MiB`** → L3 Infinity Cache (MALL) **`64 MiB`** | Decode 时复用激活与常驻热权重块可利用 **64 MiB MALL** 放大有效带宽 |
-| 运行频率与功耗 | `SCLK 2581 MHz*`（DPM manual + `COMPUTE(5)`）· `MCLK 1218 MHz*` · `FCLK 1950 MHz*` · 功耗墙 **`244 W`** | 理论显存带宽 **`623.6 GB/s`**；FP16/BF16 WMMA 理论峰值约 **74 TFLOPS**，INT8 WMMA 约 **148 TOPS** |
-| 显存（VRAM） | 总计 **`17,163,091,968` B (`16,368.0 MiB` / `15.984 GiB`)** | 严控常驻与峰值分配，预留 `≥ 192–256 MiB` 安全余量，确保 **GTT 零溢出** |
-| Resizable BAR | **16 GiB 全量开启**（`mem_info_vis_vram_total = 100%` VRAM），`Coherent Host Access: FALSE` | CPU 可经 PCIe BAR0 直接写入设备显存（适合小体积控制标志/隐藏状态交接，M0 实测对比锁页轮询） |
-| PCIe 链路 | **PCIe Gen 4.0 x16** (`16.0 GT/s x16`) | 单向理论载荷 ~31.5 GB/s，实测 DMA 有效带宽约 24–26 GB/s（M0 实测标定） |
+| 运行频率与功耗 | `SCLK 2581 MHz*`（DPM manual + `COMPUTE(5)`）· `MCLK 1218 MHz*` · `FCLK 1950 MHz*` · 功耗墙 **`244 W`** | 理论显存带宽 **`623.6 GB/s`**（实测 `539.81 GB/s`，Q8 GEMV 达 `588.77 GB/s`）；FP16/BF16 与 `iu8` WMMA 均为 32 周期/Wave32 约 **`74 TFLOPS/TOPS`**（实测 `bf16 75.49 TFLOPS`、`iu8 73.54 TOPS`；仅 `iu4` 约 `148 TOPS`） |
+| 显存（VRAM） | 总计 **`17,163,091,968` B (`16,368.0 MiB` / `15.984 GiB`)** | 生产安全余量 **`192 MiB`**（自动适配 `3,274` 热专家槽），峰值 **`GTT = 41.33 MiB`**（常驻 `33.32 MiB`，`< 64 MiB` 零溢出） |
+| Resizable BAR | **16 GiB 全量开启（`IsLargeBar=1`）**（`mem_info_vis_vram_total = 17,163,091,968` = **100%** VRAM），`Coherent Host Access: FALSE` | CPU 通过 `MOVDIR64B` 非对称 Posted-Write 直写 ReBAR 显存，实测 HIP-Graph 40-hop 门铃 **`0.225 ms`**（`M0.2` 空载 `0.128 ms`） |
+| PCIe 链路 | **PCIe Gen 4.0 x16** (`16.0 GT/s x16`) | 单向理论载荷 ~31.5 GB/s，实测锁页 DMA H2D **`27.58 GB/s`** / D2H **`28.59 GB/s`** / 双向 `38.02 GB/s` |
 
 ---
 
@@ -54,13 +55,13 @@
 
 ### 3.2 Excalibur 绑核与指令集铁律
 
-1. **线程绑核拓扑（`pthread_setaffinity_np` 强制绑定）**：
-   - **主控 + GPU 零同步交接线程（1 线程）**：绑定 **`CPU 0`**（P-Core 0 主线程，5.3 GHz，低延迟轮询 GPU Doorbell 并派发任务；其超线程兄弟 **`CPU 1` 留空**，杜绝同核抢占前端与 L1/L2）。
-   - **CPU 专家计算主线程池（13 个物理核 = `5P + 8E`，零 SMT 争抢）**：
-     - **P-Worker 组（5 核）**：**`2, 4, 6, 8, 10`**（对应 P-Core 1..5，其超线程兄弟 `3, 5, 7, 9, 11` 在纯内存带宽打满时默认留空，仅给异步 PCIe Stager / HTTP I/O 使用）。
+1. **线程绑核拓扑（`pthread_setaffinity_np` 强制绑定，M10.4 生产形态）**：
+   - **主控 + 零唤醒协同计算线程（`CPU 0`）**：绑定 **`CPU 0`**（P-Core 0 主线程，5.3 GHz，`_umwait(1)` C0.1 轮询 GPU Doorbell 并在冷专家 VNNI / 小批 Prefill / 冷 KV 回捞中通过 `run_custom_with_caller` 直接并入全核并行；其超线程兄弟 **`CPU 1` 留空**，杜绝同核抢占前端与 L1/L2）。
+   - **CPU 专家计算全核池（14 个物理核 = `6P + 8E`，零 SMT 争抢）**：
+     - **P-Worker 组（含 `CPU 0` 主线程共 6 核）**：**`0, 2, 4, 6, 8, 10`**（对应 P-Core 0..5；后台在线 LFU 线程隔离至空闲 P 核 SMT 线程 **`CPU 11`**，避免干扰 MoE 活跃 E 核）。
      - **E-Worker 簇 0（4 核）**：**`12, 13, 14, 15`**（共享 4 MiB `L2#6`）。
      - **E-Worker 簇 1（4 核）**：**`16, 17, 18, 19`**（共享 4 MiB `L2#7`）。
-   - **异构负载均衡**：P 核单核吞吐约为 E 核的 1.4–1.7 倍，**严禁静态均分任务**；采用按行块（Tile）的无锁原子领活队列（Work-Stealing / Atomic Fetch-Add），快核多领、慢核少领，零木桶效应。
+   - **异构负载均衡**：P 核满载单核吞吐约为 E 核的 `1.85×`，**严禁静态均分任务**；采用按行块（Tile）的无锁原子领活队列（Work-Stealing / Atomic Fetch-Add + E 核尾延迟守卫），快核多领、慢核少领，实测打满 DDR4-3200 **`43.01–43.3 GB/s`** 带宽。
 2. **CPU 指令集（`-march=raptorlake`）**：
    - **核心主力**：`AVX2` + `FMA` + `F16C` + **`AVX-VNNI`**（256-bit `vpdpbusd` / `vpdpwssd`，P 核与 E 核**同时原生支持**）。
    - **同步与内存扩展**：`WAITPKG`（`umonitor` / `umwait` / `tpause` 用户态微秒级节能自旋等待）、`MOVDIRI` / `MOVDIR64B`、`BMI2`。
@@ -68,14 +69,14 @@
 
 ---
 
-## 4. 内存与静态巨页（96 GB 现态 → 128 GB 扩容演进）
+## 4. 内存与静态巨页（96 GB DDR4-3200 生产基线；128 GB / `M8.1` 暂缓）
 
-- **当前物理可用内存**：**`91.87 GiB`**（96 GB DDR4，内核 `crashkernel` 预留 2 GiB）。
+- **当前物理内存与带宽**：**96 GB DDR4-3200**（TM5 稳过 0 错，实测 DRAM 有效读带宽 **`43.3 GB/s`**，由早期 DDR4-2666 `37.76 GB/s` 升级而来）；`crashkernel` 已从内核启动参数移除，OS 可见内存 **`94.12 GiB`**（`MemTotal = 98,694,992 kB`）。
 - **静态 2 MiB HugePages（`/dev/hugepages`）**：
-  - 系统默认预留 **`16,500` 页 × 2 MiB = `32.227 GiB`**，无需 root 即可由普通非特权用户通过 `mmap(MAP_HUGETLB)` 或 `/dev/hugepages` 文件映射直接锁定全部路由专家权重（大幅降低 32 GiB 随机专家跳转时的 dTLB Miss）。
-  - 静态巨页由系统 `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`（预留 `16,500` 页）或主机本地运维脚本统一管理（本机专属命令见未追踪文件 `LOCAL_ENV.md`）。
-- **1 GiB HugePages**：CPU（`pdpe1gb`）与内核已支持（`/sys/kernel/mm/hugepages/hugepages-1048576kB`，当前 `0` 页）；后续如需进一步压低 TLB 开销，可由用户手工配置开机 `hugepagesz=1G hugepages=33`，引擎内存分配器需自动兼容：`1 GiB Hugetlb → 2 MiB Hugetlb → mmap + madvise(MADV_HUGEPAGE)` 三级回退。
-- **后续升级 128 GB 内存规划**：建议更换同套 **4×32 GB 高频 DDR4（3200–3600 MT/s）**，不仅将可用空间扩至 ~124 GiB（可同时驻留完整 PLE + 多会话长上下文 KV 主存池），更能直接拉升 CPU 未命中专家的 DRAM 带宽上限（+20%–35%）。
+  - 系统预留 **`16,500` 页 × 2 MiB = `33,000 MiB` (`32.23 GiB`)**，普通非特权用户直接通过 `mmap(MAP_HUGETLB)` 锁定全部 `31.875 GiB` 主干路由专家权重（非巨页可用池 **`61.90 GiB`**），消除 32 GiB 随机专家跳转的 dTLB Miss。
+  - 静态巨页由系统 `/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages`（`16,500` 页）或主机本地运维脚本统一管理（本机专属命令见未追踪文件 `LOCAL_ENV.md`）。
+- **1 GiB HugePages**：CPU（`pdpe1gb`）与内核已支持（`/sys/kernel/mm/hugepages/hugepages-1048576kB`，当前 `0` 页）；引擎内存分配器支持 `1 GiB Hugetlb → 2 MiB Hugetlb → mmap + madvise(MADV_HUGEPAGE)` 三级回退。
+- **远期 128 GB 扩展规划（`M8.1 DEFERRED`）**：当前 96 GB DDR4-3200 已在 M10.4 全量封箱（含 `20.27 GiB` `ple_ngram.gguf` 后台异步预热 `0 majflt/s` 与 512K KV 池），128 GB 扩容档暂缓。
 
 ---
 
@@ -85,7 +86,7 @@
 > 旧版参考运行时与常规构建使用的是 Ubuntu 26.04 `universe` 自带的精简 **ROCm 7.1**（装在 `/usr`，仅 Clang 21.1，缺失 `hipBLASLt`、`rocWMMA`、`rocprofv3`、`amd-smi`，且常依赖手工 CMake 路径垫片）。
 > 本机 `/etc/apt/sources.list.d/amdrocm-stable.sources` 已配好 AMD 官方源（`https://stable.repo.amd.com/rocm/core/packages/ubuntu2604/`），提供最新 **ROCm 10.2.0 (`10.2.0-2`, TheRock 模块化架构)**。Excalibur 全面切换至 **`/opt/rocm/core-10.2`**，与 `/usr` 下的 ROCm 7.1 **零包冲突并存**（不影响系统既有参考运行时或上游 `llama.cpp` 源码树）。
 
-### 5.1 一次性前置安装命令（`M0.1` 开工前在主机执行一次）
+### 5.1 一次性前置安装命令（已于实机装妥，留存复现配方）
 
 实机 `apt-get -s` 已验证 **`0` 升级、`0` 卸载**（绝不触碰 `/usr` 现有包及 `Linux 7.0` 内核态 `amdgpu` 驱动）：
 

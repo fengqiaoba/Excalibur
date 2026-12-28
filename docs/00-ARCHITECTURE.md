@@ -1,8 +1,8 @@
 # 00 — Excalibur 总体架构与核心提速机制
 
-> **项目定位**：**Excalibur** 是专为单台主机 **（AMD RX 7800 XT `gfx1101` 16 GiB + Intel i5-14600KF `6P+8E` + 96→128 GB DDR4）** 从零编写的 C++20 / HIP 专属推理引擎。
-> **首发模型**：`Qwen4-35B-A3B` (`UD-Q8_K_XL`，`qwen4exp` 架构，40 层主干 + 1 层同源 MTP + 20.27 GiB PLE，支持 512K 上下文)；第二顺位支持同族 `Qwen3.8-Flash-Next`。
-> **数值基准**：100% 对齐纯净 **upstream `llama.cpp`（`$LLAMA_CPP_DIR` `qwen4exp.cpp`）**。
+> **项目定位**：**Excalibur** 是专为单台主机 **（AMD RX 7800 XT `gfx1101` 16 GiB · 16 GiB ReBAR `IsLargeBar=1` · `244 W COMPUTE` + Intel i5-14600KF `6P+8E` + 96 GB DDR4-3200 `43.3 GB/s` · 无桌面 `multi-user.target`；128 GB / `M8.1` 暂缓）** 从零编写的 C++20 / HIP 专属推理引擎（当前封箱状态：**M10.4 终版**）。
+> **首发模型**：`Qwen4-35B-A3B` (`UD-Q8_K_XL`，`qwen4exp` 架构，40 层主干 + 1 层同源 MTP + `20.27 GiB` PLE + `mmproj-BF16` 动态视觉，支持 512K 上下文)；同族 `Qwen3.8-Flash-Next` 列为远期 `M8.1` 扩展。
+> **数值基准**：100% 对齐纯净 **upstream `llama.cpp`（`$LLAMA_CPP_DIR` `qwen4exp.cpp`）**（PPL `8.1552` 较 `llama.cpp` `8.1921` 优 `-0.45%`）。
 
 ---
 
@@ -15,18 +15,18 @@
    - **Excalibur 解法**：离线打包为 `.xcal` 格式，将 `int8 qs` 与 `fp16 scale` **100% 无损分离并按 64/128 字节对齐重排**，让 GPU `dwordx4` / `iu8 WMMA` 与 CPU `AVX-VNNI` 全程满跑对齐向量加载。
 2. **每步 80 次驱动级同步交接税（GPU↔CPU Ping-Pong）**：
    - 16 GiB 显存只能驻留约 25%–35% 的路由专家，其余未命中专家必须由 CPU 在主存巨页中就地计算。通用调度每层走 `hipEventRecord` / `hipStreamWaitEvent` / 条件变量唤醒线程池，40 层往返 80 次驱动与内核态切换，每步白白损耗 1.5–3 ms。
-   - **Excalibur 解法**：利用 16 GiB 全量 ReBAR 与锁页缓存行 **零同步门铃（Cacheline Doorbell）** + P-Core 0 `WAITPKG` (`umwait`/`tpause`) 微秒级用户态自旋交接，GPU 内核与 CPU 专家池直接通过原子序号握手，**全程零驱动同步调用**。
+   - **Excalibur 解法**：利用 16 GiB 全量 ReBAR（`IsLargeBar=1`）与锁页缓存行 **非对称 Posted-Write 零同步门铃（`MOVDIR64B` 40-hop 实测 `0.225 ms`）** + P-Core 0 `WAITPKG` (`_umwait(1)` C0.1) 微秒级用户态自旋交接，GPU 内核与 CPU 专家池直接通过原子序号握手，并配合 **`T=1..5` Full-40L HIP Graph** 与 `>32K` 11 段 `LongCtxGraphSet`（`eg = 0`），**全程零驱动同步调用**。
 3. **`gfx1101` 在通用框架与旧版 ROCm 7.1 栈中沦为「二等公民」**：
    - 旧版参考运行时运行在 Ubuntu 26.04 自带的残血 ROCm 7.1（Clang 21，缺失系统级 `hipBLASLt` 头文件与 `rocprofv3`），且底层混杂大量仅针对 NVIDIA CUDA 或 `gfx12` / `AVX-512` 的兼容分支。
-   - **Excalibur 解法**：独立绑定 AMD 最新官方 **ROCm 10.2.0 (`/opt/rocm/core-10.2` · AMD Clang 24)** 并只编译 `--offload-arch=gfx1101` 单一目标——对占 91.9% 权重的 `Q8_0S` 采用手写 Clang 24 Wave32 内置指令 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` 与 `v_dot4_i32_i8`；对纯稠密 `BF16` Prefill 大矩阵引入 **ROCm 10.2 原生 `gfx1101` `hipBLASLt` (`origami` HPA) 与手写 `_bf16_w32` 实测赛马择优**；把 `D=2048`、`F=512`、`H_hc=4`、`E=256`、`K=8` 全部写死为 C++20 `constexpr` 常量，并用 `rocprofv3` 闭环核查 SQ 并发度与 64 MiB MALL 命中率，强制 **`ScratchSize == 0` 零寄存器溢出**。
+   - **Excalibur 解法**：独立绑定 AMD 最新官方 **ROCm 10.2.0 (`/opt/rocm/core-10.2` · AMD Clang 24)** 并只编译 `--offload-arch=gfx1101` 单一目标——对占 91.9% 权重的 `Q8_0S` 采用手写 Clang 24 Wave32 内置指令 `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` 与 `v_dot4_i32_i8`；对纯稠密 `BF16` Prefill 大矩阵采用 **ROCm 10.2 原生 `gfx1101` `hipBLASLt` (`origami` HPA) 与手写 `_bf16_w32` 实测双轨择优**；把 `D=2048`、`F=512`、`H_hc=4`、`E=256`、`K=8` 全部写死为 C++20 `constexpr` 常量，并用 `rocprofv3` 闭环核查 SQ 并发度与 64 MiB MALL 命中率，实现全量 **`354/354` `gfx1101` 内核 `ScratchSize == 0 & Spill == 0`** 及 RDNA3 GL2/MALL 系统级一致性栅栏（`90/90` 跨重启零分叉）。
 4. **大小核异构木桶效应（`6P + 8E`）**：
-   - 14600KF 的 5.3 GHz P 核（独占 2 MiB L2）与 4.0 GHz E 核（4 核共享 4 MiB L2）单核吞吐相差 ~1.5 倍，均分任务会导致全池等慢核。
-   - **Excalibur 解法**：`CPU 0` 专职零延迟主控（`CPU 1` 留空防超线程争抢），`5P (2,4,6,8,10) + 8E (12..19)` 物理核运行无锁原子 Tile 抢占队列，并将每个专家的 `gate` 与 `up` 融合共享同一次输入向量读取、中间 `512` 维驻留 L1d 直接喂给 `down`。
+   - 14600KF 的 5.3 GHz P 核（独占 2 MiB L2）与 4.0 GHz E 核（4 核共享 4 MiB L2）单核吞吐相差 ~1.85 倍，均分任务会导致全池等慢核。
+   - **Excalibur 解法**：Decode 与小批 Prefill 启用 **`6P + 8E` 全 14 物理核主线程协同（`run_custom_with_caller`）**（`CPU 0` 同时零唤醒参与计算，后台 LFU 线程迁至空闲 SMT `CPU 11`），运行 `AVX-VNNI` 无锁原子 Tile 抢占队列，打满 DDR4-3200 **`43.3 GB/s`** 实测带宽；并将每个专家的 `gate` 与 `up` 融合共享同一次输入向量读取、中间 `512` 维驻留 L1d 直接喂给 `down`（`K_TOK <= 5` 寄存器内算 `bias128` 省去 `196 KiB/exp` `wsum` 读流量）。
 5. **MTP 权重不同源与状态回滚笨重**：
    - 独立外挂的 `mtp-q8_0.gguf` 来自不同微调基线的原版权重，与主干分布错位降低草稿接受率；且朴素快照回滚每步要多写 300 MiB GDN 状态。
-   - **Excalibur 解法**：直接打包 `shard1` 内置同源 `blk.40`，并采用 `llama.cpp` 验证过的 **延迟提交输入重放（Deferred-Commit GDN Input Replay）**：30 层循环矩阵状态仅占 **60 MiB** + **8.53 MiB** 重放暂存区，拒绝回滚仅需改一个整数指针。
-6. **原生 QSA 索引器与 512K 上下文完美契合**：
-   - `qwen4exp` 仅 **10 层主干（+1 层 MTP）有 KV 缓存**，且原生内置 4-token 池化 Lightning Indexer（每次精确选 `top_k = 2048` token）。512K 上下文的池化索引键仅占 **~369 MiB**，可 100% 常驻显存！即使把 512K 主 KV 放在锁页主存，每层 Decode 也只需经 PCIe 拉取被选中的 `2048` 个 token（约 `2.2 MiB/层` ≈ `85 µs`），无需牺牲显存里的 3,300+ 个热专家槽！
+   - **Excalibur 解法**：直接打包 `shard1` 内置同源 `blk.40`，已落地 **自适应 `MTP=4` (`T_max=5`) + 65K 提案头 + `min-p` 早停 + 距离感知 N-gram + `M10.2` GPU Wave32 `temp>0` 拒绝/残差采样 (`acc=0.1 ms`) + `M10.3` 多轮 `flush_catchup_kv` 与原生 GPU `presence/frequency/repeat penalty` + `M10.4` 多模态无损 GPU MTP**，并采用 **延迟提交输入重放（Deferred-Commit GDN Input Replay）**：30 层循环矩阵状态仅占 **60 MiB** + **8.53 MiB** 重放暂存区，拒绝回滚仅需改一个整数指针（1,000 步全拒 `0` 脏位）。
+6. **原生 QSA 索引器与 512K 上下文 + 零常驻动态视觉完美契合**：
+   - `qwen4exp` 仅 **10 层主干（+1 层 MTP）有 KV 缓存**，且原生内置 4-token 池化 Lightning Indexer（每次精确选 `top_k = 2048` token）。512K 上下文的池化索引键仅占 **~352 MiB**，100% 常驻显存；默认 `--kv int8`（`Q8_0` `544 B/tok`，并保留 `--kv fp16` 无损双档）下 32K 显存热窗仅 `374 MiB`、512K 非 pinned 主存 KV 仅 `5.84 GiB`，生产端仍常驻 **`3,274` 个热专家槽**！同时已落地 **`M8.1-Vision`**（Wave32 WMMA + XOR-Swizzle 瞬态借槽，编码 `35–42 ms`，`0` 永久槽损）与 **`M10.4`** 多模态分段宏批（`3,532–4,161 tok/s`）及部分 LCP 回滚复用（`18K+ / >32K 99.92%`）。
 
 ---
 
@@ -42,25 +42,25 @@ flowchart TB
         PROF["真实中英/代码语料路由剖析"] --> HOT["40×256 静态热专家表"]
     end
 
-    subgraph HostRAM["主机内存层 (96 GB 现态 -> 128 GB 扩容)"]
-        HUGE["32.23 GiB 静态 2 MiB 巨页池<br/>锁定全量 10,240 个主干专家 (31.88 GiB)"]
-        PLE["shard2 PLE 哈希表 (20.27 GiB mmap/mlock)<br/>blk.0 期间异步查 16 行 = 2,176 B/tok"]
-        HOSTKV["可选 512K 主存锁页 KV 溢出池 & 多会话前缀缓存"]
-        CPUPOOL["CPU 专家池: 5P (2,4,6,8,10) + 8E (12..19)<br/>AVX-VNNI 无锁 Tile 抢占"]
+    subgraph HostRAM["主机内存层 (96 GB DDR4-3200 · 43.3 GB/s · 94.12 GiB OS 可见)"]
+        HUGE["32.23 GiB 静态 2 MiB 巨页池 (16,500 页)<br/>锁定全量 10,240 个主干专家 (31.88 GiB)"]
+        PLE["shard2 PLE 哈希表 (20.27 GiB Page Cache)<br/>M10.2 后台异步预热 100% 驻留 (0 majflt/s)"]
+        HOSTKV["512K 非 pinned 主存 KV (5.84 GiB Q8_0 / 11 GiB FP16)<br/>+ 6 GiB RAM 前缀缓存 + 30 GiB NVMe LRU 水合"]
+        CPUPOOL["CPU 专家池: 6P+8E 全 14 物理核主线程协同<br/>AVX-VNNI 无锁 Tile 抢占 (43.3 GB/s)"]
     end
 
-    subgraph GPUVRAM["RX 7800 XT 16 GiB VRAM (gfx1101 · ROCm 10.2 · 16G ReBAR)"]
+    subgraph GPUVRAM["RX 7800 XT 16 GiB VRAM (gfx1101 · ROCm 10.2 · 16G ReBAR · 244 W)"]
         DENSE["全量主干+MTP 稠密权重 (~3.91 GiB)"]
-        STATE["30 层 GDN 循环态 + 重放缓冲 (~72 MiB)<br/>+ 11 层 QSA 常驻 KV & 全量池化索引器"]
-        VCACHE["显存热专家池 (~7.6–10.9 GiB = 2,450–3,500 槽)<br/>静态热集 + 在线滑动频次替换"]
-        HIPK["Clang 24 Wave32 原生内核 + hipBLASLt 10.2 (BF16)"]
+        STATE["30 层 GDN 循环态 + 重放缓冲 (~87 MiB)<br/>+ 11 层 QSA 32K 热窗 (374M Q8_0) & 512K 池化索引器 (352M)"]
+        VCACHE["显存热专家池 (生产常驻 3,274 槽 + 56 MTP 槽)<br/>静态热集 + 确定性异步 LFU + RDNA3 GL2/MALL 栅栏<br/>动态视觉借槽 0 永久槽损 (3,367==3,367)"]
+        HIPK["354/354 零溢出 Clang 24 Wave32 内核 + hipBLASLt 10.2"]
     end
 
     XCAL --> HUGE & PLE & DENSE
     HOT --> VCACHE
-    GW["可选外部反向代理网关<br/>鉴权 / /v1/models 聚合"] -->|"HTTP :18080"| SRV["xcal-server (CPU 0 主控)<br/>Qwen4 分词 / Chat Template / Tool 解析"]
+    GW["可选外部反向代理网关<br/>鉴权 / /v1/models 聚合"] -->|"HTTP :18080"| SRV["xcal-server (OpenAI HTTP/SSE + 无锁 /v1/status)<br/>Qwen4 分词 / Chat Template / Tool / Vision"]
     SRV --> HIPK
-    HIPK <-->|"锁页/ReBAR 门铃零同步握手"| CPUPOOL
+    HIPK <-->|"16G ReBAR MOVDIR64B 非对称门铃 (0.225 ms)"| CPUPOOL
     HUGE --> CPUPOOL
     PLE --> HIPK
     VCACHE --> HIPK
@@ -68,29 +68,35 @@ flowchart TB
 
 ---
 
-## 3. 物理天花板核算（Roofline Model）
+## 3. 物理天花板核算与 M10.4 封箱实测（Roofline Model）
 
-1. **Decode / MTP Verify（`T = 1` 或 `T = 4` 验证窗口）**：
-   - 单 token 激活 `40 层 × 8 专家 × 3.1875 MiB = 1,020.00 MiB`（`~1.00 GiB`）路由专家 + `~3.85 GiB` 显存稠密层（在 `T=4` MTP 验证窗口下，稠密层带宽被 4 个候选 token 均摊为 `~0.96 GiB/tok`，显存侧仅耗时 `~1.6 ms/tok`）。
+1. **Decode / MTP Verify（`T = 1..5` 自适应验证窗口）**：
+   - 单 token 激活 `40 层 × 8 专家 × 3.1875 MiB = 1,020.00 MiB`（`~1.00 GiB`）路由专家 + `~3.85 GiB` 显存稠密层（在 `T=4..5` MTP 验证窗口下，稠密层带宽被候选 token 均摊至 `< 1.0 GiB/tok`，显存侧仅耗时 `~1.6 ms/tok`）。
    - 真正瓶颈在于 **未命中显存热缓存、落到 CPU 侧从 DDR4 读取的专家比例 $(1 - h)$**：
-     - 设 `T=4` 验证窗口并集去重后每步需读 $M_{\text{miss}}$ 字节主存专家，平均每步接受 $\bar{\alpha} \approx 2.7\text{–}3.1$ 个 token：
-     - 单步 CPU 专家耗时 $\approx M_{\text{miss}} / \text{BW}_{\text{DRAM}}$，通过与 GPU 命中专家 + 共享专家并行掩盖，加上每步消除了 80 次驱动同步（省 `1.5–2.5 ms/step`）及 `.xcal` 对齐 VNNI 提速，目标在 DDR4-2666 现态下稳态突破 **78–88+ tok/s**；未来升级 128 GB 高频双通道（DDR4-3600）后直接冲刺 **95–115+ tok/s**。
-2. **Prefill（`T` 高达 `16,384` 分块）**：
-   - 每层 256 个专家总计仅 `816 MiB`：计算第 `l` 层 GDN/QSA + 共享专家的同时，SDMA 异步流经 PCIe 4.0 x16（~25 GB/s）双缓冲预取第 `l+1` 层未驻留显存的专家（约 `540–600 MiB/层`，仅需 `~22 ms`，远小于大块 `T=16384` 的层计算耗时），**PCIe 传输被 100% 隐藏**。
-   - 瓶颈纯属 `gfx1101` 矩阵核利用率：用编译期特化的原生 Wave32 `iu8 WMMA` (`16×16×16`) 分组 GEMM 取代通用查表，目标冷输入突破 **4,000–5,200+ tok/s**（较旧版参考运行时基线 `3,427 tok/s` 再提速 `+20%–50%`）。
+     - 升级 **96 GB DDR4-3200（实测带宽 `43.3 GB/s`）** + 开启 **16 GiB ReBAR（`MOVDIR64B` 40-hop `0.225 ms`）** + `3,274` 生产热槽 + 自适应 `MTP=4` (`T_max=5`) + `6P+8E` 14 核协同后，**M10.4 实测已全面超越早期目标**：
+       - 纯文本暖态 Decode（`PASS2_HOT`）：**`99.4 – 114 tok/s`**（12K 峰值 `114 tok/s`）；
+       - 290K 超长文 Decode：**`78 – 81 tok/s`**；
+       - 真实带温度 + 惩罚采样（`temp>0 + penalty`）：**`80 – 98 tok/s`**（GPU Wave32 采样 `acc = 0.1 ms`）；
+       - 多模态长会话 GPU MTP Decode：**`80.1 – 89.6 tok/s`**。
+2. **Prefill（`32K` 宏批 / `2048` 微块 + 分段多模态宏批）**：
+   - 每层 256 个专家总计仅 `816 MiB`：计算第 `l` 层 GDN/QSA + 共享专家的同时，SDMA 异步流经 PCIe 4.0 x16（实测 H2D `27.58 GB/s`）双缓冲预取未驻留显存的专家，**MoE 端到端 PCIe 等待占比实测仅 `3.10% < 5%`**。
+   - 结合原生 Clang 24 Wave32 `iu8 WMMA` (`73.54 TOPS` 峰值)、`hipBLASLt 10.2` 稠密 BF16 双轨择优、Register-Q FA-2 跨步预取与 `M10.4a` 标量 `rope_pos_delta` 分段宏批，**M10.4 实测冷 Prefill**：
+     - 纯文本服务态 `4K / 12K / 32K / 170K / 290K`：**`3,470 / 4,031 / 4,071 / 3,931 / 3,813 tok/s`**（纯引擎 32K **`4,379 tok/s`**）；
+     - 多模态 `18K` 冷输入 **`3,532 tok/s`**，图后纯文本宏批 **`3,615 – 4,161 tok/s`**；
+     - `CachedTTFT4 = 0.11 s`，`180K` NVMe 冷重启水合 **`0.73 s`**。
 
 ---
 
-## 4. 96 GB 现态基线（128 GB 扩容档 `M8.1` 暂缓搁置）
+## 4. 96 GB DDR4-3200 生产基线（128 GB 扩容档 `M8.1` 暂缓搁置）
 
 > [!NOTE]
-> 当前全部交付与验收严格锁定在实机 **96 GB DDR4-2666** + `16,500 × 2 MiB` 静态巨页 (`32.23 GiB`)；右列 128 GB 仅保留为远期 `M8.1` 参考，不作为现阶段依赖。
+> 当前全部交付与 M10.4 封箱验收严格锁定在实机 **96 GB DDR4-3200（`43.3 GB/s`，TM5 稳过 0 错）** + **`crashkernel` 移除（OS 可见 `94.12 GiB`）** + `16,500 × 2 MiB` 静态巨页（`32.23 GiB`，非巨页可用池 **`61.90 GiB`**）+ 无桌面纯命令行（`multi-user.target`）；右列 128 GB 仅保留为远期 `M8.1` 参考，不作为现阶段依赖。
 
-### 内存预算对照表（原 96 GB vs 远期 128 GB）
+### 内存预算对照表（当前 96 GB DDR4-3200 生产基线 vs 远期 128 GB）
 
-| 资源项 | 当前 **96 GB 内存档**（可用 `91.87 GiB`） | 升级 **128 GB 内存档**（可用 `~124 GiB`，推荐 4×32G 3200/3600） |
+| 资源项 | 当前 **96 GB DDR4-3200 生产档**（可用 `94.12 GiB`） | 远期 **128 GB 内存档**（可用 `~126 GiB`，`M8.1 DEFERRED`） |
 |---|---|---|
-| 主干专家巨页池 | `31.88 GiB`（占用 `16,320` 个 2 MiB 巨页） | `31.88 GiB`（静态 2 MiB 或 32 个 1 GiB 巨页） |
-| `shard2` PLE 表 | `20.27 GiB` `mmap`（由页缓存常驻托底） | `20.27 GiB` **全量 `mlock` 硬锁页**，彻底消灭长跑页面回收抖动 |
-| MTP `blk.40` 专家 | `0.80 GiB`（离线转 `Q8_0`）或 `1.50 GiB`（原 `BF16`）锁页 | `1.50 GiB` 原生 `BF16` 全量锁页 |
-| 512K KV 缓存与多会话前缀池 | 32K–128K 全驻显存；512K 采用「显存 369 MiB 全量 QSA 索引器 + 32K 热 KV 窗 + 主存 ~6 GiB 锁页 KV 池」 | 主存可常驻 **`24–32 GiB` 多会话 KV 前缀缓存池**（Agent 多分支切换零重算 TTFT `< 100 ms`），并支持 `Qwen3.8-Flash-Next` (`103.7 GiB`) 全量无 OOM 热跑 |
+| 主干专家巨页池 | `31.88 GiB`（占用 `16,320 / 16,500` 个静态 2 MiB 巨页） | `31.88 GiB`（静态 2 MiB 或 32 个 1 GiB 巨页） |
+| 服务常驻匿名 RSS | **`3.37 – 5.21 GiB`**（含 `experts_mtp` `1.50 GiB` THP + `tok_embd` `0.50 GiB` + 视觉宿主权重 `0.84 GiB`；Stage 8A 已释放冗余 `1.875 GiB` `wsum`） | 同左 |
+| `shard2` PLE 表 | `20.27 GiB` Page Cache（**M10.2 启动后 `~4 s` 低优先级异步预热 100% 驻留，`0 majflt/s`**，96G 档严禁 `mlock`） | `20.27 GiB` 可选全量 `mlock` 硬锁页 |
+| 512K KV 缓存与前缀/水合池 | 默认 `--kv int8`：512K 非 pinned 主存 KV 仅 **`5.84 GiB`**（`--kv fp16` 为 `11.00 GiB`）+ 8 槽 / `6 GiB` RAM 前缀缓存（短侧防驱逐、`store_host_kv_in_ram=0`）+ **`30 GiB` NVMe `.xhyd` LRU 水合**（180K 重启 `0.73 s`）；生产峰值 `GTT = 41.33 MiB`（常驻 `33.32 MiB`）、`VmSwap = 0 kB` | 主存可常驻 `24–32 GiB` 多会话 KV 前缀缓存池，并支持 `Qwen3.8-Flash-Next` (`103.7 GiB`) 全量热跑 |

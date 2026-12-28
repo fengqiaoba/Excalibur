@@ -1,9 +1,13 @@
-# Profile Template: Excalibur Qwen4-35B-A3B (UD-Q8_K_XL / Tier-512K / 96 GB DDR4 / ROCm 10.2.0 gfx1101)
+# Profile Template: Excalibur Qwen4-35B-A3B (UD-Q8_K_XL / Tier-512K / 96 GB DDR4-3200 / 16 GiB ReBAR / ROCm 10.2.0 gfx1101)
 # Copy this file to deploy/excalibur.conf (gitignored) and customize paths for your host.
 #
-# Memory Baseline (96 GB RAM + 16,500 static 2 MiB HugePages = 32.23 GiB):
-# Non-HugeTLB budget (59.65 GiB): ~6.7-8.6 GiB base + 5.84 GiB pageable host Q8_0 KV (or 11 GiB if --kv fp16)
-#   + <=6 GiB PrefixCache (store_host_kv_in_ram=0; >32K hydrated from NVMe) + ~20.27 GiB evictable ple_ngram.gguf page cache.
+# Memory Baseline (96 GB DDR4-3200 [43.3 GB/s], MemTotal 94.12 GiB after crashkernel removal,
+#   16,500 static 2 MiB HugePages = 32.23 GiB, headless multi-user.target, GPU 244 W COMPUTE):
+# Non-HugeTLB budget (~61.90 GiB): ~3.4-5.2 GiB server RSS + 5.84 GiB pageable host Q8_0 KV (or 11 GiB if --kv fp16)
+#   + <=6 GiB PrefixCache (store_host_kv_in_ram=0; >32K hydrated from NVMe with 30 GiB LRU quota)
+#   + ~20.27 GiB evictable ple_ngram.gguf page cache (M10.2 async background warmup, 0 majflt/s).
+# Runtime Defaults (M10.4): preserve_think=false, thinking-mode default sampling (T=0.6/top_p=0.95/top_k=20/presence_penalty=0.5;
+#   explicit T=0 stays deterministic), full-scenario GPU MTP (temp>0 + penalties + multimodal), lock-free GET /v1/status.
 
 PROFILE_KEY="excalibur"
 PROFILE_NAME="Excalibur · Qwen4-35B-A3B (UD-Q8_K_XL / 512K / ROCm 10.2)"
@@ -24,12 +28,12 @@ XCAL_SESSION_CACHE_DIR="$XCAL_ROOT/cache/sessions"
 # If XCAL_MMPROJ_PATH is missing or empty, xcal-server safely degrades vision mode to "off" without blocking text-only startup.
 XCAL_MMPROJ_PATH="/path/to/models/UD-Q8_K_XL/mmproj-BF16.gguf"
 XCAL_VISION_MODE="dynamic"
-# KV cache precision: "int8" (Q8_0, default: 544 B/tok, +103 VRAM hot-expert slots, ~2x cold KV bandwidth)
-# Switch to lossless FP16 via XCAL_KV_CACHE="fp16" or CLI flag `--kv fp16`.
+# KV cache precision: "int8" (Q8_0, default: 544 B/tok, 3,274 auto-fit production VRAM hot-expert slots, ~2x cold KV bandwidth)
+# Switch to lossless FP16 via XCAL_KV_CACHE="fp16" or CLI flag `--kv fp16` (.xhyd cross-precision files are safely rejected).
 XCAL_KV_CACHE="int8"
 XCAL_CONTEXT_TIER="512k"
 XCAL_MAX_SEQ_LEN="524288"
-# Auto-fit hot expert slots leaving headroom for MtpDrafter + PrefillPipeline + 256-320 MiB safety margin.
+# Auto-fit hot expert slots (3,274 in Tier-512K --kv int8) leaving headroom for MtpDrafter + PrefillPipeline + 192 MiB safety margin.
 XCAL_VRAM_EXPERT_SLOTS="0"
 XCAL_PREFIX_CACHE_SLOTS="8"
 XCAL_MAX_RAM_CACHE_GB="6"

@@ -1,0 +1,62 @@
+# Profile Template: Excalibur Qwen4-35B-A3B (UD-Q8_K_XL / Tier-512K / 96 GB DDR4 / ROCm 10.2.0 gfx1101)
+# Copy this file to deploy/excalibur.conf (gitignored) and customize paths for your host.
+#
+# Memory Baseline (96 GB RAM + 16,500 static 2 MiB HugePages = 32.23 GiB):
+# Non-HugeTLB budget (59.65 GiB): ~6.7-8.6 GiB base + 5.84 GiB pageable host Q8_0 KV (or 11 GiB if --kv fp16)
+#   + <=6 GiB PrefixCache (store_host_kv_in_ram=0; >32K hydrated from NVMe) + ~20.27 GiB evictable ple_ngram.gguf page cache.
+
+PROFILE_KEY="excalibur"
+PROFILE_NAME="Excalibur · Qwen4-35B-A3B (UD-Q8_K_XL / 512K / ROCm 10.2)"
+SYSTEMD_UNIT="<your-excalibur-service>.service"
+MEM_PROFILE="hugetlb-16500"
+NR_HUGEPAGES=16500
+MODEL_ID="qwen4-35b-a3b-ud-q8_k_xl"
+REQUIRED_FILES="$XCAL_ROOT/build/xcal-server $XCAL_ROOT/packs/qwen4-35b-a3b-q8/vocab.xcal $XCAL_ROOT/packs/qwen4-35b-a3b-q8/dense_gpu.xcal $XCAL_ROOT/packs/qwen4-35b-a3b-q8/experts_trunk.xcal $XCAL_ROOT/packs/qwen4-35b-a3b-q8/expert-profile-excalibur-40x256.bin"
+
+# Excalibur runtime & ROCm 10.2.0 isolation parameters
+XCAL_ROCM_PATH="/opt/rocm/core-10.2"
+XCAL_HOST="127.0.0.1"
+XCAL_PORT="18080"
+XCAL_PACK_DIR="$XCAL_ROOT/packs/qwen4-35b-a3b-q8"
+XCAL_EXPERT_PROFILE="$XCAL_ROOT/packs/qwen4-35b-a3b-q8/expert-profile-excalibur-40x256.bin"
+XCAL_SESSION_CACHE_DIR="$XCAL_ROOT/cache/sessions"
+# M8.1-Vision: Zero-resident dynamic mmproj (host RAM weights + transient VRAM borrow; 0 permanent VRAM slots lost).
+# If XCAL_MMPROJ_PATH is missing or empty, xcal-server safely degrades vision mode to "off" without blocking text-only startup.
+XCAL_MMPROJ_PATH="/path/to/models/UD-Q8_K_XL/mmproj-BF16.gguf"
+XCAL_VISION_MODE="dynamic"
+# KV cache precision: "int8" (Q8_0, default: 544 B/tok, +103 VRAM hot-expert slots, ~2x cold KV bandwidth)
+# Switch to lossless FP16 via XCAL_KV_CACHE="fp16" or CLI flag `--kv fp16`.
+XCAL_KV_CACHE="int8"
+XCAL_CONTEXT_TIER="512k"
+XCAL_MAX_SEQ_LEN="524288"
+# Auto-fit hot expert slots leaving headroom for MtpDrafter + PrefillPipeline + 256-320 MiB safety margin.
+XCAL_VRAM_EXPERT_SLOTS="0"
+XCAL_PREFIX_CACHE_SLOTS="8"
+XCAL_MAX_RAM_CACHE_GB="6"
+XCAL_MAX_NVME_CACHE_GB="30"
+XCAL_STORE_HOST_KV_IN_RAM="0"
+# Auth key is read from environment (EXCALIBUR_API_KEY / XCAL_API_KEY via EnvironmentFile); do not store secrets here.
+
+# -----------------------------------------------------------------------------
+# Companion systemd --user unit example:
+#   ~/.config/systemd/user/<your-excalibur-service>.service
+# -----------------------------------------------------------------------------
+# [Unit]
+# Description=Excalibur (ROCm 10.2 gfx1101) - Qwen4-35B-A3B UD-Q8_K_XL Tier-512K on 127.0.0.1:18080
+# After=network.target
+#
+# [Service]
+# Type=simple
+# WorkingDirectory=/path/to/Excalibur
+# EnvironmentFile=%h/.config/systemd/user/<your-excalibur>.env
+# Environment=ROCM_PATH=/opt/rocm/core-10.2
+# Environment=PATH=%h/.local/bin:/opt/rocm/core-10.2/bin:/opt/rocm/core-10.2/lib/llvm/bin:/usr/local/bin:/usr/bin:/bin
+# LimitMEMLOCK=infinity
+# MemorySwapMax=0
+# ExecStart=/path/to/Excalibur/build/xcal-server --config /path/to/Excalibur/deploy/excalibur.conf
+# Restart=on-failure
+# RestartSec=10
+# TimeoutStopSec=90
+#
+# [Install]
+# WantedBy=default.target

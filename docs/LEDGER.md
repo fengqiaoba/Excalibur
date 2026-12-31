@@ -7,11 +7,11 @@
 
 ## 1. 当前全局状态
 
-- **当前活跃里程碑**：**`M10.4 终版封箱（多模态长会话满血三件套 + 全场景无损 GPU MTP + RDNA3 GL2/MALL 系统级一致性栅栏）DONE · ALL GATES 100% PASS`**
+- **当前活跃里程碑**：**`M10.5（>32K 跨窗 MTP host_kv 水位解耦 + SSE 错误帧透出 + tool_calls.id 全局唯一性加固，commit 1ce9133）DONE · ALL GATES 100% PASS`**（承接 M10.4 终版封箱基线）
   - **内核与硬件红线**：ROCm 10.2.0 硬 `DT_RPATH` 零 7.1 串库、**`354/354` `gfx1101` 内核 `ScratchSize == 0 & Spill == 0`**、生产常驻 **`3,274` 热专家槽**（`test_vision_parity` `3,367 == 3,367` 零永久槽损）、`IsLargeBar=1`（16 GiB ReBAR，`MOVDIR64B` 40-hop **`0.225 ms`**）、峰值 **`GTT = 41.33 MiB`**（常驻 `33.32 MiB`，`< 64 MiB`）、**`VmSwap = 0 kB`**、PPL **`8.1552`**（`-0.45%` 优于 upstream `llama.cpp` `8.1921`）；
   - **纯文本封箱成绩（Tier-512K 默认 `--kv int8` + `--vision dynamic`）**：冷 Prefill `4K / 12K / 32K / 170K / 290K` = **`3,470 / 4,031 / 4,071 / 3,931 / 3,813 tok/s`**、暖态 Decode **`99.4 – 114 tok/s`**、290K Decode **`78 – 81 tok/s`**、`temp>0 + penalty` 实盘 **`80 – 98 tok/s`**（GPU Wave32 采样 `acc = 0.1 ms`）、`CachedTTFT4 = 0.11 s`、180K NVMe 冷重启水合 **`0.73 s`**（`30 GiB` LRU 配额，SHA-256 100% 比特一致）；
   - **多模态与一致性封箱成绩（`M8.1-Vision` + `M10.4`）**：动态视觉编码 **`35 – 42 ms`**（`cos >= 0.99995`，`0` 永久槽损）、多模态 18K 冷 Prefill **`3,532 tok/s`**、图后纯文本宏批 **`3,615 – 4,161 tok/s`**、多模态部分 LCP 回滚复用 **`18K+` / `>32K 99.92%`**（`0.000e+00` 误差）、多模态 GPU MTP Decode **`80.1 – 89.6 tok/s`**、RDNA3 GL2/MALL 一致性栅栏 **`90/90` 跨重启零分叉**；
-  - **服务契约（`M10.2`–`M10.4`）**：`--kv int8` (`544 B/tok`) 默认 + `--kv fp16` 双档、`ple_ngram` 后台异步预热（`0 majflt/s`）、默认 `preserve_think = false` + 思考模式默认采样（`T=0.6/top_p=0.95/top_k=20/presence_penalty=0.5`，显式 `T=0` 保持确定性）、无锁 `GET /v1/status`（`in_flight` / `is_processing`）。（**`M8.1` 128 GB 扩容档暂缓搁置**）
+  - **服务契约（`M10.2`–`M10.5`）**：`--kv int8` (`544 B/tok`) 默认 + `--kv fp16` 双档、`ple_ngram` 后台异步预热（`0 majflt/s`）、默认 `preserve_think = false` + 思考模式默认采样（`T=0.6/top_p=0.95/top_k=20/presence_penalty=0.5`，显式 `T=0` 保持确定性）、无锁 `GET /v1/status`（`in_flight` / `is_processing`）、`>32K` 跨窗多模态/纯文本 SSE 全程 MTP 无降级、异常显式返回 SSE `server_error` 帧且跨轮 `tool_calls.id` 全局唯一。（**`M8.1` 128 GB 扩容档暂缓搁置**）
 - **锁定硬件基线（当前唯一生产交付档位）**：**96 GB DDR4-3200**（实测带宽 **`43.3 GB/s`**，TM5 稳过 0 错；`crashkernel` 已移除，`MemTotal = 94.123 GiB` [`98,694,992 kB`]，静态 `2 MiB` 巨页 `16,500` 页 = `32.227 GiB`，非巨页可用池 **`61.896 GiB`**）+ **RX 7800 XT 16 GiB (`gfx1101`, `IsLargeBar=1`, 16 GiB ReBAR, `244 W COMPUTE`)** + **i5-14600KF (`6P+8E` 14 物理核)** + **无桌面纯命令行模式（`multi-user.target`）** *(注：下文 `M0`–`M7` 历史章节中保留当时尚未升级 DDR4-3200 / 未开 ReBAR / 未移除 `crashkernel` 前的原始实测数值，绝不篡改历史记录)*
 - **目标主机与工具链**：`<target-host>`（工作目录 `$XCAL_ROOT`，主机连接细节见本地 `LOCAL_ENV.md` · **ROCm 10.2.0 `/opt/rocm/core-10.2` · AMD Clang 24.0 + Ninja 1.13 + ccache 4.12 已实机装妥**，与 `/usr` 旧版 ROCm 7.1 硬 `RPATH` 隔离）
 - **唯一数值真值源**：upstream `llama.cpp`（`$LLAMA_CPP_DIR`，`qwen4exp`，commit `2d0c982a46b9`）
@@ -69,6 +69,7 @@
 | `M10.2` | GPU Wave32 `temp>0` 拒绝采样 + `ple_ngram` 后台零驱逐异步预热 + `eff_macro` 贴合 | `DONE` | `dc765d7` | `352/352` 核 `ScratchSize=0`；`acc = 9.4–10.6 -> 0.1 ms` (100×)，`max_p_err <= 5.96e-8`；`20.27 GiB` `ple_ngram` `~4 s` 100% 驻留 Page Cache (`0 majflt/s`)；`T=0.3` 5 档实测 `70.87–89.24 tok/s`；无锁 `GET /v1/status` 同步上线 | 详阅下文 §3.17 |
 | `M10.3` | 多轮 MTP 连续性 (`flush_catchup_kv`) + 原生 GPU 惩罚项 + `preserve_think=false` 与思考默认采样 | `DONE` | `ac22d9b` | `353/353` 核 `ScratchSize=0`；13/13 多轮续聊 100% 命中 MTP (`0` 掉档)；原生 GPU `presence/frequency/repeat penalty` 误差 `<= 5.96e-8`；C36 对照 `prompt -85.5%` / `wall -22.5%` / `dec 95.50 tok/s`；`T=0` 零回归 | 详阅下文 §3.18 |
 | `M10.4` | 多模态长会话满血三件套（分段宏批 + 部分 LCP 回滚 + 多模态 GPU MTP + RDNA3 GL2/MALL 栅栏） | `DONE` | `59e71a0` | **`354/354`** `gfx1101` 核 `ScratchSize=0 & Spill=0`；多模态 18K 冷 Prefill **`3,532 tok/s`**、图后宏批 **`3,615–4,161 tok/s`**、部分 LCP 复用 **`18K+ / >32K 99.92%`** (`0.000e+00`)、多模态 MTP **`80.1–89.6 tok/s`**、RDNA3 GL2/MALL 一致性栅栏 **`90/90` 跨重启零分叉**；峰值 `GTT = 41.33 MiB`（常驻 `33.32 MiB`）、`VmSwap = 0 kB` | 详阅下文 §3.19 |
+| `M10.5` | `>32K` 跨窗 MTP `host_kv` 水位解耦、SSE 流式错误帧透出与 `tool_calls.id` 唯一性加固 | `DONE` | `1ce9133` | **`354/354`** 核 `ScratchSize=0 & Spill=0`；Gate 2 `int8/fp16` `4R` + 全回归 `RC=0`；Gate 3 `qwen4_ab_r2` 连续 2 遍冷启停 `R1==R2` **`20/20` SHA 100% 逐比特一致**（`PASS2_HOT 98.82/98.74 tok/s`，`CachedTTFT4 = 0.11 s`）；Gate 4 真实 HTTP SSE 跨 `32,768` 多模态增量（`32,447→33,532`）与纯文本冷推（`33,692`）全程 MTP ON、`0` 错帧 + 连续两轮 `tool_calls.id` 全局唯一；`peak GTT = 41.33 MiB`、`VmSwap = 0 kB`、`eg = 0` | 详阅下文 §3.20 |
 | `M8.1` | 128 GB 内存扩容档、可选 `rk4v4` 4-bit KV 与新模型适配 | `DEFERRED` | — | 锁定当前 **96 GB DDR4-3200** 完成全部核心交付（视觉 `M8.1-Vision` 已独立拆项并封板 DONE） | — |
 
 
@@ -654,3 +655,38 @@
 | **Turn 6b**（显式 `T=0.0` 新 User `<think>` 剥离回滚） | `3,940` | **`3,894`** | `46` | `169.8` | `384` | **ON** (`71.8%`, `245/341`) | **`87.00`** | 100% 复用 T6a 图像+文本 + MTP ON，`0` 降级 |
 
 - **落盘证据路径**：`$XCAL_ROOT/logs/m10_4d_final_g{1,2}_*.log`、`$XCAL_ROOT/logs/m10_4_verify_r2_g3_r{1,2}_{ab,srv,hwmon}.log`、`$XCAL_ROOT/logs/m10_4_verify_r2_g4_{server,report,hwmon}.log`。
+---
+
+### 3.20 M10.5：`>32K` 跨窗 MTP `host_kv` 水位解耦、SSE 错误帧透出与 `tool_calls.id` 唯一性加固（基线 `1ce9133`，独立终验 **ALL PASS & 现网无缝上线**）
+
+- **改动范围（Commit `1ce9133`，7 文件 `+501/-57`）**：
+  - `include/xcal/{http_server,state_manager}.hpp`、`src/runtime/{engine,mtp_drafter,state_manager}.cpp`、`src/server/http_protocol.cpp`、`tests/test_server_hydration.cpp`；
+  - 核心修复：① 解耦主干 10 层 QSA 与 MTP `blk.40` 在 `>32K` 时的 `host_kv` 同步水位，根治跨 `32,768` 窗口冷推与增量续推场景下水位互相覆写导致的 `MtpDrafter::verify_and_accept` 异常；② 修复 HTTP SSE 流式端点在 `!gen_ok` 时静默闭合或误发 `[DONE]` 的缺陷，显式写入服务端错误日志并向客户端推送标准 SSE `server_error` (`generation_failed`) 帧；③ 为 `tool_calls[0].id` 引入进程纪元 + 单调请求序号（`call_xcal_<epoch>_<req_seq>_<idx>`），根治跨轮工具调用 ID 碰撞；④ 在 `test_server_hydration` 新增 **`4R / M10.5`** 跨 `32K`（增量续推 / 纯文本冷推 / 多模态冷推）+ SSE 错误帧 + `tool_calls.id` 双档回归。
+- **锁定二进制指纹（写测解耦校验一致，Gate 1–4 全程零改码、零重编）**：
+  - `build/xcal-server` SHA-256：`3f5b39fdd0325c489a09e64ed304e9273838fef4952bafa8efa6b50b4f87d601`
+  - `build/test_server_hydration` SHA-256：`57bf8ccc5d4e981aa850ea2ee18e01dc18ebc1693fdbc2e8c246874ca23c1c2f`
+  - `build/test_e2e_mtp` SHA-256：`4950a22cf3a6c63417b23ee605e0a725076d41b63fabafb0f0eefb0a170a5bdf`
+  - `build/test_vision_parity` SHA-256：`ee8c378ddccb04670759bfa4888d003d7f27332a4dc85f99ff5fa59d8305e0da`
+- **Gate 1–2（构建、硬件红线与全量核心 C++ 单测，100% PASS）**：
+  - **Gate 1**：ROCm 10.2 构建 **`0` 警告 / `0` 错误**；`ldd build/xcal-server` `100%` 指向 `/opt/rocm/core-10.2/`（`ROCM71_LEAKS = 0`）；15 个 AMDGPU ELF Bundle 共 **`354/354` `gfx1101` 内核 `ScratchSize == 0 & Spill == 0`**。
+  - **Gate 2（全量回归 `RC = 0`，后台监测 `1,128` 采样 `peak_GTT = 41.33 MiB`, `VmSwap = 0 kB`）**：
+    - `test_server_hydration --kv int8`：全 PASS 含 **`4R / M10.5`**（**4R-1** 增量跨 32K `32,540 → 33,569` `80/80 exact`, `acc=58.6%`, `synced(bb=33648,mtp=33648)`；**4R-2a** 冷文本 `33,334` `64/64 exact`, `acc=76.6%`；**4R-2b** 冷多模态 `33,348 (delta=8)` `64/64 exact`, `acc=81.4%`；**4R-3** 4 唯一 `call_xcal_*` ID + SSE `server_error` 帧验证通过，`GTT = 41.33 MiB`, `VmSwap = 0 kB`, `HugePages_Free = 16500/16500`）；
+    - `test_server_hydration --kv fp16`：全 PASS 含 **`4R / M10.5`**（**4R-1** `32,540 → 33,569` `80/80 exact`, `acc=51.7%`；**4R-2a** `33,334` `64/64 exact`, `acc=67.9%`；**4R-2b** `33,348` `64/64 exact`, `acc=67.9%`；**4R-3** 全 PASS，`GTT = 41.33 MiB`, `VmSwap = 0 kB`）；
+    - `test_e2e_mtp --kv int8`：`1280/1280` (`20/20`, `suffix=0/1`) 双模 100% + `1,000` 步全拒回滚 `0` 脏位 (`rn_rel_L2 = 0.000e+00`)，`peak_GTT = 41.33 MiB`, `min_HIP_free = 398.00 MiB`, `VmSwap = 0 kB`；
+    - `test_vision_parity`：`active_slots = 3367/3367` 零槽损；`M10.4a-A0` `cos=1.000000000 / KL=0.000e+00`、`A1` `4,156.2 tok/s (2.49x)`、`A2` `3,033.6 tok/s (1.96x)`，`GTT = 41.33 MiB`, `VmSwap = 0 KiB`。
+- **Gate 3（独立只测不改码 `qwen4_ab_r2` 连续 2 遍冷启停，隔离 `/tmp` 会话缓存，100% PASS）**：
+  - **`R1 == R2` `20/20 (10/10)` SHA-256 100% 逐比特一致，且与 M10.4 洁净基线 100% 一致**：`PASS1 5/5 == [40cb3a9f, 8a5b6151, 6001e50f, 4c782762, c35257bf]`，`PASS2 5/5 == [cefab48a, 01a5bd9f, 044a393d, 0e1e5912, 76c68487]`；
+  - `hot_experts = 3,274`、`eg = 0`、`peak_GTT = 41.33 MiB (< 64 MiB)`、`VmSwap = 0 kB`：
+    - **R1** (`[ple-warmup] 3.88s`, `330` 采样)：`PASS1 PF4 = 2981.67` (`4K=3476.23 / 12K=4028.28 / 32K=4075.46`), `SrvDec = 86.77`；`PASS2 CachedTTFT4 = 0.11 s`, **`SrvDec = 98.82 tok/s`** (`4K=102.63 / 12K=106.35 / 32K=90.67 / turn2=97.14`)；
+    - **R2** (`[ple-warmup] 2.76s`, `322` 采样)：`PASS1 PF4 = 2975.36` (`4K=3457.07 / 12K=4030.49 / 32K=4067.76`), `SrvDec = 86.90`；`PASS2 CachedTTFT4 = 0.11 s`, **`SrvDec = 98.74 tok/s`** (`4K=102.72 / 12K=106.09 / 32K=90.43 / turn2=97.10`)。
+- **Gate 4（真实 HTTP SSE 流式跨 `32,768` 边界端到端实证，`hot_experts = 3,274`，`[ple-warmup] 3.98s`，`299` 采样 `peak_GTT = 41.33 MiB`，`VmSwap = 0 kB`，`eg = 0`，全用例 `0` 错帧 / `0` 服务端报错 / `0` MTP 降级，100% PASS）**：
+
+| 用例 / 场景（真实 HTTP `stream: true`） | `prompt` | `cached` | `read` | Prefill (`tok/s`) | `gen` | MTP 状态 / 接受率 | Decode (`tok/s`) | SSE 终结与契约核验 |
+|---|---:|---:|---:|---:|---:|---|---:|---|
+| **Case 4A-T1**（多模态 PNG + `~32.4K`，默认 `T=0.6/pp=0.5`） | `32,447` | `0` | `32,447` | **`3,880.7`** | `256` | **ON** (`84.5%`, `186/220`) | **`67.1`** | `finish_reason=length`, `[DONE]=True`, `err=0`, `eg=0` |
+| **Case 4A-T2**（同轮追加工具结果增量跨过 `32,768`） | **`33,532`** | **`32,702`** | `830` | `770.3` | `320` | **ON** (`74.4%`, `215/289`) | **`76.3`** | `finish_reason=length`, `[DONE]=True`, `err=0`, `eg=0` |
+| **Case 4B**（纯文本冷推 `>32,768` + `T=0.0`） | **`33,692`** | `0` | `33,692` | **`4,029.3`** | `256` | **ON** (`73.8%`, `180/244`) | **`85.2`** | `finish_reason=length`, `[DONE]=True`, `err=0`, `eg=0` |
+| **Case 4C-1**（连续工具调用 SSE 第 1 轮） | `223` | `0` | `223` | `353.4` | `50` | **ON** (`76.6%`, `36/47`) | `70.6` | `finish_reason=tool_calls`, `[DONE]=True`, `call_xcal_8a8b7d78_6_0` |
+| **Case 4C-2**（连续工具调用 SSE 第 2 轮） | `224` | `0` | `224` | `400.6` | `51` | **ON** (`77.1%`, `37/48`) | `82.1` | `finish_reason=tool_calls`, `[DONE]=True`, `call_xcal_8a8b7d78_7_0`（跨轮唯一） |
+
+- **落盘证据路径**：`$XCAL_ROOT/logs/m10_5_code_g{1,2}_*.log`、`$XCAL_ROOT/logs/m10_5_verify_g3_r{1,2}_{ab,srv,hwmon}.log`、`$XCAL_ROOT/logs/m10_5_verify_g4_{server,report,hwmon}.log`。

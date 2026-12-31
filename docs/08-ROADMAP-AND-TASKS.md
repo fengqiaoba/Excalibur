@@ -1,9 +1,9 @@
-# 08 — 完整代码目录树与分阶段原子任务实施清单 (`M0.1` → `M10.4` 封箱态)
+# 08 — 完整代码目录树与分阶段原子任务实施清单 (`M0.1` → `M10.5` 现状)
 
 > [!IMPORTANT]
-> **当前全线状态（M10.4 终版封箱）**：`M0.1` → `M7.1`、`KV-INT8` 双档、`M8.1-Vision`、ReBAR/DDR4-3200 深度调优（Stage 3–9.5）及 **`M10.2` → `M10.4`** 全部 **`DONE`**（`354/354` `gfx1101` 内核 `ScratchSize=0 & Spill=0`、`3,274` 生产热槽、峰值 `GTT=41.33 MiB` [常驻 `33.32 MiB`]、`VmSwap=0 kB`）。仅 **`M8.1`（128 GB 内存扩容档 / `rk4v4` / `Qwen3.8-Flash-Next`）** 为 **`DEFERRED`**。
+> **当前全线状态（M10.5 现网验收态，承接 M10.4 封箱基线）**：`M0.1` → `M7.1`、`KV-INT8` 双档、`M8.1-Vision`、ReBAR/DDR4-3200 深度调优（Stage 3–9.5）及 **`M10.2` → `M10.5`** 全部 **`DONE`**（`354/354` `gfx1101` 内核 `ScratchSize=0 & Spill=0`、`3,274` 生产热槽、峰值 `GTT=41.33 MiB` [常驻 `33.32 MiB`]、`VmSwap=0 kB`）。仅 **`M8.1`（128 GB 内存扩容档 / `rk4v4` / `Qwen3.8-Flash-Next`）** 为 **`DEFERRED`**。
 
-## 0. 里程碑完成总表（M10.4 现状）
+## 0. 里程碑完成总表（M10.5 现状）
 
 | 里程碑 | 核心范围 | 状态 | 实测落地摘要 |
 |---|---|---|---|
@@ -15,6 +15,7 @@
 | `Stage 3–9.5` | DDR4-3200 (`43.3 GB/s`) + 16 GiB ReBAR + `T=1..5` 自适应 `MTP=4` + `CachedTTFT4` + 30G NVMe LRU | **`DONE`** | 暖态 `99.4–114 tok/s`、290K `78–81 tok/s`、`CachedTTFT4 = 0.11 s`、PPL `8.1552` (`-0.45%`) |
 | `M10.2`–`M10.3` | GPU Wave32 `temp>0` 拒绝采样 + `ple_ngram` 后台预热 + `/v1/status` + 多轮 MTP + 原生 GPU 惩罚 + 思考默认 | **`DONE`** | `acc = 0.1 ms`、`temp>0+penalty` `80–98 tok/s`、`0 majflt/s`、`preserve_think=false`、无锁 `/v1/status` |
 | `M10.4` | 多模态长会话满血三件套（分段宏批 + 部分 LCP 回滚 + 多模态 GPU MTP + RDNA3 一致性栅栏） | **`DONE`** | 18K 多模态 `3,532 tok/s`、图后宏批 `3,615–4,161 tok/s`、LCP `18K+ / >32K 99.92%` (`0.000e+00`)、多模态 MTP `80.1–89.6 tok/s`、`90/90` 跨重启零分叉 |
+| `M10.5` | `>32K` 跨窗 MTP `host_kv` 水位解耦、SSE 流式错误帧与 `tool_calls.id` 全局唯一性加固 | **`DONE`** | `1ce9133`：跨 `32,768` 多模态增量（`32,447→33,532`）与纯文本冷推（`33,692`）HTTP SSE 全程 MTP ON、`0` 错帧；`qwen4_ab_r2` 连续 2 遍 `20/20` SHA 100% 比特一致；跨轮 `tool_calls.id` 唯一 |
 | `M8.1` | 128 GB 内存扩容档、可选 `rk4v4` 4-bit KV 与 `Qwen3.8-Flash-Next` 适配 | **`DEFERRED`** | 锁定 96 GB DDR4-3200 完成核心交付，128 GB 扩容暂缓 |
 
 ---
@@ -197,10 +198,11 @@ Excalibur/
 ### `M8.1-Vision` `[DONE]` — 零常驻显存动态视觉编码与 OpenAI `image_url` HTTP/SSE 全链路
 - **实测落地**：`include/xcal/vision.hpp`、`src/hip/vision_vit.hip`、`src/runtime/vision_encoder.cpp`、`tests/test_vision_parity.cpp`；Wave32 FP16-WMMA FA-2 + XOR-Swizzled BF16-WMMA + 2 MiB THP 权重双缓冲借槽，单图编码 **`35–42 ms`**（`cos >= 0.99995`，**`3,367 == 3,367` 零永久热槽损失**），支持 PNG/JPEG/WebP 与 13 项安全边界（`29/29` HTTP 验收全过）。
 
-### `M10.2` → `M10.4` `[DONE]` — GPU Wave32 采样/惩罚、多轮连续性、无锁 `/v1/status` 与多模态长会话满血三件套
+### `M10.2` → `M10.5` `[DONE]` — GPU Wave32 采样/惩罚、多轮连续性、无锁 `/v1/status`、多模态满血三件套与 `>32K` 跨窗 MTP/SSE 加固
 - **`M10.2` (`DONE`)**：`gpu_sampler.hip` GPU Wave32 `temperature > 0` 过滤与 Leviathan 拒绝/残差采样（`acc = 0.1 ms`，误差 `<= 5.96e-8`）+ 温度校准 `p_max(T)` 早停 + `ple_ngram.gguf` 启动后后台异步预热（`~4 s` 100% 驻留，`0 majflt/s`）。
 - **`M10.3` (`DONE`)**：无锁 `GET /v1/status`（`in_flight` / `is_processing`）、多轮 `flush_catchup_kv()` 根治 MTP 掉档、原生 GPU `presence/frequency/repeat penalty`、`preserve_think=false` 默认剥离跨轮 `<think>` 与思考模式默认采样（`T=0.6/top_p=0.95/top_k=20/presence_penalty=0.5`，显式 `T=0` 保持确定性）。
 - **`M10.4` (`DONE`)**：标量 `rope_pos_delta` 宏批（`3,615–4,161 tok/s`）与多模态分段宏批（18K 冷输入 `3,532 tok/s`）+ 多模态部分 LCP 回滚复用（`18K+` / `>32K 99.92%`，`0.000e+00` 误差）+ 多模态无损 GPU MTP（`80.1–89.6 tok/s`）+ RDNA3 GL2/MALL 系统级一致性栅栏（`90/90` 跨重启零分叉）+ 全量 **`354/354`** `gfx1101` 核 `ScratchSize=0 & Spill=0`。
+- **`M10.5` (`DONE`, `1ce9133`)**：解耦 `>32K` 主干与 MTP `host_kv` 同步水位，打通跨 `32,768` 边界多模态增量续推（`32,447→33,532`）与纯文本冷推（`33,692`）真实 HTTP SSE 全程 MTP ON（`0` 降级、`0` 错帧）；显式透出 SSE `server_error` 帧并加固跨轮 `tool_calls.id`（`call_xcal_<epoch>_<seq>_<idx>`）全局唯一性；`qwen4_ab_r2` 连续 2 遍冷启停 `20/20` SHA 100% 比特一致。
 
 ---
 

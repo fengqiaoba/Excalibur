@@ -668,7 +668,8 @@ std::string strip_single_edge_newline(std::string_view sv) {
 
 bool parse_qwen_tool_call_body(std::string_view body,
                                ParsedToolCall* out_call,
-                               uint32_t call_idx) {
+                               uint32_t call_idx,
+                               uint64_t req_seq) {
     if (out_call == nullptr) {
         return false;
     }
@@ -677,8 +678,20 @@ bool parse_qwen_tool_call_body(std::string_view body,
         return false;
     }
 
-    char id_buf[48];
-    std::snprintf(id_buf, sizeof(id_buf), "call_xcal_%u", call_idx);
+    char id_buf[64];
+    if (req_seq > 0U) {
+        static const uint32_t kProcEpochTag =
+            static_cast<uint32_t>(std::time(nullptr)) ^
+            (static_cast<uint32_t>(::getpid()) << 16U);
+        std::snprintf(id_buf,
+                      sizeof(id_buf),
+                      "call_xcal_%08x_%llu_%u",
+                      kProcEpochTag,
+                      static_cast<unsigned long long>(req_seq),
+                      call_idx);
+    } else {
+        std::snprintf(id_buf, sizeof(id_buf), "call_xcal_%u", call_idx);
+    }
 
     // Format A: Qwen4 native XML:
     // <function=func_name>\n<parameter=p1>\nv1\n</parameter>\n</function>
@@ -767,7 +780,10 @@ bool parse_qwen_tool_call_body(std::string_view body,
 
 void ChatOutputStreamMachine::reset(bool initial_in_thinking,
                                     std::vector<std::string> stop_sequences,
-                                    DeltaCallback on_delta) {
+                                    DeltaCallback on_delta,
+                                    uint64_t req_seq) {
+    static std::atomic<uint64_t> fallback_req_seq{0U};
+    req_seq_ = (req_seq > 0U) ? req_seq : (fallback_req_seq.fetch_add(1U, std::memory_order_relaxed) + 1U);
     mode_ = initial_in_thinking ? Mode::kThinking : Mode::kContent;
     fresh_thinking_start_ = initial_in_thinking;
     stopped_by_seq_ = false;
@@ -1049,7 +1065,7 @@ bool ChatOutputStreamMachine::process_buffer(bool final_flush) {
                 buf_.erase(0, close_pos + kToolClose.size());
                 ParsedToolCall tc;
                 if (parse_qwen_tool_call_body(
-                        inner, &tc, static_cast<uint32_t>(tool_calls_.size()))) {
+                        inner, &tc, static_cast<uint32_t>(tool_calls_.size()), req_seq_)) {
                     if (!emit_tool_call(tc)) {
                         return false;
                     }
@@ -1060,7 +1076,7 @@ bool ChatOutputStreamMachine::process_buffer(bool final_flush) {
             if (final_flush) {
                 ParsedToolCall tc;
                 if (parse_qwen_tool_call_body(
-                        buf_, &tc, static_cast<uint32_t>(tool_calls_.size()))) {
+                        buf_, &tc, static_cast<uint32_t>(tool_calls_.size()), req_seq_)) {
                     (void)emit_tool_call(tc);
                 }
                 buf_.clear();
@@ -2693,7 +2709,8 @@ void HttpServer::handle_connection(int client_fd) {
                             if (!send_sse_event(d, "", nullptr)) return false;
                         }
                         return true;
-                    });
+                    },
+                    seq);
 
                 StreamingDetokenizer detok =
                     (tokenizer_ != nullptr)
@@ -2717,12 +2734,30 @@ void HttpServer::handle_connection(int client_fd) {
                     busy_.store(false, std::memory_order_release);
                 }
 
-                if (tokenizer_ != nullptr && detok.has_pending_bytes()) {
-                    (void)machine.push_text(detok.flush());
+                if (gen_ok) {
+                    if (tokenizer_ != nullptr && detok.has_pending_bytes()) {
+                        (void)machine.push_text(detok.flush());
+                    }
+                    (void)machine.finish();
                 }
-                (void)machine.finish();
 
-                if (!machine.client_aborted() && gen_ok) {
+                if (!gen_ok) {
+                    in_flight_guard.release();
+                    if (!machine.client_aborted()) {
+                        const std::string err_msg =
+                            gen_err.empty() ? "Generation failed" : gen_err;
+                        std::fprintf(stderr,
+                                     "[xcal-server] ERROR stream generate failed "
+                                     "(endpoint=/v1/chat/completions req=%s): %s\n",
+                                     chat_req.request_id.c_str(),
+                                     err_msg.c_str());
+                        std::string err_ev = "data: {\"error\":{\"message\":\"";
+                        json_escape_append(&err_ev, err_msg);
+                        err_ev.append(
+                            "\",\"type\":\"server_error\",\"code\":\"generation_failed\"}}\n\n");
+                        (void)send_all_nosig(client_fd, err_ev.data(), err_ev.size());
+                    }
+                } else if (!machine.client_aborted()) {
                     normalize_timings(&timings, chat_req.prompt_tokens.size());
                     const char* fin = "\"stop\"";
                     if (!machine.tool_calls().empty()) {
@@ -2748,7 +2783,7 @@ void HttpServer::handle_connection(int client_fd) {
 
             // Non-streaming (stream: false)
             ChatOutputStreamMachine machine;
-            machine.reset(init_thinking, chat_req.stop_sequences, nullptr);
+            machine.reset(init_thinking, chat_req.stop_sequences, nullptr, seq);
             StreamingDetokenizer detok =
                 (tokenizer_ != nullptr)
                     ? tokenizer_->make_stream_decoder(/*skip_special_tokens=*/true)
@@ -3141,7 +3176,25 @@ void HttpServer::handle_connection(int client_fd) {
                     gen_ok = backend_->generate(comp_req, sink, &timings, &gen_err);
                     busy_.store(false, std::memory_order_release);
                 }
-                if (gen_ok && client_alive) {
+                if (!gen_ok) {
+                    in_flight_guard.release();
+                    if (client_alive) {
+                        const std::string err_msg =
+                            gen_err.empty() ? "Generation failed" : gen_err;
+                        std::fprintf(stderr,
+                                     "[xcal-server] ERROR stream generate failed "
+                                     "(endpoint=/v1/completions req=%s): %s\n",
+                                     comp_req.request_id.c_str(),
+                                     err_msg.c_str());
+                        std::string err_ev = "data: {\"error\":{\"message\":\"";
+                        json_escape_append(&err_ev, err_msg);
+                        err_ev.append(
+                            "\",\"type\":\"server_error\",\"code\":\"generation_failed\"}}\n\n");
+                        (void)send_all_nosig(client_fd, err_ev.data(), err_ev.size());
+                    }
+                    completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
+                    (void)::shutdown(client_fd, SHUT_WR);
+                } else if (client_alive) {
                     if (!stopped_seq) {
                         const std::string tail_utf8 = detok.flush();
                         if (!tail_utf8.empty()) {
@@ -3161,6 +3214,7 @@ void HttpServer::handle_connection(int client_fd) {
                     const char done_msg[] = "data: [DONE]\n\n";
                     (void)send_all_nosig(client_fd, done_msg, sizeof(done_msg) - 1U);
                     completed_reqs_.fetch_add(1U, std::memory_order_relaxed);
+                    (void)::shutdown(client_fd, SHUT_WR);
                 }
                 break;
             }

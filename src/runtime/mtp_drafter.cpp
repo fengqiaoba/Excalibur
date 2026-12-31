@@ -1614,6 +1614,7 @@ bool MtpDrafter::reset(hipStream_t stream) noexcept {
     rope_pos_delta_ = 0;
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(0U);
+        ext_state_mgr_->mark_mtp_host_kv_synced(0U);
     }
     catchup_queue_.clear();
     has_unflushed_suffix_anchor_ = false;
@@ -1761,6 +1762,9 @@ bool MtpDrafter::rollback_kv_to(uint32_t target_kv_len, hipStream_t stream) noex
     }
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        if (ext_state_mgr_->host_kv_mtp_synced_len() > mtp_true_kv_len_) {
+            ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
+        }
     }
     while (!catchup_queue_.empty() && catchup_queue_.back().pos >= target_kv_len) {
         catchup_queue_.pop_back();
@@ -1896,7 +1900,7 @@ bool MtpDrafter::drain_catchup_prefix(uint32_t drain_count, hipStream_t stream) 
                 }
             }
             if (ext_state_mgr_ != nullptr) {
-                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), start_pos);
+                ext_state_mgr_->mark_mtp_host_kv_synced(start_pos);
             }
         }
     }
@@ -1938,7 +1942,7 @@ bool MtpDrafter::drain_catchup_prefix(uint32_t drain_count, hipStream_t stream) 
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
         if (has_host_kv &&
             (crosses_wrap || ext_state_mgr_->host_kv_mtp_synced_len() == start_pos)) {
-            ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+            ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
         }
     }
     catchup_queue_.erase(catchup_queue_.begin(), catchup_queue_.begin() + drain_count);
@@ -2139,7 +2143,7 @@ bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
                 }
             }
             if (ext_state_mgr_ != nullptr) {
-                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), base_pos);
+                ext_state_mgr_->mark_mtp_host_kv_synced(base_pos);
             }
         }
     }
@@ -2233,7 +2237,7 @@ bool MtpDrafter::prefill_kv_append(const int32_t* chunk_tokens,
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
         if (has_host_kv &&
             (pka_crosses_wrap || ext_state_mgr_->host_kv_mtp_synced_len() == base_pos)) {
-            ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+            ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
         }
     }
     record_accepted_tokens(chunk_tokens, n_tokens);
@@ -2283,7 +2287,7 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
                 }
             }
             if (ext_state_mgr_ != nullptr && synced_mtp < base_pos) {
-                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), base_pos);
+                ext_state_mgr_->mark_mtp_host_kv_synced(base_pos);
             }
         }
     }
@@ -2469,7 +2473,7 @@ bool MtpDrafter::prefill_kv_fast_bf16_gpu(PrefillBf16Context& bf16_ctx,
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
         if (mtp_crosses_wrap) {
-            ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+            ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
         }
     }
     record_accepted_tokens(chunk_tokens, n_tokens);
@@ -2577,6 +2581,9 @@ bool MtpDrafter::prefill_kv_from_embd(const float* h_or_d_tok_embd,
     mtp_spec_kv_len_ = mtp_true_kv_len_;
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        if (ext_state_mgr_->host_kv_mtp_synced_len() > mtp_true_kv_len_) {
+            ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
+        }
     }
     if (opt_prompt_tokens != nullptr) {
         record_accepted_tokens(opt_prompt_tokens, n_tokens);
@@ -2973,6 +2980,9 @@ void MtpDrafter::mark_true_kv_len(uint32_t target_kv_len) noexcept {
     }
     if (ext_state_mgr_ != nullptr) {
         ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
+        if (ext_state_mgr_->host_kv_mtp_synced_len() > mtp_true_kv_len_) {
+            ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
+        }
     }
 }
 
@@ -3210,7 +3220,7 @@ bool MtpDrafter::draft(int32_t anchor_token,
                 }
             }
             if (ext_state_mgr_ != nullptr) {
-                ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), b0_start_pos);
+                ext_state_mgr_->mark_mtp_host_kv_synced(b0_start_pos);
             }
         }
     }
@@ -3279,7 +3289,7 @@ bool MtpDrafter::draft(int32_t anchor_token,
             if (ext_state_mgr_ != nullptr) {
                 ext_state_mgr_->set_mtp_kv_len(mtp_true_kv_len_);
                 if (mirror_b0) {
-                    ext_state_mgr_->mark_host_kv_synced(ext_state_mgr_->host_kv_synced_len(), mtp_true_kv_len_);
+                    ext_state_mgr_->mark_mtp_host_kv_synced(mtp_true_kv_len_);
                 }
             }
         } else {

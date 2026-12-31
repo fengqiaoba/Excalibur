@@ -535,9 +535,11 @@ bool StateManager::rollback_to(uint32_t target_pos,
         checkpoint_valid_ = false;
     }
     seq_len_ = target_pos;
-    if (host_kv_synced_len() > target_pos || host_kv_mtp_synced_len() > mtp_kv_len_) {
-        mark_host_kv_synced(std::min(host_kv_synced_len(), target_pos),
-                            std::min(host_kv_mtp_synced_len(), mtp_kv_len_));
+    if (host_kv_synced_len() > target_pos) {
+        mark_backbone_host_kv_synced(target_pos);
+    }
+    if (host_kv_mtp_synced_len() > mtp_kv_len_) {
+        mark_mtp_host_kv_synced(mtp_kv_len_);
     }
     return true;
 }

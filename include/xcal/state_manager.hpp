@@ -305,6 +305,13 @@ public:
     uint32_t host_kv_mtp_synced_len() const noexcept {
         return host_kv_mtp_synced_len_.load(std::memory_order_acquire);
     }
+    void mark_backbone_host_kv_synced(uint32_t bb_len) noexcept {
+        host_kv_synced_len_.store(bb_len, std::memory_order_release);
+    }
+    void mark_mtp_host_kv_synced(uint32_t mtp_len) noexcept {
+        host_kv_mtp_synced_len_.store(mtp_len, std::memory_order_release);
+    }
+    // Dual-domain setter reserved for full-session resets and checkpoint restores.
     void mark_host_kv_synced(uint32_t bb_len, uint32_t mtp_len) noexcept {
         host_kv_synced_len_.store(bb_len, std::memory_order_release);
         host_kv_mtp_synced_len_.store(mtp_len, std::memory_order_release);

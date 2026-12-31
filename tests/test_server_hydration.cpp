@@ -3993,11 +3993,386 @@ bool run_test4_stage1_audit_regressions(KvPrecision kv_prec) {
                 g_4q.summary.c_str());
         }
 
+        // [4R / M10.5] Cross-32,768 MTP host_kv watermark decoupling + SSE error & tool_call ID regression:
+        //   4R-1: Incremental continuation crossing 32,768 (~32,500 -> ~33,300) + MTP decode >= 64 tok:
+        //         verifies host_kv_mtp_synced_len >= 33,300 (never overwritten to 0), MTP active &
+        //         rollback_kv_to clean, and T=0 output 100% token-exact vs MTP=OFF.
+        //   4R-2: Cold single-turn ~33,300 crossing 32,768 (pure-text + multimodal rope_pos_delta > 0)
+        //         + MTP decode >= 48 tok: gen_ok==true, MTP active, T=0 100% token-exact vs MTP=OFF.
+        //   4R-3: Multi-turn tool_call.id cross-request uniqueness (non-stream + SSE) + SSE error frame
+        //         emission on !gen_ok (without bogus [DONE] or finish_reason="stop").
+        {
+            // Restore deterministic static hot experts (4P-2c turned online LFU on)
+            mm_eng.set_online_lfu_enabled(false);
+
+            auto build_prompt_near_tokens = [&](uint32_t target_lo,
+                                                uint32_t target_hi,
+                                                const std::string& header,
+                                                const std::string& footer) -> std::string {
+                auto eval_blocks = [&](uint32_t n_blocks) -> std::pair<std::string, uint32_t> {
+                    std::string s;
+                    s.reserve(static_cast<std::size_t>(n_blocks) * 96U + header.size() + footer.size() + 64U);
+                    s.append(header);
+                    for (uint32_t i = 0U; i < n_blocks; ++i) {
+                        s.append("Entry ");
+                        s.append(std::to_string(i));
+                        s.append(": Excalibur KV ring watermark and speculative MTP rollback verification block. ");
+                    }
+                    s.append(footer);
+                    ChatGenerationRequest tmp = make_req(8, "off", 0.0, 0.0);
+                    tmp.messages.push_back(make_msg("user", s));
+                    std::vector<int32_t> ids;
+                    std::string terr;
+                    if (!mm_eng.tokenizer().encode_chat(tmp.messages, &ids, tmp.template_opts, &terr)) {
+                        return {s, 0U};
+                    }
+                    return {std::move(s), static_cast<uint32_t>(ids.size())};
+                };
+                uint32_t lo = 10U;
+                uint32_t hi = 4000U;
+                std::string best_s;
+                while (lo <= hi) {
+                    const uint32_t mid = lo + (hi - lo) / 2U;
+                    auto [s, n] = eval_blocks(mid);
+                    if (n >= target_lo && n <= target_hi) {
+                        return s;
+                    }
+                    best_s = std::move(s);
+                    if (n < target_lo) {
+                        lo = mid + 1U;
+                    } else {
+                        if (mid == 0U) break;
+                        hi = mid - 1U;
+                    }
+                }
+                return best_s;
+            };
+
+            // ---- 4R-1: Incremental continuation crossing 32,768 (~32,500 -> ~33,300) + MTP ----
+            const std::string t1_32500 = build_prompt_near_tokens(
+                32450U,
+                32600U,
+                "Technical archive for incremental 32K boundary verification:\n",
+                "\nAcknowledge receipt in one concise sentence mentioning Excalibur.");
+            std::string t2_delta_800;
+            t2_delta_800.reserve(6000U);
+            t2_delta_800.append("Additional context payload crossing the 32768 VRAM ring boundary:\n");
+            for (uint32_t i = 0U; i < 46U; ++i) {
+                t2_delta_800.append("Delta ");
+                t2_delta_800.append(std::to_string(i));
+                t2_delta_800.append(": Decoupled backbone and MTP host KV sync watermarks prevent rollback corruption. ");
+            }
+            t2_delta_800.append(
+                "\nNow write a detailed numbered list of 8 technical points explaining how a ring-buffer "
+                "KV cache mirrors historical tokens to host memory and supports speculative draft rollback "
+                "in C++20. Provide two full sentences per point.");
+
+            ChatGenerationRequest req_4r1_t1 = make_req(24, "off", 0.0, 0.0);
+            req_4r1_t1.messages.push_back(make_msg("user", t1_32500));
+
+            // Run MTP=OFF baseline first (Turn 1 -> Turn 2)
+            ExcaliburBackend be_4r1_nm(&mm_eng, nullptr, nullptr, bcfg_nomtp);
+            std::vector<int32_t> g_4r1_t1_nm, g_4r1_t2_nm;
+            GenerationTimings tm_4r1_t1_nm{}, tm_4r1_t2_nm{};
+            TEST_ASSERT(run_req_4p(be_4r1_nm, req_4r1_t1, &g_4r1_t1_nm, &tm_4r1_t1_nm),
+                        "4R-1: Turn 1 MTP=off failed");
+            TEST_ASSERT(tm_4r1_t1_nm.prompt_tokens_total >= 32400U &&
+                            tm_4r1_t1_nm.prompt_tokens_total <= 32700U,
+                        "4R-1: Turn 1 prompt not in ~32,500 range!");
+            std::vector<int32_t> g_4r1_t1_clean = g_4r1_t1_nm;
+            if (!g_4r1_t1_clean.empty() && mm_eng.tokenizer().is_eog_token(g_4r1_t1_clean.back())) {
+                g_4r1_t1_clean.pop_back();
+            }
+            const std::string t1_reply_4r1 = mm_eng.tokenizer().decode(g_4r1_t1_clean, false);
+
+            ChatGenerationRequest req_4r1_t2 = make_req(80, "off", 0.0, 0.0);
+            req_4r1_t2.messages.push_back(make_msg("user", t1_32500));
+            req_4r1_t2.messages.push_back(make_msg("assistant", t1_reply_4r1));
+            req_4r1_t2.messages.push_back(make_msg("user", t2_delta_800));
+
+            TEST_ASSERT(run_req_4p(be_4r1_nm, req_4r1_t2, &g_4r1_t2_nm, &tm_4r1_t2_nm),
+                        "4R-1: Turn 2 MTP=off failed");
+            TEST_ASSERT(tm_4r1_t2_nm.cache_n >= 32400U && tm_4r1_t2_nm.cache_n <= 32768U &&
+                            tm_4r1_t2_nm.prompt_tokens_total >= 33300U && tm_4r1_t2_nm.predicted_n >= 64U,
+                        "4R-1: Turn 2 MTP=off did not cross 32,768 -> >=33,300 with >=64 decoded tokens!");
+
+            // Run MTP=ON (Turn 1 -> Turn 2 crossing 32,768)
+            ExcaliburBackend be_4r1_mtp(&mm_eng, &mtp_drafter, nullptr, bcfg_mtp);
+            std::vector<int32_t> g_4r1_t1_mtp, g_4r1_t2_mtp;
+            GenerationTimings tm_4r1_t1_mtp{}, tm_4r1_t2_mtp{};
+            TEST_ASSERT(run_req_4p(be_4r1_mtp, req_4r1_t1, &g_4r1_t1_mtp, &tm_4r1_t1_mtp),
+                        "4R-1: Turn 1 MTP=on failed");
+            TEST_ASSERT(g_4r1_t1_mtp == g_4r1_t1_nm, "4R-1: Turn 1 T=0 MTP=on diverged from MTP=off!");
+            TEST_ASSERT(run_req_4p(be_4r1_mtp, req_4r1_t2, &g_4r1_t2_mtp, &tm_4r1_t2_mtp),
+                        "4R-1: Turn 2 incremental >32,768 MTP=on failed (watermark regression!)");
+            const uint32_t synced_bb_4r1 = mm_eng.state_manager().host_kv_synced_len();
+            const uint32_t synced_mtp_4r1 = mm_eng.state_manager().host_kv_mtp_synced_len();
+            TEST_ASSERT(tm_4r1_t2_mtp.cache_n >= 32400U && tm_4r1_t2_mtp.cache_n <= 32768U,
+                        "4R-1: Turn 2 MTP=on did not hit incremental reuse!");
+            TEST_ASSERT(tm_4r1_t2_mtp.prompt_tokens_total >= 33300U && tm_4r1_t2_mtp.predicted_n >= 64U,
+                        "4R-1: Turn 2 MTP=on token counts out of bounds!");
+            TEST_ASSERT(tm_4r1_t2_mtp.draft_n > 0U && tm_4r1_t2_mtp.draft_n_accepted > 0U,
+                        "4R-1: Turn 2 MTP=on did not execute active speculative drafts!");
+            TEST_ASSERT(synced_mtp_4r1 >= 33300U && synced_mtp_4r1 >= tm_4r1_t2_mtp.prompt_tokens_total,
+                        "4R-1: StateManager::host_kv_mtp_synced_len() was clobbered below 33,300!");
+            TEST_ASSERT(synced_bb_4r1 >= tm_4r1_t2_mtp.prompt_tokens_total,
+                        "4R-1: StateManager::host_kv_synced_len() fell behind Turn 2 prompt!");
+            if (g_4r1_t2_mtp != g_4r1_t2_nm) {
+                std::fprintf(stderr, "  [DIAG 4R-1 kv=%s] mtp='%s' | nomtp='%s'\n",
+                             kv_precision_name(kv_prec),
+                             mm_eng.tokenizer().decode(g_4r1_t2_mtp, false).c_str(),
+                             mm_eng.tokenizer().decode(g_4r1_t2_nm, false).c_str());
+            }
+            TEST_ASSERT(g_4r1_t2_mtp == g_4r1_t2_nm,
+                        "4R-1: Turn 2 >32K incremental T=0 MTP=on diverged from MTP=off!");
+
+            // ---- 4R-2a: Cold single-turn pure-text ~33,300 crossing 32,768 + MTP ----
+            const std::string cold_33300 = build_prompt_near_tokens(
+                33300U,
+                33500U,
+                "Cold single-turn >32K pure-text context:\n",
+                "\nWrite a structured 6-point C++20 summary covering DMA staging, KV ring wrapping, "
+                "and deterministic speculative verification, with two complete sentences per point.");
+            ChatGenerationRequest req_4r2a = make_req(64, "off", 0.0, 0.0);
+            req_4r2a.messages.push_back(make_msg("user", cold_33300));
+
+            ExcaliburBackend be_4r2a_nm(&mm_eng, nullptr, nullptr, bcfg_nomtp);
+            std::vector<int32_t> g_4r2a_nm, g_4r2a_mtp;
+            GenerationTimings tm_4r2a_nm{}, tm_4r2a_mtp{};
+            TEST_ASSERT(run_req_4p(be_4r2a_nm, req_4r2a, &g_4r2a_nm, &tm_4r2a_nm),
+                        "4R-2a: Cold >32K pure-text MTP=off failed");
+
+            ExcaliburBackend be_4r2a_mtp(&mm_eng, &mtp_drafter, nullptr, bcfg_mtp);
+            TEST_ASSERT(run_req_4p(be_4r2a_mtp, req_4r2a, &g_4r2a_mtp, &tm_4r2a_mtp),
+                        "4R-2a: Cold >32K pure-text MTP=on failed");
+            const uint32_t synced_mtp_4r2a = mm_eng.state_manager().host_kv_mtp_synced_len();
+            TEST_ASSERT(tm_4r2a_mtp.cache_n == 0U && tm_4r2a_mtp.prompt_tokens_total >= 33300U &&
+                            tm_4r2a_mtp.predicted_n >= 48U &&
+                            tm_4r2a_mtp.draft_n > 0U && tm_4r2a_mtp.draft_n_accepted > 0U &&
+                            synced_mtp_4r2a >= tm_4r2a_mtp.prompt_tokens_total,
+                        "4R-2a: Cold >32K pure-text MTP assertions failed!");
+            if (g_4r2a_mtp != g_4r2a_nm) {
+                std::size_t first_diff = 0U;
+                while (first_diff < g_4r2a_mtp.size() && first_diff < g_4r2a_nm.size() &&
+                       g_4r2a_mtp[first_diff] == g_4r2a_nm[first_diff]) {
+                    ++first_diff;
+                }
+                std::fprintf(stderr,
+                             "  [DIAG 4R-2a kv=%s] first_diff=%zu (mtp_sz=%zu nm_sz=%zu) mtp_tok=%d nm_tok=%d\n"
+                             "    mtp='%s'\n    nomtp='%s'\n",
+                             kv_precision_name(kv_prec), first_diff,
+                             g_4r2a_mtp.size(), g_4r2a_nm.size(),
+                             (first_diff < g_4r2a_mtp.size()) ? g_4r2a_mtp[first_diff] : -1,
+                             (first_diff < g_4r2a_nm.size()) ? g_4r2a_nm[first_diff] : -1,
+                             mm_eng.tokenizer().decode(g_4r2a_mtp, false).c_str(),
+                             mm_eng.tokenizer().decode(g_4r2a_nm, false).c_str());
+            }
+            TEST_ASSERT(g_4r2a_mtp == g_4r2a_nm,
+                        "4R-2a: Cold >32K pure-text T=0 MTP=on diverged from MTP=off!");
+
+            // ---- 4R-2b: Cold single-turn multimodal ~33,300 (rope_pos_delta > 0) + MTP ----
+            ChatGenerationRequest req_4r2b = make_req(64, "off", 0.0, 0.0);
+            req_4r2b.images.push_back(make_img_in(img1_png));
+            req_4r2b.messages.push_back(make_user_img(0U, cold_33300));
+
+            ExcaliburBackend be_4r2b_nm(&mm_eng, nullptr, nullptr, bcfg_nomtp);
+            std::vector<int32_t> g_4r2b_nm, g_4r2b_mtp;
+            GenerationTimings tm_4r2b_nm{}, tm_4r2b_mtp{};
+            TEST_ASSERT(run_req_4p(be_4r2b_nm, req_4r2b, &g_4r2b_nm, &tm_4r2b_nm),
+                        "4R-2b: Cold >32K multimodal MTP=off failed");
+
+            ExcaliburBackend be_4r2b_mtp(&mm_eng, &mtp_drafter, nullptr, bcfg_mtp);
+            TEST_ASSERT(run_req_4p(be_4r2b_mtp, req_4r2b, &g_4r2b_mtp, &tm_4r2b_mtp),
+                        "4R-2b: Cold >32K multimodal MTP=on failed");
+            const uint32_t synced_mtp_4r2b = mm_eng.state_manager().host_kv_mtp_synced_len();
+            const int32_t delta_4r2b = mm_eng.rope_pos_delta();
+            TEST_ASSERT(tm_4r2b_mtp.cache_n == 0U && tm_4r2b_mtp.prompt_tokens_total >= 33300U &&
+                            tm_4r2b_mtp.predicted_n >= 48U &&
+                            tm_4r2b_mtp.draft_n > 0U && tm_4r2b_mtp.draft_n_accepted > 0U &&
+                            delta_4r2b > 0 && mtp_drafter.rope_pos_delta() == delta_4r2b &&
+                            synced_mtp_4r2b >= tm_4r2b_mtp.prompt_tokens_total,
+                        "4R-2b: Cold >32K multimodal MTP assertions failed!");
+            if (g_4r2b_mtp != g_4r2b_nm) {
+                std::size_t first_diff = 0U;
+                while (first_diff < g_4r2b_mtp.size() && first_diff < g_4r2b_nm.size() &&
+                       g_4r2b_mtp[first_diff] == g_4r2b_nm[first_diff]) {
+                    ++first_diff;
+                }
+                std::fprintf(stderr,
+                             "  [DIAG 4R-2b kv=%s] first_diff=%zu (mtp_sz=%zu nm_sz=%zu) mtp_tok=%d nm_tok=%d\n"
+                             "    mtp='%s'\n    nomtp='%s'\n",
+                             kv_precision_name(kv_prec), first_diff,
+                             g_4r2b_mtp.size(), g_4r2b_nm.size(),
+                             (first_diff < g_4r2b_mtp.size()) ? g_4r2b_mtp[first_diff] : -1,
+                             (first_diff < g_4r2b_nm.size()) ? g_4r2b_nm[first_diff] : -1,
+                             mm_eng.tokenizer().decode(g_4r2b_mtp, false).c_str(),
+                             mm_eng.tokenizer().decode(g_4r2b_nm, false).c_str());
+            }
+            TEST_ASSERT(g_4r2b_mtp == g_4r2b_nm,
+                        "4R-2b: Cold >32K multimodal T=0 MTP=on diverged from MTP=off!");
+
+            // ---- 4R-3: Multi-turn tool_call ID uniqueness + SSE stream failure error frame ----
+            class Mock4RHttpBackend final : public InferenceBackend {
+            public:
+                bool generate(const ChatGenerationRequest& req,
+                              const StreamEmitSink& sink,
+                              GenerationTimings* timings_out,
+                              std::string* err_out) override {
+                    if (req.messages.empty()) {
+                        if (err_out != nullptr) {
+                            *err_out = "simulated completion failure";
+                        }
+                        return false;
+                    }
+                    const std::string& msg = req.messages.back().content;
+                    if (msg.find("SIMULATE_FAIL") != std::string::npos) {
+                        if (err_out != nullptr) {
+                            *err_out = "MtpDrafter::verify_and_accept failed";
+                        }
+                        return false;
+                    }
+                    const std::string body =
+                        "<tool_call>\n<function=ping_tool>\n<parameter=n>\n1\n</parameter>\n</function>\n</tool_call>\n";
+                    (void)sink.on_text_piece(body);
+                    timings_out->prompt_n = 16U;
+                    timings_out->prompt_tokens_total = 16U;
+                    timings_out->predicted_n = 8U;
+                    timings_out->predicted_ms = 10.0;
+                    return true;
+                }
+            };
+            Mock4RHttpBackend mock_4r;
+            HttpServerConfig hcfg_4r{};
+            hcfg_4r.host = "127.0.0.1";
+            hcfg_4r.port = 0;
+            hcfg_4r.log_requests_stderr = false;
+            HttpServer srv_4r;
+            std::string herr_4r;
+            TEST_ASSERT(srv_4r.start(hcfg_4r, &mock_4r, nullptr, /*initial_ready=*/true, &herr_4r),
+                        herr_4r.c_str());
+            const uint16_t port_4r = srv_4r.bound_port();
+
+            const std::string tc_req_ns =
+                "{\"model\":\"qwen4-35b-a3b-ud-q8_k_xl\",\"stream\":false,\"reasoning_effort\":\"none\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"DO_TOOL\"}]}";
+            const std::string tc_req_sse =
+                "{\"model\":\"qwen4-35b-a3b-ud-q8_k_xl\",\"stream\":true,\"reasoning_effort\":\"none\","
+                "\"messages\":[{\"role\":\"user\",\"content\":\"DO_TOOL\"}]}";
+            auto extract_nonstream_tc_id = [&](std::string* out_id) -> bool {
+                HttpRawResp hr{};
+                JsonValue jv{};
+                std::string jerr;
+                if (!loopback_http_call(port_4r, "POST", "/v1/chat/completions", tc_req_ns, false, &hr) ||
+                    hr.status != 200 || !parse_json(hr.body, &jv, &jerr)) {
+                    return false;
+                }
+                const JsonValue* ch = jv.find("choices");
+                if (ch == nullptr || !ch->is_array() || ch->arr_val.empty()) return false;
+                const JsonValue* m = ch->arr_val[0].find("message");
+                const JsonValue* tcs = (m != nullptr) ? m->find("tool_calls") : nullptr;
+                if (tcs == nullptr || !tcs->is_array() || tcs->arr_val.empty()) return false;
+                *out_id = tcs->arr_val[0].get_string("id");
+                return true;
+            };
+            auto extract_sse_tc_id = [&](std::string* out_id) -> bool {
+                HttpRawResp hr{};
+                if (!loopback_http_call(port_4r, "POST", "/v1/chat/completions", tc_req_sse, false, &hr) ||
+                    hr.status != 200) {
+                    return false;
+                }
+                std::size_t pos = 0U;
+                while (pos < hr.body.size()) {
+                    const std::size_t nl = hr.body.find('\n', pos);
+                    std::string line = (nl == std::string::npos) ? hr.body.substr(pos) : hr.body.substr(pos, nl - pos);
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    pos = (nl == std::string::npos) ? hr.body.size() : (nl + 1U);
+                    if (line.rfind("data: ", 0) != 0) continue;
+                    const std::string_view pl = std::string_view(line).substr(6U);
+                    if (pl == "[DONE]") break;
+                    JsonValue ev{};
+                    if (!parse_json(pl, &ev, nullptr)) continue;
+                    const JsonValue* ch = ev.find("choices");
+                    if (ch == nullptr || !ch->is_array() || ch->arr_val.empty()) continue;
+                    const JsonValue* d = ch->arr_val[0].find("delta");
+                    const JsonValue* tcs = (d != nullptr) ? d->find("tool_calls") : nullptr;
+                    if (tcs != nullptr && tcs->is_array() && !tcs->arr_val.empty()) {
+                        *out_id = tcs->arr_val[0].get_string("id");
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            std::string tc_id1, tc_id2, tc_id3, tc_id4;
+            TEST_ASSERT(extract_nonstream_tc_id(&tc_id1) && extract_nonstream_tc_id(&tc_id2) &&
+                            extract_sse_tc_id(&tc_id3) && extract_sse_tc_id(&tc_id4),
+                        "4R-3: Failed extracting tool_call IDs across consecutive requests!");
+            TEST_ASSERT(tc_id1.rfind("call_xcal_", 0) == 0 && tc_id2.rfind("call_xcal_", 0) == 0 &&
+                            tc_id3.rfind("call_xcal_", 0) == 0 && tc_id4.rfind("call_xcal_", 0) == 0,
+                        "4R-3: tool_call.id must start with 'call_xcal_'!");
+            TEST_ASSERT(tc_id1 != tc_id2 && tc_id1 != tc_id3 && tc_id1 != tc_id4 &&
+                            tc_id2 != tc_id3 && tc_id2 != tc_id4 && tc_id3 != tc_id4,
+                        "4R-3: tool_call.id collided across consecutive turns!");
+
+            // Verify SSE stream error frame on !gen_ok (no bogus [DONE] or finish_reason="stop")
+            const std::string fail_sse_req =
+                "{\"model\":\"qwen4-35b-a3b-ud-q8_k_xl\",\"stream\":true,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"SIMULATE_FAIL\"}]}";
+            HttpRawResp fail_hr{};
+            TEST_ASSERT(loopback_http_call(port_4r, "POST", "/v1/chat/completions", fail_sse_req, false, &fail_hr) &&
+                            fail_hr.status == 200,
+                        "4R-3: Failed loopback call for SSE error verification!");
+            TEST_ASSERT(fail_hr.body.find("\"error\":") != std::string::npos &&
+                            fail_hr.body.find("\"type\":\"server_error\"") != std::string::npos &&
+                            fail_hr.body.find("\"code\":\"generation_failed\"") != std::string::npos &&
+                            fail_hr.body.find("MtpDrafter::verify_and_accept failed") != std::string::npos,
+                        "4R-3: SSE stream failure did not emit OpenAI-compatible error frame!");
+            TEST_ASSERT(fail_hr.body.find("data: [DONE]") == std::string::npos &&
+                            fail_hr.body.find("\"finish_reason\":\"stop\"") == std::string::npos,
+                        "4R-3: SSE stream failure wrongly emitted [DONE] or finish_reason=stop!");
+
+            // Also verify /v1/completions SSE stream failure emits OpenAI-compatible error frame
+            const std::string fail_comp_req =
+                "{\"model\":\"qwen4-35b-a3b-ud-q8_k_xl\",\"stream\":true,\"prompt\":[1,2,3]}";
+            HttpRawResp fail_comp_hr{};
+            TEST_ASSERT(loopback_http_call(port_4r, "POST", "/v1/completions", fail_comp_req, false, &fail_comp_hr) &&
+                            fail_comp_hr.status == 200,
+                        "4R-3: Failed loopback call for /v1/completions SSE error verification!");
+            TEST_ASSERT(fail_comp_hr.body.find("\"error\":") != std::string::npos &&
+                            fail_comp_hr.body.find("\"type\":\"server_error\"") != std::string::npos &&
+                            fail_comp_hr.body.find("\"code\":\"generation_failed\"") != std::string::npos &&
+                            fail_comp_hr.body.find("simulated completion failure") != std::string::npos &&
+                            fail_comp_hr.body.find("data: [DONE]") == std::string::npos,
+                        "4R-3: /v1/completions SSE failure did not emit clean error frame!");
+
+            srv_4r.stop();
+
+            const StabilityGateReport g_4r = check_stability_gates();
+            TEST_ASSERT(g_4r.passed, "4R: Hardware stability gate (GTT<64MiB / VmSwap=0) failed!");
+            std::printf(
+                "  [PASS] [4R / M10.5] Cross-32K MTP host_kv decoupling + SSE error & tool_call IDs verified (kv=%s):\n"
+                "         4R-1 Incr(>32K,T=0):      cache=%u -> total=%u | pred=%zu/%zu exact | acc=%.1f%% (%u/%u) | synced(bb=%u,mtp=%u)\n"
+                "         4R-2a ColdTxt(>32K,T=0):  total=%u | pred=%zu/%zu exact | acc=%.1f%% (%u/%u) | synced_mtp=%u\n"
+                "         4R-2b ColdMM(>32K,T=0):   total=%u (delta=%d) | pred=%zu/%zu exact | acc=%.1f%% (%u/%u) | synced_mtp=%u\n"
+                "         4R-3 ToolIDs+SSE-Err:     4 unique IDs (%s .. %s) + SSE server_error frame verified | %s\n",
+                kv_precision_name(kv_prec),
+                tm_4r1_t2_mtp.cache_n, tm_4r1_t2_mtp.prompt_tokens_total,
+                g_4r1_t2_mtp.size(), g_4r1_t2_nm.size(),
+                acc_pct(tm_4r1_t2_mtp), tm_4r1_t2_mtp.draft_n_accepted, tm_4r1_t2_mtp.draft_n,
+                synced_bb_4r1, synced_mtp_4r1,
+                tm_4r2a_mtp.prompt_tokens_total, g_4r2a_mtp.size(), g_4r2a_nm.size(),
+                acc_pct(tm_4r2a_mtp), tm_4r2a_mtp.draft_n_accepted, tm_4r2a_mtp.draft_n, synced_mtp_4r2a,
+                tm_4r2b_mtp.prompt_tokens_total, delta_4r2b, g_4r2b_mtp.size(), g_4r2b_nm.size(),
+                acc_pct(tm_4r2b_mtp), tm_4r2b_mtp.draft_n_accepted, tm_4r2b_mtp.draft_n, synced_mtp_4r2b,
+                tc_id1.c_str(), tc_id4.c_str(),
+                g_4r.summary.c_str());
+        }
+
         mtp_drafter.release();
         mm_eng.release();
     }
 
-    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A + 4M + 4N + 4O + 4P + 4Q regressions passed!\n");
+    std::printf("[PASS] Test 4: All Stage 1 + Stage 3.5 + R5-a + Stage 8A + 4M + 4N + 4O + 4P + 4Q + 4R regressions passed!\n");
     return true;
 }
 

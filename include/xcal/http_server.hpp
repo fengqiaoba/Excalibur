@@ -130,7 +130,10 @@ struct ParsedToolCall {
 
 // Parses a single `<tool_call>...</tool_call>` inner body supporting both Qwen4 XML
 // (`<function=name><parameter=k>v</parameter></function>`) and JSON (`{"name":...}`).
-bool parse_qwen_tool_call_body(std::string_view body, ParsedToolCall* out_call, uint32_t call_idx);
+bool parse_qwen_tool_call_body(std::string_view body,
+                               ParsedToolCall* out_call,
+                               uint32_t call_idx,
+                               uint64_t req_seq = 0U);
 
 class ChatOutputStreamMachine {
 public:
@@ -140,7 +143,8 @@ public:
 
     void reset(bool initial_in_thinking,
                std::vector<std::string> stop_sequences = {},
-               DeltaCallback on_delta = nullptr);
+               DeltaCallback on_delta = nullptr,
+               uint64_t req_seq = 0U);
 
     // Feeds a UTF-8 text piece; returns false when generation should stop (stop string or client abort).
     bool push_text(std::string_view piece);
@@ -180,6 +184,7 @@ private:
     bool stopped_by_seq_ = false;
     bool stopped_by_eog_ = false;
     bool client_aborted_ = false;
+    uint64_t req_seq_ = 0U;
 
     std::vector<std::string> stop_seqs_;
     DeltaCallback on_delta_;

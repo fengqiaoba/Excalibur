@@ -3715,7 +3715,6 @@ struct Engine::Impl {
     bool session_has_vision_ = false;
     const float* last_prefill_h_nextn_dev_ = nullptr;
     uint32_t host_kv_synced_len_ = 0;
-    uint32_t mtp_host_kv_synced_len_ = 0;
 
     bool mirror_host_kv_up_to(uint32_t target_pos, bool include_mtp) noexcept {
         if (!state_mgr_.has_host_kv_backing()) {
@@ -3723,7 +3722,7 @@ struct Engine::Impl {
         }
         state_mgr_.flush_host_kv_backfill();
         host_kv_synced_len_ = std::max(host_kv_synced_len_, state_mgr_.host_kv_synced_len());
-        mtp_host_kv_synced_len_ = std::max(mtp_host_kv_synced_len_, state_mgr_.host_kv_mtp_synced_len());
+        uint32_t mtp_synced = state_mgr_.host_kv_mtp_synced_len();
         const uint32_t total_qsa = state_mgr_.num_qsa_layers();
         const uint32_t backbone_qsa = std::min<uint32_t>(kNumBackboneQsaLayers, total_qsa);
         const uint32_t win = state_mgr_.vram_kv_window();
@@ -3738,16 +3737,21 @@ struct Engine::Impl {
 
         const uint32_t mtp_target = std::min(target_pos, state_mgr_.mtp_kv_len());
         const bool mtp_need =
-            include_mtp && (total_qsa > kNumBackboneQsaLayers) && (mtp_target > mtp_host_kv_synced_len_);
+            include_mtp && (total_qsa > kNumBackboneQsaLayers) && (mtp_target > mtp_synced);
         const uint32_t mtp_min_vram = (mtp_target > win) ? (mtp_target - win) : 0U;
-        const uint32_t mtp_from = std::max(mtp_host_kv_synced_len_, mtp_min_vram);
+        const uint32_t mtp_from = std::max(mtp_synced, mtp_min_vram);
         const bool mtp_copy = mtp_need && (mtp_from < mtp_target);
         if (mtp_need && !mtp_copy) {
-            mtp_host_kv_synced_len_ = mtp_target;
+            mtp_synced = mtp_target;
         }
 
         if (!bb_copy && !mtp_copy) {
-            state_mgr_.mark_host_kv_synced(host_kv_synced_len_, mtp_host_kv_synced_len_);
+            if (bb_need) {
+                state_mgr_.mark_backbone_host_kv_synced(host_kv_synced_len_);
+            }
+            if (mtp_need) {
+                state_mgr_.mark_mtp_host_kv_synced(mtp_synced);
+            }
             return true;
         }
 
@@ -3798,9 +3802,14 @@ struct Engine::Impl {
                     return false;
                 }
             }
-            mtp_host_kv_synced_len_ = mtp_target;
+            mtp_synced = mtp_target;
         }
-        state_mgr_.mark_host_kv_synced(host_kv_synced_len_, mtp_host_kv_synced_len_);
+        if (bb_need) {
+            state_mgr_.mark_backbone_host_kv_synced(host_kv_synced_len_);
+        }
+        if (mtp_need) {
+            state_mgr_.mark_mtp_host_kv_synced(mtp_synced);
+        }
         return true;
     }
 
@@ -4008,7 +4017,6 @@ struct Engine::Impl {
         rope_pos_delta_ = 0;
         session_has_vision_ = false;
         host_kv_synced_len_ = 0U;
-        mtp_host_kv_synced_len_ = 0U;
         last_prefill_h_nextn_dev_ = nullptr;
         d_decode_cold_kv_slab_ = nullptr;
         decode_cold_kv_slab_bytes_ = 0U;
@@ -5301,7 +5309,6 @@ struct Engine::Impl {
         rope_pos_delta_ = 0;
         session_has_vision_ = false;
         host_kv_synced_len_ = 0U;
-        mtp_host_kv_synced_len_ = 0U;
         if (prefill_state_vram_.device_base() != nullptr && prefill_state_vram_.used() > 0U) {
             if (hipMemsetAsync(prefill_state_vram_.device_base(), 0,
                                prefill_state_vram_.used(), stream_compute_) != hipSuccess) {
@@ -6376,7 +6383,6 @@ bool Engine::is_initialized() const noexcept {
 
 bool Engine::reset_session() noexcept {
     impl_->host_kv_synced_len_ = 0U;
-    impl_->mtp_host_kv_synced_len_ = 0U;
     return impl_->reset_session();
 }
 
@@ -7010,8 +7016,6 @@ bool Engine::prefill_tokens(const int32_t* tokens,
             impl_->state_mgr_.flush_host_kv_backfill();
             impl_->host_kv_synced_len_ =
                 std::max(impl_->host_kv_synced_len_, impl_->state_mgr_.host_kv_synced_len());
-            impl_->mtp_host_kv_synced_len_ =
-                std::max(impl_->mtp_host_kv_synced_len_, impl_->state_mgr_.host_kv_mtp_synced_len());
         }
         if ((need_cold_slab || req.force_host_kv_mirror) && impl_->host_kv_synced_len_ < pos_start) {
             if (!impl_->mirror_host_kv_up_to(pos_start, /*include_mtp=*/false)) {
@@ -7056,8 +7060,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
         if (!has_host_kv_pf || (pos_start + n_tokens) > win_pf || req.force_host_kv_mirror) {
             impl_->host_kv_synced_len_ = pos_start + n_tokens;
             if (has_host_kv_pf) {
-                impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
-                                                      impl_->mtp_host_kv_synced_len_);
+                impl_->state_mgr_.mark_backbone_host_kv_synced(impl_->host_kv_synced_len_);
             }
         }
         {
@@ -7301,8 +7304,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                     }
                 }
                 impl_->host_kv_synced_len_ = cur_pos + kt;
-                impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
-                                                      impl_->mtp_host_kv_synced_len_);
+                impl_->state_mgr_.mark_backbone_host_kv_synced(impl_->host_kv_synced_len_);
             }
         } else {
             if (!impl_->forward_step_sync(
@@ -7318,8 +7320,7 @@ bool Engine::prefill_tokens(const int32_t* tokens,
                     }
                 }
                 impl_->host_kv_synced_len_ = cur_pos + kt;
-                impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
-                                                      impl_->mtp_host_kv_synced_len_);
+                impl_->state_mgr_.mark_backbone_host_kv_synced(impl_->host_kv_synced_len_);
             }
         }
 
@@ -7443,8 +7444,7 @@ bool Engine::forward_decode_tokens(const int32_t* tokens,
             }
         }
         impl_->host_kv_synced_len_ = step_start_pos + n_tokens;
-        impl_->state_mgr_.mark_host_kv_synced(impl_->host_kv_synced_len_,
-                                              impl_->mtp_host_kv_synced_len_);
+        impl_->state_mgr_.mark_backbone_host_kv_synced(impl_->host_kv_synced_len_);
     }
     return ok;
 }
@@ -7474,9 +7474,6 @@ bool Engine::rollback_to(uint32_t target_pos) noexcept {
         impl_->session_has_vision_ = false;
     }
     impl_->host_kv_synced_len_ = std::min(impl_->host_kv_synced_len_, target_pos);
-    impl_->mtp_host_kv_synced_len_ =
-        std::min(impl_->mtp_host_kv_synced_len_,
-                 std::min(target_pos, impl_->state_mgr_.mtp_kv_len()));
     for (uint32_t q = 0; q < impl_->state_mgr_.num_qsa_layers(); ++q) {
         auto& kv = impl_->qsa_kv_views_[q];
         if (kv.d_idx_k_raw == nullptr || kv.idx_raw_cap == 0U) {
@@ -7656,8 +7653,6 @@ bool Engine::rollback_to_recurrent_checkpoint(const EngineRecurrentCheckpoint& c
     impl_->state_mgr_.flush_host_kv_backfill();
     impl_->host_kv_synced_len_ =
         std::max(impl_->host_kv_synced_len_, impl_->state_mgr_.host_kv_synced_len());
-    impl_->mtp_host_kv_synced_len_ =
-        std::max(impl_->mtp_host_kv_synced_len_, impl_->state_mgr_.host_kv_mtp_synced_len());
 
     if (target_pos == cur) {
         impl_->rope_pos_delta_ = ckpt.rope_pos_delta;
@@ -7803,9 +7798,6 @@ bool Engine::rollback_to_recurrent_checkpoint(const EngineRecurrentCheckpoint& c
     impl_->rope_pos_delta_ = ckpt.rope_pos_delta;
     impl_->session_has_vision_ = ckpt.has_vision;
     impl_->host_kv_synced_len_ = std::min(impl_->host_kv_synced_len_, target_pos);
-    impl_->mtp_host_kv_synced_len_ =
-        std::min(impl_->mtp_host_kv_synced_len_,
-                 std::min(target_pos, impl_->state_mgr_.mtp_kv_len()));
     return hipStreamSynchronize(stream) == hipSuccess;
 }
 
@@ -8272,7 +8264,6 @@ bool Engine::sync_state_from_state_manager() noexcept {
     impl_->rope_pos_delta_ = 0;
     impl_->session_has_vision_ = false;
     impl_->host_kv_synced_len_ = impl_->state_mgr_.host_kv_synced_len();
-    impl_->mtp_host_kv_synced_len_ = impl_->state_mgr_.host_kv_mtp_synced_len();
     const hipStream_t stream = impl_->stream_compute_;
     for (uint32_t s = 0; s < kNumGdnLayers; ++s) {
         auto& gs = impl_->gdn_states_[s];
